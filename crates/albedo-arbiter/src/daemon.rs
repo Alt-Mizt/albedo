@@ -13,16 +13,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use albedo_proto::{
-    ArbiterStatus, DEFAULT_SESSION, ERR_METHOD_NOT_FOUND, METHOD_ALBEDO_STATUS,
-    METHOD_ARBITER_STATUS, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_GC, METHOD_HEALTH,
-    METHOD_MEMORY_EVICT, METHOD_PING, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
-    METHOD_STORE_COMMITS, METHOD_STORE_DIFF, METHOD_STORE_GC, ProtoError, RpcError, RpcId,
-    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
+    ArbiterStatus, DEFAULT_SESSION, ERR_METHOD_NOT_FOUND, LeaseAcquireParams, LeaseListParams,
+    LeaseReleaseParams, METHOD_ALBEDO_STATUS, METHOD_ARBITER_STATUS, METHOD_BRANCH_DIFF,
+    METHOD_BRANCH_SNAPSHOT, METHOD_GC, METHOD_HEALTH, METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST,
+    METHOD_LEASE_RELEASE, METHOD_MEMORY_EVICT, METHOD_PING, METHOD_SESSION_CLOSE,
+    METHOD_SESSION_OPEN, METHOD_STORE_COMMITS, METHOD_STORE_DIFF, METHOD_STORE_GC, ProtoError,
+    RpcError, RpcId, RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
 };
 use albedo_store::{AlbedoStore, BlobHash};
 use serde_json::{Value, json};
 
 use crate::ArbiterError;
+use crate::lease::{
+    LeaseManager, extract_caller_agent_id, extract_mutation_targets, format_lease_conflict_error,
+};
 use crate::memory::{
     AdmissionDecision, MemoryGuard, MemoryPolicy, estimate_request_extra_bytes, is_heavy_method,
 };
@@ -450,6 +454,7 @@ struct WorkerDispatcher {
     supervisor: WorkerSupervisor,
     memory_guard: MemoryGuard,
     store: AlbedoStore,
+    leases: LeaseManager,
     shared: Arc<SharedState>,
     active_sessions: BTreeSet<String>,
     session_heads: HashMap<String, BlobHash>,
@@ -471,6 +476,7 @@ impl WorkerDispatcher {
             supervisor,
             memory_guard,
             store,
+            leases: LeaseManager::new(),
             shared,
             active_sessions,
             session_heads: HashMap::new(),
@@ -517,6 +523,9 @@ impl WorkerDispatcher {
             METHOD_STORE_COMMITS => self.handle_store_commits(id, &req.params),
             METHOD_STORE_DIFF => self.handle_store_diff(id, &req.params),
             METHOD_STORE_GC => self.handle_store_gc(id),
+            METHOD_LEASE_ACQUIRE => self.handle_lease_acquire(id, &req.params),
+            METHOD_LEASE_RELEASE => self.handle_lease_release(id, &req.params),
+            METHOD_LEASE_LIST => self.handle_lease_list(id, &req.params),
             _ => self.handle_worker_method(id, req),
         }
     }
@@ -625,7 +634,108 @@ impl WorkerDispatcher {
         }
     }
 
+    fn handle_lease_acquire(&self, id: RpcId, params: &Value) -> RpcResponse {
+        let parsed: LeaseAcquireParams = match serde_json::from_value(params.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                return RpcResponse::err(
+                    id,
+                    RpcError::invalid_params(format!("invalid lease.acquire params: {err}")),
+                );
+            }
+        };
+        let agent_id = parsed.agent_id.trim();
+        if agent_id.is_empty() {
+            return RpcResponse::err(
+                id,
+                RpcError::invalid_params("lease.acquire requires a non-empty 'agent_id'"),
+            );
+        }
+        if !parsed.ttl_secs.is_finite() || parsed.ttl_secs <= 0.0 {
+            return RpcResponse::err(
+                id,
+                RpcError::invalid_params("lease.acquire requires a positive finite 'ttl_secs'"),
+            );
+        }
+
+        match self
+            .leases
+            .acquire(&parsed.session, agent_id, &parsed.objects, parsed.ttl_secs)
+        {
+            Ok(res) => match RpcResponse::ok_typed(id.clone(), &res) {
+                Ok(resp) => resp,
+                Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
+            },
+            Err(conflicts) => {
+                RpcResponse::err(id, format_lease_conflict_error(&parsed.session, &conflicts))
+            }
+        }
+    }
+
+    fn handle_lease_release(&self, id: RpcId, params: &Value) -> RpcResponse {
+        let parsed: LeaseReleaseParams = match serde_json::from_value(params.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                return RpcResponse::err(
+                    id,
+                    RpcError::invalid_params(format!("invalid lease.release params: {err}")),
+                );
+            }
+        };
+        let agent_id = parsed.agent_id.trim();
+        if agent_id.is_empty() {
+            return RpcResponse::err(
+                id,
+                RpcError::invalid_params("lease.release requires a non-empty 'agent_id'"),
+            );
+        }
+
+        let res = self
+            .leases
+            .release(&parsed.session, agent_id, parsed.objects.as_deref());
+        match RpcResponse::ok_typed(id.clone(), &res) {
+            Ok(resp) => resp,
+            Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
+        }
+    }
+
+    fn handle_lease_list(&self, id: RpcId, params: &Value) -> RpcResponse {
+        let parsed: LeaseListParams = match serde_json::from_value(params.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                return RpcResponse::err(
+                    id,
+                    RpcError::invalid_params(format!("invalid lease.list params: {err}")),
+                );
+            }
+        };
+
+        let res = self.leases.list(parsed.session.as_deref());
+        match RpcResponse::ok_typed(id.clone(), &res) {
+            Ok(resp) => resp,
+            Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
+        }
+    }
+
     fn handle_worker_method(&mut self, id: RpcId, req: RpcRequest) -> RpcResponse {
+        if let Some((target_objects, require_exclusive)) =
+            extract_mutation_targets(&req.method, &req.params)
+        {
+            let session = req
+                .params
+                .get("session")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_SESSION);
+            let caller = extract_caller_agent_id(&req.params);
+            if let Err(conflicts) =
+                self.leases
+                    .check_mutation(session, caller, &target_objects, require_exclusive)
+            {
+                return RpcResponse::err(id, format_lease_conflict_error(session, &conflicts));
+            }
+        }
+
         if is_heavy_method(&req.method)
             && let Err(err) = self.enforce_memory_admission(&req.method, &req.params)
         {
@@ -753,6 +863,7 @@ impl WorkerDispatcher {
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_SESSION);
                 self.active_sessions.remove(session);
+                self.leases.clear_session(session);
             }
             METHOD_BRANCH_SNAPSHOT => {
                 let session = req
@@ -1148,7 +1259,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use albedo_proto::{ArbiterStatus, ERR_MEMORY_BUDGET, UnixRpcClient};
+    use albedo_proto::{ArbiterStatus, ERR_LEASE_CONFLICT, ERR_MEMORY_BUDGET, UnixRpcClient};
     use serde_json::json;
 
     use super::*;
@@ -1214,11 +1325,19 @@ def dispatch(method, params):
             time.sleep(0.01)
             return {"output_path": params.get("output_path", "out.png"), "elapsed_ms": 10.0, "worker_pid": os.getpid(), "tag": params.get("tag")}
         if method == "solve_lighting":
-            return {"lights": ["Key", "Rim"], "solved_weights": [1.4, 0.4], "solve_ms": 1.0}
+            return {"lights": params.get("lights") or ["Key", "Rim"], "solved_weights": [1.4, 0.4], "solve_ms": 1.0}
+        if method == "scene.apply_ir":
+            return {"applied": len(params.get("ops") or []), "session": params.get("session", "default")}
+        if method == "solve_constraints":
+            return {"object": params.get("object"), "converged": True}
+        if method == "agent.optimize_until":
+            return {"converged": True, "object": params.get("object")}
         if method == "branch.snapshot":
             commit_seq += 1
             cid = f"c-{commit_seq}"
             return {"commit_id": cid, "label": params.get("label", ""), "state": {"step": commit_seq}, "elapsed_ms": 0.2}
+        if method == "branch.checkout":
+            return {"commit_id": params.get("commit_id"), "restored": True}
         if method == "branch.diff":
             return {"from": params.get("from"), "to": params.get("to"), "mutated": ["Key"]}
         if method == "test.echo":
@@ -1540,6 +1659,209 @@ if os.path.exists(args.socket):
             status.worker_restarts >= 2,
             "expected >= 2 restarts, got {}",
             status.worker_restarts
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn collaborative_leases_enforce_conflict_renewal_ttl_release_and_session_close() {
+        let env = TestEnv::new("lease");
+        let mut handle = ArbiterDaemon::start(env.config()).expect("start daemon");
+        let sock = handle.client_socket().to_path_buf();
+
+        let mut agent_a = UnixRpcClient::connect(&sock).expect("connect agent_a");
+        let mut agent_b = UnixRpcClient::connect(&sock).expect("connect agent_b");
+
+        // Open shared session.
+        agent_a
+            .call("session.open", json!({"session": "shared"}))
+            .expect("open shared");
+
+        // 1) Agent A acquires leases on Hero and Key.
+        let acq = agent_a
+            .call(
+                "lease.acquire",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_a",
+                    "objects": ["Hero", "Key"],
+                    "ttl_secs": 30.0
+                }),
+            )
+            .expect("acquire");
+        assert_eq!(acq["ok"], json!(true));
+        assert_eq!(acq["acquired"], json!(["Hero", "Key"]));
+
+        // 2) Agent B fails to acquire overlapping lease atomically (-32011) with conflicts data.
+        let conflict_err = agent_b
+            .call(
+                "lease.acquire",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_b",
+                    "objects": ["Sidekick", "Hero"],
+                    "ttl_secs": 30.0
+                }),
+            )
+            .expect_err("must reject overlapping lease");
+        match conflict_err {
+            ProtoError::Rpc(RpcError {
+                code,
+                data: Some(data),
+                ..
+            }) => {
+                assert_eq!(code, ERR_LEASE_CONFLICT);
+                assert_eq!(code, -32011);
+                let conflicts = data["conflicts"].as_array().expect("conflicts array");
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0]["object"], json!("Hero"));
+                assert_eq!(conflicts[0]["owner"], json!("agent_a"));
+            }
+            other => panic!("expected ERR_LEASE_CONFLICT with data, got {other:?}"),
+        }
+
+        // Verify Sidekick was not partially leased.
+        let list = agent_a
+            .call("lease.list", json!({"session": "shared"}))
+            .expect("list");
+        assert_eq!(list["leases"].as_array().expect("leases").len(), 2);
+
+        // 3) Agent B is blocked from mutating Hero/Key or running branch.checkout on shared session.
+        for (method, params) in [
+            (
+                "scene.apply_ir",
+                json!({"session": "shared", "agent_id": "agent_b", "ops": [{"op": "set_transform", "object": "Hero"}]}),
+            ),
+            (
+                "scene.apply_ir",
+                json!({"session": "shared", "ops": [{"op": "create_primitive", "name": "Hero"}]}),
+            ),
+            (
+                "solve_constraints",
+                json!({"session": "shared", "agent_id": "agent_b", "object": "Hero", "targets": [], "params": []}),
+            ),
+            (
+                "solve_lighting",
+                json!({"session": "shared", "agent_id": "agent_b", "lights": ["Key", "Rim"]}),
+            ),
+            (
+                "agent.optimize_until",
+                json!({"session": "shared", "agent_id": "agent_b", "object": "Sidekick", "params": [{"object": "Hero"}]}),
+            ),
+            (
+                "branch.checkout",
+                json!({"session": "shared", "agent_id": "agent_b", "commit_id": "c-1"}),
+            ),
+        ] {
+            let err = agent_b
+                .call(method, params)
+                .expect_err(&format!("{method} should be blocked by lease conflict"));
+            assert!(
+                matches!(err, ProtoError::Rpc(RpcError { code, .. }) if code == ERR_LEASE_CONFLICT),
+                "{method} expected ERR_LEASE_CONFLICT (-32011), got {err:?}"
+            );
+        }
+
+        // 4) Agent A (the lease owner) can mutate its leased objects and checkout cleanly.
+        let applied = agent_a
+            .call(
+                "scene.apply_ir",
+                json!({"session": "shared", "agent_id": "agent_a", "ops": [{"op": "set_transform", "object": "Hero"}]}),
+            )
+            .expect("owner apply_ir allowed");
+        assert_eq!(applied["applied"], json!(1));
+
+        let opt = agent_a
+            .call(
+                "agent.optimize_until",
+                json!({"session": "shared", "agent_id": "agent_a", "object": "Hero", "params": [{"object": "Key"}]}),
+            )
+            .expect("owner optimize allowed");
+        assert_eq!(opt["converged"], json!(true));
+
+        let chk = agent_a
+            .call(
+                "branch.checkout",
+                json!({"session": "shared", "agent_id": "agent_a", "commit_id": "c-1"}),
+            )
+            .expect("owner checkout allowed");
+        assert_eq!(chk["restored"], json!(true));
+
+        // 5) Agent A renews with short TTL, releases Hero, and waits for Key to expire.
+        agent_a
+            .call(
+                "lease.acquire",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_a",
+                    "objects": ["Hero", "Key"],
+                    "ttl_secs": 0.08
+                }),
+            )
+            .expect("owner renewal");
+
+        let rel = agent_a
+            .call(
+                "lease.release",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_a",
+                    "objects": ["Hero"]
+                }),
+            )
+            .expect("release Hero");
+        assert_eq!(rel["released"], json!(["Hero"]));
+
+        // Agent B can now immediately mutate Hero, while Key is still leased.
+        agent_b
+            .call(
+                "solve_constraints",
+                json!({"session": "shared", "agent_id": "agent_b", "object": "Hero", "targets": [], "params": []}),
+            )
+            .expect("Hero released -> agent_b allowed");
+
+        // Wait for Key's 80ms TTL to expire.
+        thread::sleep(Duration::from_millis(120));
+        agent_b
+            .call(
+                "solve_lighting",
+                json!({"session": "shared", "agent_id": "agent_b", "lights": ["Key"]}),
+            )
+            .expect("Key expired -> agent_b allowed");
+
+        // 6) session.close clears all remaining leases for that session.
+        agent_b
+            .call(
+                "lease.acquire",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_b",
+                    "objects": ["Floor"],
+                    "ttl_secs": 60.0
+                }),
+            )
+            .expect("acquire Floor");
+        assert_eq!(
+            agent_b
+                .call("lease.list", json!({"session": "shared"}))
+                .expect("list before close")["leases"]
+                .as_array()
+                .expect("arr")
+                .len(),
+            1
+        );
+
+        agent_b
+            .call("session.close", json!({"session": "shared"}))
+            .expect("close shared");
+        assert!(
+            agent_b
+                .call("lease.list", json!({"session": "shared"}))
+                .expect("list after close")["leases"]
+                .as_array()
+                .expect("arr")
+                .is_empty()
         );
 
         handle.shutdown();

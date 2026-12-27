@@ -13,17 +13,23 @@ use albedo_arbiter::{
     discover_blender_bin, discover_worker_dir, install_signal_handlers, resolve_worker_entry,
 };
 use albedo_proto::{
-    BranchBisectParams, BranchCheckoutParams, BranchDiffParams, BranchSnapshotParams, ExportParams,
-    METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT, METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF,
-    METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI, METHOD_SCENE_INSPECT,
+    BranchBisectParams, BranchCheckoutParams, BranchDiffParams, BranchSnapshotParams,
+    DEFAULT_SESSION, ExportParams, LeaseAcquireParams, LeaseListParams, LeaseReleaseParams,
+    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
+    METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
+    METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_RENDER,
+    METHOD_RENDER_ROI, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_SKELETON,
     METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_LIGHTING, METHOD_STORE_COMMITS,
-    METHOD_VERIFY, RenderParams, RenderRoiParams, SceneInspectParams, SessionCloseParams,
-    SessionOpenParams, SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
+    METHOD_VERIFY, OptimizeUntilParams, RenderParams, RenderRoiParams, SceneImpactParams,
+    SceneInspectParams, SceneSkeletonParams, SessionCloseParams, SessionOpenParams,
+    SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
 };
 use clap::Parser;
 use serde_json::{Value, json};
 
-use crate::cli::{BranchArgs, BranchCommand, Cli, Commands, McpArgs, ServeArgs};
+use crate::cli::{
+    BranchArgs, BranchCommand, Cli, Commands, LeaseArgs, LeaseCommand, McpArgs, ServeArgs,
+};
 use crate::mcp::{McpDaemonBridge, SocketToolExecutor, serve_mcp_stdio};
 
 fn main() -> ExitCode {
@@ -76,6 +82,76 @@ fn run(cli: Cli) -> Result<(), String> {
             let result = call_daemon_typed(&socket, METHOD_SCENE_INSPECT, &params)?;
             print_json(&result, compact)
         }
+        Commands::Skeleton(args) => {
+            let params = SceneSkeletonParams {
+                session: args.session,
+                max_objects: args.max_objects,
+            };
+            let result = call_daemon_typed(&socket, METHOD_SCENE_SKELETON, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Impact(args) => {
+            let params = SceneImpactParams {
+                session: args.session,
+                object: args.object,
+                material: args.material,
+            };
+            let result = call_daemon_typed(&socket, METHOD_SCENE_IMPACT, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Lease(LeaseArgs { action }) => match action {
+            LeaseCommand::Acquire {
+                session,
+                agent_id,
+                objects,
+                ttl_secs,
+            } => {
+                let params = LeaseAcquireParams {
+                    session,
+                    agent_id,
+                    objects,
+                    ttl_secs,
+                };
+                let result = call_daemon_typed(&socket, METHOD_LEASE_ACQUIRE, &params)?;
+                print_json(&result, compact)
+            }
+            LeaseCommand::Release {
+                session,
+                agent_id,
+                objects,
+            } => {
+                let params = LeaseReleaseParams {
+                    session,
+                    agent_id,
+                    objects,
+                };
+                let result = call_daemon_typed(&socket, METHOD_LEASE_RELEASE, &params)?;
+                print_json(&result, compact)
+            }
+            LeaseCommand::List { session } => {
+                let params = LeaseListParams { session };
+                let result = call_daemon_typed(&socket, METHOD_LEASE_LIST, &params)?;
+                print_json(&result, compact)
+            }
+        },
+        Commands::Optimize(args) => {
+            let mut spec_val = load_json_or_at_file(&args.spec_json)?;
+            let Some(map) = spec_val.as_object_mut() else {
+                return Err("--spec-json must decode to a JSON object".to_owned());
+            };
+            if let Some(session) = args.session {
+                map.insert("session".into(), Value::String(session));
+            } else if !map.contains_key("session") {
+                map.insert("session".into(), Value::String(DEFAULT_SESSION.to_owned()));
+            }
+            if let Some(agent_id) = args.agent_id {
+                map.insert("agent_id".into(), Value::String(agent_id));
+            }
+            let params: OptimizeUntilParams = serde_json::from_value(spec_val)
+                .map_err(|err| format!("invalid optimize_until specification: {err}"))?;
+            let result = call_daemon_typed(&socket, METHOD_AGENT_OPTIMIZE_UNTIL, &params)?;
+            print_json(&result, compact)
+        }
         Commands::Verify(args) => {
             let params = VerifyParams {
                 session: args.session,
@@ -90,6 +166,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::SolveLight(args) => {
             let params = SolveLightingParams {
                 session: args.session,
+                agent_id: args.agent_id,
                 camera: args.camera,
                 lights: args.lights,
                 target_exr: args.target_exr.map(|p| absolutize_path(&p)),
@@ -114,6 +191,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 res: args.res,
                 samples: Some(args.samples),
                 output_path: absolutize_path(&args.out),
+                shm_out: args.shm_out,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_ROI, &params)?;
             print_json(&result, compact)
@@ -127,6 +205,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 output_path: absolutize_path(&args.out),
                 engine: args.engine.map(|e| e.as_protocol_str().to_owned()),
                 curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
+                shm_out: args.shm_out,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER, &params)?;
             print_json(&result, compact)
@@ -137,8 +216,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 let result = call_daemon_typed(&socket, METHOD_BRANCH_SNAPSHOT, &params)?;
                 print_json(&result, compact)
             }
-            BranchCommand::Checkout { commit_id, session } => {
-                let params = BranchCheckoutParams { session, commit_id };
+            BranchCommand::Checkout {
+                commit_id,
+                session,
+                agent_id,
+            } => {
+                let params = BranchCheckoutParams {
+                    session,
+                    agent_id,
+                    commit_id,
+                };
                 let result = call_daemon_typed(&socket, METHOD_BRANCH_CHECKOUT, &params)?;
                 print_json(&result, compact)
             }
@@ -298,5 +385,42 @@ fn absolutize_path(path: &Path) -> String {
     match std::env::current_dir() {
         Ok(cwd) => cwd.join(path).display().to_string(),
         Err(_) => path.display().to_string(),
+    }
+}
+
+fn load_json_or_at_file(raw: &str) -> Result<Value, String> {
+    if let Some(path) = raw.strip_prefix('@') {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read JSON spec file '{path}': {err}"))?;
+        serde_json::from_str(&content)
+            .map_err(|err| format!("invalid JSON in spec file '{path}': {err}"))
+    } else {
+        serde_json::from_str(raw).map_err(|err| format!("invalid JSON for --spec-json: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_json_or_at_file_supports_inline_and_file_paths() {
+        let inline =
+            load_json_or_at_file(r#"{"object":"Cube","max_iters":6}"#).expect("inline json parses");
+        assert_eq!(inline["object"], json!("Cube"));
+        assert_eq!(inline["max_iters"], json!(6));
+
+        let path =
+            std::env::temp_dir().join(format!("albedo-opt-spec-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"session":"s9","object":"Sphere","max_iters":10}"#,
+        )
+        .expect("write spec file");
+        let at_arg = format!("@{}", path.display());
+        let from_file = load_json_or_at_file(&at_arg).expect("@file json parses");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(from_file["session"], json!("s9"));
+        assert_eq!(from_file["object"], json!("Sphere"));
     }
 }

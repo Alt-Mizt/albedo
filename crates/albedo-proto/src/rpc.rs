@@ -23,10 +23,12 @@ pub const ERR_INTERNAL: i32 = -32603;
 pub const ERR_WORKER_ERROR: i32 = -32000;
 /// Request rejected because physical memory usage crossed the configured budget.
 pub const ERR_MEMORY_BUDGET: i32 = -32010;
-/// Resident worker is unavailable, starting, or crashed mid-request.
-pub const ERR_WORKER_UNAVAILABLE: i32 = -32011;
+/// Request rejected due to an active object/session lease conflict held by another agent.
+pub const ERR_LEASE_CONFLICT: i32 = -32011;
 /// Referenced session does not exist in the worker.
 pub const ERR_SESSION_NOT_FOUND: i32 = -32012;
+/// Resident worker is unavailable, starting, or crashed mid-request.
+pub const ERR_WORKER_UNAVAILABLE: i32 = -32013;
 
 /// JSON-RPC 2.0 request/response identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,6 +193,10 @@ impl RpcError {
 
     pub fn memory_budget(message: impl Into<String>, data: Value) -> Self {
         Self::with_data(ERR_MEMORY_BUDGET, message, data)
+    }
+
+    pub fn lease_conflict(message: impl Into<String>, data: Value) -> Self {
+        Self::with_data(ERR_LEASE_CONFLICT, message, data)
     }
 
     pub fn worker_unavailable(message: impl Into<String>) -> Self {

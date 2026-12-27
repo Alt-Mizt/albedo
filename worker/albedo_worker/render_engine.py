@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import time
 from typing import Any
 
@@ -11,10 +13,12 @@ import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
+from .shm import write_shm_frame
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
     is_metalrt_active,
+    load_image_rgba_f32,
     resolve_camera,
 )
 
@@ -38,10 +42,11 @@ def render_scene(
     output_path: str = "",
     engine: str = "CYCLES",
     curve_shape: str = "RIBBONS",
+    shm_out: bool = False,
 ) -> dict[str, Any]:
     """Render `scene` using persistent MetalRT Cycles or EEVEE."""
-    if not output_path:
-        raise ValueError("render requires a non-empty 'output_path'")
+    if not output_path and not shm_out:
+        raise ValueError("render requires a non-empty 'output_path' (or shm_out=True)")
 
     t0 = time.perf_counter()
     activate_scene(scene)
@@ -49,10 +54,17 @@ def render_scene(
     if cam is None:
         raise ValueError("render requires a camera in the scene")
 
-    abs_out = os.path.abspath(output_path)
-    parent = os.path.dirname(abs_out)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    tmpdir: str | None = None
+    if output_path:
+        abs_out = os.path.abspath(output_path)
+        parent = os.path.dirname(abs_out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        render_target = abs_out
+    else:
+        tmpdir = tempfile.mkdtemp(prefix="albedo_shm_render_")
+        render_target = os.path.join(tmpdir, "frame.exr")
+        abs_out = ""
 
     eng_norm = str(engine or "CYCLES").upper()
     if eng_norm in ("EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
@@ -73,8 +85,8 @@ def render_scene(
         scene.render.use_border = False
         scene.render.use_crop_to_border = False
 
-        file_fmt, depth = _infer_image_format(abs_out)
-        scene.render.filepath = abs_out
+        file_fmt, depth = _infer_image_format(render_target)
+        scene.render.filepath = render_target
         scene.render.image_settings.file_format = file_fmt
         scene.render.image_settings.color_depth = depth
 
@@ -92,9 +104,15 @@ def render_scene(
                 scene.eevee.taa_render_samples = int(samples)
 
         bpy.ops.render.render(write_still=True, scene=scene.name)
+
+        shm_info: dict[str, Any] | None = None
+        if shm_out:
+            rgba = load_image_rgba_f32(render_target)
+            shm_info = write_shm_frame(rgba, prefix="render")
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
-        return {
+        result: dict[str, Any] = {
             "output_path": abs_out,
             "elapsed_ms": elapsed_ms,
             "res": [int(res[0]), int(res[1])],
@@ -102,6 +120,10 @@ def render_scene(
             "engine": eng_norm,
             "metalrt": metalrt if eng_norm == "CYCLES" else False,
         }
+        if shm_info is not None:
+            result["shm_path"] = shm_info["shm_path"]
+            result["shm_bytes"] = shm_info["shm_bytes"]
+        return result
     finally:
         scene.camera = orig_cam
         scene.render.use_border = orig_border
@@ -109,6 +131,8 @@ def render_scene(
         scene.render.filepath = orig_fp
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def render_roi(
@@ -119,10 +143,11 @@ def render_roi(
     res: list[int] | tuple[int, int] = (1024, 768),
     samples: int = 48,
     output_path: str = "",
+    shm_out: bool = False,
 ) -> dict[str, Any]:
     """Project `object_name` into camera NDC, pad by `pad`, and render ONLY the cropped ROI."""
-    if not output_path:
-        raise ValueError("render_roi requires a non-empty 'output_path'")
+    if not output_path and not shm_out:
+        raise ValueError("render_roi requires a non-empty 'output_path' (or shm_out=True)")
 
     t0 = time.perf_counter()
     depsgraph = activate_scene(scene)
@@ -134,10 +159,17 @@ def render_roi(
     if cam is None:
         raise ValueError("render_roi requires a camera in the scene")
 
-    abs_out = os.path.abspath(output_path)
-    parent = os.path.dirname(abs_out)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    tmpdir: str | None = None
+    if output_path:
+        abs_out = os.path.abspath(output_path)
+        parent = os.path.dirname(abs_out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        render_target = abs_out
+    else:
+        tmpdir = tempfile.mkdtemp(prefix="albedo_shm_roi_")
+        render_target = os.path.join(tmpdir, "roi.exr")
+        abs_out = ""
 
     # Temporarily set render resolution so camera aspect matches target resolution during projection.
     orig_rx = scene.render.resolution_x
@@ -224,19 +256,25 @@ def render_roi(
         scene.render.border_min_y = b_min_y
         scene.render.border_max_y = b_max_y
 
-        file_fmt, depth = _infer_image_format(abs_out)
-        scene.render.filepath = abs_out
+        file_fmt, depth = _infer_image_format(render_target)
+        scene.render.filepath = render_target
         scene.render.image_settings.file_format = file_fmt
         scene.render.image_settings.color_depth = depth
 
         bpy.ops.render.render(write_still=True, scene=scene.name)
+
+        shm_info: dict[str, Any] | None = None
+        if shm_out:
+            rgba = load_image_rgba_f32(render_target)
+            shm_info = write_shm_frame(rgba, prefix=f"roi_{object_name}")
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         crop_w = max(1, int(round((b_max_x - b_min_x) * res_x)))
         crop_h = max(1, int(round((b_max_y - b_min_y) * res_y)))
         pixel_fraction = float((b_max_x - b_min_x) * (b_max_y - b_min_y))
 
-        return {
+        result: dict[str, Any] = {
             "output_path": abs_out,
             "border_ndc": [
                 round(b_min_x, 5),
@@ -249,6 +287,10 @@ def render_roi(
             "metalrt": is_metalrt_active(),
             "elapsed_ms": elapsed_ms,
         }
+        if shm_info is not None:
+            result["shm_path"] = shm_info["shm_path"]
+            result["shm_bytes"] = shm_info["shm_bytes"]
+        return result
     finally:
         scene.render.resolution_x = orig_rx
         scene.render.resolution_y = orig_ry
@@ -264,6 +306,8 @@ def render_roi(
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
         scene.cycles.samples = orig_samples
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _temporarily_rewire_vertex_colors_for_glb(

@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 use albedo_arbiter::memory::{DEFAULT_HARD_WATERMARK_PCT, DEFAULT_SOFT_WATERMARK_PCT};
-use albedo_proto::DEFAULT_SESSION;
+use albedo_proto::{DEFAULT_LEASE_TTL_SECS, DEFAULT_SESSION};
 
 /// Albedo — multi-tenant, self-checking agent-native 3D control plane for Blender 5.2.
 #[derive(Debug, Parser)]
@@ -37,6 +37,14 @@ pub enum Commands {
     Close(CloseArgs),
     /// Inspect the compact structured world skeleton of a session.
     Inspect(InspectArgs),
+    /// Return an ultra-compact bounded world skeleton of a session (`scene.skeleton`).
+    Skeleton(SkeletonArgs),
+    /// Analyze dependency blast radius for a scene object or material (`scene.impact`).
+    Impact(ImpactArgs),
+    /// Acquire, release, or list shared-scene collaborative object leases (`lease.*`).
+    Lease(LeaseArgs),
+    /// Run a bounded autonomous verification/constraint optimization loop (`agent.optimize_until`).
+    Optimize(OptimizeArgs),
     /// Run the sub-10ms X-Ray verification suite on a session.
     Verify(VerifyArgs),
     /// Run the unbiased two-basis linear light-group inverse lighting solver.
@@ -138,6 +146,92 @@ pub struct InspectArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SkeletonArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Maximum number of objects returned in the compact skeleton.
+    #[arg(long)]
+    pub max_objects: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("impact_target")
+        .required(true)
+        .multiple(false)
+        .args(["object", "material"])
+))]
+pub struct ImpactArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Object name to analyze downstream dependency impact for.
+    #[arg(long)]
+    pub object: Option<String>,
+
+    /// Material name to analyze object/shader dependency impact for.
+    #[arg(long)]
+    pub material: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaseArgs {
+    #[command(subcommand)]
+    pub action: LeaseCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeaseCommand {
+    /// Atomically acquire or renew exclusive object leases for an agent.
+    Acquire {
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+        /// Agent identifier acquiring the leases.
+        #[arg(long, alias = "agent")]
+        agent_id: String,
+        /// Comma-separated object names to lease.
+        #[arg(long, value_delimiter = ',', required = true)]
+        objects: Vec<String>,
+        /// Lease TTL in seconds (default 60).
+        #[arg(long, alias = "ttl", default_value_t = DEFAULT_LEASE_TTL_SECS)]
+        ttl_secs: f64,
+    },
+    /// Release specified object leases (or all leases held by the agent in the session).
+    Release {
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+        /// Agent identifier releasing its leases.
+        #[arg(long, alias = "agent")]
+        agent_id: String,
+        /// Optional comma-separated subset of object names to release (omit to release all).
+        #[arg(long, value_delimiter = ',')]
+        objects: Option<Vec<String>>,
+    },
+    /// List active (non-expired) collaborative object leases.
+    List {
+        /// Optional session filter (omit to list across all sessions).
+        #[arg(long)]
+        session: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct OptimizeArgs {
+    /// Target session identifier (overrides `session` inside `--spec-json` if provided).
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// JSON specification object string or `@path/to/spec.json` file.
+    #[arg(long, value_name = "JSON_OR_@FILE")]
+    pub spec_json: String,
+
+    /// Optional agent identifier for collaborative lease enforcement.
+    #[arg(long, alias = "agent")]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct VerifyArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
     pub session: String,
@@ -162,6 +256,10 @@ pub struct VerifyArgs {
 pub struct SolveLightArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
     pub session: String,
+
+    /// Optional agent identifier for collaborative lease enforcement.
+    #[arg(long, alias = "agent")]
+    pub agent_id: Option<String>,
 
     #[arg(long)]
     pub camera: Option<String>,
@@ -235,6 +333,10 @@ pub struct RoiArgs {
     /// Render samples for the cropped ROI.
     #[arg(long, default_value_t = 48)]
     pub samples: u32,
+
+    /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
+    #[arg(long)]
+    pub shm_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -296,6 +398,10 @@ pub struct RenderArgs {
 
     #[arg(long, value_enum)]
     pub curve_shape: Option<CurveShape>,
+
+    /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
+    #[arg(long)]
+    pub shm_out: bool,
 }
 
 #[derive(Debug, Args)]
@@ -319,6 +425,9 @@ pub enum BranchCommand {
         commit_id: String,
         #[arg(long, default_value = DEFAULT_SESSION)]
         session: String,
+        /// Optional agent identifier for collaborative lease enforcement.
+        #[arg(long, alias = "agent")]
+        agent_id: Option<String>,
     },
     /// Diff two commits (returns worker scene delta plus XXH3-128 store delta bytes).
     Diff {
@@ -602,6 +711,171 @@ mod tests {
         assert_eq!(mcp.socket, Some(PathBuf::from("/tmp/mcp.sock")));
         match mcp.command {
             Commands::Mcp(args) => assert!(args.auto_start),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_milestone2_subcommands_and_shm_out_flags() {
+        let skel = Cli::try_parse_from([
+            "albedo",
+            "skeleton",
+            "--session",
+            "s2",
+            "--max-objects",
+            "32",
+        ])
+        .expect("parse skeleton");
+        match skel.command {
+            Commands::Skeleton(args) => {
+                assert_eq!(args.session, "s2");
+                assert_eq!(args.max_objects, Some(32));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let imp_obj =
+            Cli::try_parse_from(["albedo", "impact", "--session", "s2", "--object", "Head"])
+                .expect("parse impact object");
+        match imp_obj.command {
+            Commands::Impact(args) => {
+                assert_eq!(args.session, "s2");
+                assert_eq!(args.object.as_deref(), Some("Head"));
+                assert!(args.material.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let imp_mat = Cli::try_parse_from(["albedo", "impact", "--material", "FurMat"])
+            .expect("parse impact material");
+        match imp_mat.command {
+            Commands::Impact(args) => {
+                assert_eq!(args.material.as_deref(), Some("FurMat"));
+                assert!(args.object.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Impact must reject neither or both of --object / --material.
+        assert!(Cli::try_parse_from(["albedo", "impact"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "albedo",
+                "impact",
+                "--object",
+                "Head",
+                "--material",
+                "FurMat",
+            ])
+            .is_err()
+        );
+
+        let acq = Cli::try_parse_from([
+            "albedo",
+            "lease",
+            "acquire",
+            "--session",
+            "shared",
+            "--agent-id",
+            "agent_a",
+            "--objects",
+            "Head,EyeLeft",
+            "--ttl-secs",
+            "45",
+        ])
+        .expect("parse lease acquire");
+        match acq.command {
+            Commands::Lease(LeaseArgs {
+                action:
+                    LeaseCommand::Acquire {
+                        session,
+                        agent_id,
+                        objects,
+                        ttl_secs,
+                    },
+            }) => {
+                assert_eq!(session, "shared");
+                assert_eq!(agent_id, "agent_a");
+                assert_eq!(objects, vec!["Head", "EyeLeft"]);
+                assert_eq!(ttl_secs, 45.0);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rel = Cli::try_parse_from([
+            "albedo",
+            "lease",
+            "release",
+            "--session",
+            "shared",
+            "--agent-id",
+            "agent_a",
+        ])
+        .expect("parse lease release");
+        match rel.command {
+            Commands::Lease(LeaseArgs {
+                action:
+                    LeaseCommand::Release {
+                        session,
+                        agent_id,
+                        objects,
+                    },
+            }) => {
+                assert_eq!(session, "shared");
+                assert_eq!(agent_id, "agent_a");
+                assert!(objects.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let lst = Cli::try_parse_from(["albedo", "lease", "list", "--session", "shared"])
+            .expect("parse lease list");
+        match lst.command {
+            Commands::Lease(LeaseArgs {
+                action: LeaseCommand::List { session },
+            }) => assert_eq!(session.as_deref(), Some("shared")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let opt = Cli::try_parse_from([
+            "albedo",
+            "optimize",
+            "--session",
+            "s1",
+            "--spec-json",
+            "@spec.json",
+            "--agent-id",
+            "agent_a",
+        ])
+        .expect("parse optimize");
+        match opt.command {
+            Commands::Optimize(args) => {
+                assert_eq!(args.session.as_deref(), Some("s1"));
+                assert_eq!(args.spec_json, "@spec.json");
+                assert_eq!(args.agent_id.as_deref(), Some("agent_a"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let render_shm = Cli::try_parse_from(["albedo", "render", "--out", "f.png", "--shm-out"])
+            .expect("parse render shm-out");
+        match render_shm.command {
+            Commands::Render(args) => assert!(args.shm_out),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let roi_shm = Cli::try_parse_from([
+            "albedo",
+            "roi",
+            "--object",
+            "EyeLeft",
+            "--out",
+            "eye.png",
+            "--shm-out",
+        ])
+        .expect("parse roi shm-out");
+        match roi_shm.command {
+            Commands::Roi(args) => assert!(args.shm_out),
             other => panic!("unexpected command: {other:?}"),
         }
     }

@@ -7,8 +7,15 @@ All communication between the Rust control plane (`albedo` daemon / CLI / MCP se
 - Request: `{"jsonrpc":"2.0","id":1,"method":"<method>","params":{...}}`
 - Response: `{"jsonrpc":"2.0","id":1,"result":{...}}` or `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"...","data":{...}}}`
 
-## Required Worker Methods (`albedo_worker`)
-Every scene-mutating or querying method accepts an optional `"session": "<session_id>"` (default `"default"`). Each session maps to an isolated `bpy.data.scenes["albedo_sess_<id>"]` inside the single persistent Blender MetalRT process, keeping GPU context, OIDN weights, and compiled kernels resident with zero cold boots.
+### Reserved Application Error Codes
+- `-32000`: Generic worker execution error (`ERR_WORKER_ERROR`)
+- `-32010`: Physical memory hard watermark exceeded (`ERR_MEMORY_BUDGET`)
+- `-32011`: Shared-scene collaborative lease conflict (`ERR_LEASE_CONFLICT`, carries `data.conflicts`)
+- `-32012`: Referenced session does not exist (`ERR_SESSION_NOT_FOUND`)
+- `-32013`: Resident worker unavailable or disconnected mid-request (`ERR_WORKER_UNAVAILABLE`)
+
+## Required Worker & Control-Plane Methods (`albedo-arbiter` + `albedo_worker`)
+Every scene-mutating or querying method accepts an optional `"session": "<session_id>"` (default `"default"`). Each session maps to an isolated `bpy.data.scenes["albedo_sess_<id>"]` inside the single persistent Blender MetalRT process, keeping GPU context, OIDN weights, and compiled kernels resident with zero cold boots. Mutating methods (`scene.apply_ir`, `solve_constraints`, `solve_lighting`, `agent.optimize_until`, `branch.checkout`) also accept an optional `"agent_id": "<id>"` (default `"anonymous"`) checked by the Rust arbiter against active collaborative object leases before forwarding to the worker.
 
 1. **`ping`** -> `{"ok": true, "blender_version": [5, 2, 1], "metalrt": true, "pid": 12345, "sessions": ["default"]}`
 2. **`health`** -> `{"pid": 12345, "blender_mem_bytes": ..., "blender_peak_bytes": ..., "sessions": [...], "active_session": "...", "loaded_blend": "..."}`
@@ -46,12 +53,43 @@ Every scene-mutating or querying method accepts an optional `"session": "<sessio
      - Returns `{lights, solved_weights, naive_weights, basis_a_s, basis_b_s, solve_ms, score_candidates_ms, candidate_speedup_est, additivity_max_err, condition_number, gram_bytes, weight_l2_err_pct (if target_weights given)}`.
 9. **`solve_constraints`** (`{"session": "s1", "object": "...", "targets": [{"metric": "height"|"width"|"depth"|"min_z"|"center_z", "value": 1.0}], "params": [{"kind": "modifier_input"|"transform", "target": "...", "min": 0.1, "max": 5.0}], "max_iters": 12}`)
    - Inverse procedural/geometry constraint solver using finite-difference sparse Jacobian + damped Gauss-Newton with automatic rollback if residual worsens.
-10. **`render`** (`{"session": "s1", "camera": null, "res": [960, 720], "samples": 64, "output_path": "...", "engine": "CYCLES"|"BLENDER_EEVEE", "curve_shape": "RIBBONS"|"THICK"}`)
-    - Persistent MetalRT Cycles or EEVEE render, returning `{output_path, elapsed_ms, res, samples, metalrt}`.
-11. **`render_roi`** (`{"session": "s1", "object": "...", "camera": null, "pad": 1.8, "res": [1024, 768], "samples": 48, "output_path": "..."}`)
-    - Projects target object's evaluated vertices into camera NDC, pads by `pad`, renders **only** that `R_BORDER | R_CROP` box at full optical resolution, returning `{output_path, border_ndc, crop_px, pixel_fraction, elapsed_ms}`.
+10. **`render`** (`{"session": "s1", "camera": null, "res": [960, 720], "samples": 64, "output_path": "...", "engine": "CYCLES"|"BLENDER_EEVEE", "curve_shape": "RIBBONS"|"THICK", "shm_out": false}`)
+    - Persistent MetalRT Cycles or EEVEE render, returning `{output_path, elapsed_ms, res, samples, metalrt}` (plus optional `shm_path` when `shm_out: true`).
+11. **`render_roi`** (`{"session": "s1", "object": "...", "camera": null, "pad": 1.8, "res": [1024, 768], "samples": 48, "output_path": "...", "shm_out": false}`)
+    - Projects target object's evaluated vertices into camera NDC, pads by `pad`, renders **only** that `R_BORDER | R_CROP` box at full optical resolution, returning `{output_path, border_ndc, crop_px, pixel_fraction, elapsed_ms}` (plus optional `shm_path` when `shm_out: true`).
 12. **`branch.snapshot`** (`{"session": "s1", "label": "..."}`) -> captures fast in-memory scene state (transforms, lights, cameras, materials, modifier inputs + optional mesh digest) and returns `{commit_id, root_hash, elapsed_ms}`.
 13. **`branch.checkout`** (`{"session": "s1", "commit_id": "..."}`) -> restores state atomically in milliseconds.
 14. **`branch.diff`** (`{"session": "s1", "from": "...", "to": "..."}`) -> returns exact typed delta of mutated objects/lights/materials.
 15. **`branch.bisect`** (`{"session": "s1", "commits": [...], "oracle_code": "..."}`) -> binary-searches commit list against `verify` to identify the exact first commit that introduced an oracle failure!
 16. **`export`** (`{"session": "s1", "format": "glb"|"usdz"|"blend", "output_path": "..."}`) -> auto-wires `CoatColor` vertex color attribute safely for glTF2 export, saves cleanly, returns `{output_path, bytes, elapsed_ms}`.
+17. **`lease.acquire`** (`{"session": "s1", "agent_id": "agent_a", "objects": ["Hero", "Key"], "ttl_secs": 60.0}`) — *handled directly in the Rust arbiter*
+    - Atomically checks whether any requested object is actively leased by a different `agent_id` in `session` (after pruning expired leases).
+    - If any conflict exists, mutates **no** lease state and returns JSON-RPC error `-32011` (`ERR_LEASE_CONFLICT`) with `data: {"conflicts": [{"session", "object", "owner", "remaining_secs"}]}`.
+    - If uncontested (or renewing leases already owned by `agent_id`), grants/refreshes TTLs and returns `{"ok": true, "session": "s1", "agent_id": "agent_a", "acquired": [...], "expires_in_secs": 60.0}`.
+18. **`lease.release`** (`{"session": "s1", "agent_id": "agent_a", "objects": ["Hero"] | null}`) — *handled directly in the Rust arbiter*
+    - Releases the specified objects owned by `agent_id` in `session` (or all objects owned by `agent_id` in `session` when `objects` is omitted/`null`). Never releases leases owned by another agent.
+    - Returns `{"ok": true, "session": "s1", "agent_id": "agent_a", "released": [...]}`. Closing a session via `session.close` automatically clears all leases in that session.
+19. **`lease.list`** (`{"session": "s1" | null}`) — *handled directly in the Rust arbiter*
+    - Prunes expired leases and returns all active leases (scoped to `session` when provided): `{"ok": true, "leases": [{"session", "object", "owner", "remaining_secs"}]}`.
+20. **`scene.skeleton`** (`{"session": "s1", "max_objects": 32}`)
+    - Returns an ultra-compact bounded world skeleton (scene counts, key spatial bounds, and at most `max_objects` prioritized objects) designed for tight-token-budget multi-agent orientation.
+21. **`scene.impact`** (`{"session": "s1", "object": "..." | null, "material": "..." | null}`)
+    - Computes the static dependency and blast-radius graph for a target object or material (parent/child hierarchy, modifier/constraint references, shared meshes/materials, and affected renderables) before mutation.
+22. **`agent.optimize_until`** (`{"session": "s1", "agent_id": "agent_a", "object": "...", "camera": null, "ground_z": 0.0, "checks": [...], "targets": [...], "params": [...], "max_iters": 12, "rollback_on_fail": true}`)
+    - Executes a bounded autonomous optimization loop inside the resident worker combining constraint/parameter updates with sub-10ms `verify` checks until targets and verification gates pass, rolling back automatically on regression. Guarded by arbiter lease checks across `object` and every `p["object"]` in `params`.
+
+## Binary Shared-Memory (`shm_out`) Frame Format (`ALBEDO01`)
+
+When `render` or `render_roi` is invoked with `"shm_out": true`, bulk pixel buffers are written atomically (write temp file + `rename`) under `/tmp/albedo-shm-<uid>/` (or `ALBEDO_SHM_DIR`) using the fixed **32-byte little-endian `ALBEDO01`** binary frame header followed by contiguous row-major pixel data, enabling zero-copy `mmap` readback in Rust (`albedo_proto::shm::ShmFrame`):
+
+| Byte Offset | Size | Field | Encoding / Validation |
+|---:|---:|---|---|
+| `0..8` | 8 B | `magic` | Exact ASCII bytes `b"ALBEDO01"` |
+| `8..12` | 4 B | `width` | `u32` little-endian (`1..=65536`) |
+| `12..16` | 4 B | `height` | `u32` little-endian (`1..=65536`) |
+| `16..20` | 4 B | `channels` | `u32` little-endian (`1..=64`, e.g. `4` for RGBA) |
+| `20..24` | 4 B | `dtype` | `u32` little-endian: `1` = IEEE-754 `f32` (4 B/elem), `2` = `u8` (1 B/elem) |
+| `24..32` | 8 B | `byte_len` | `u64` little-endian; MUST equal `width * height * channels * elem_bytes` |
+| `32..32+byte_len` | `byte_len` | `payload` | Contiguous row-major little-endian pixel bytes (32-byte header preserves 4-byte `f32` alignment under page-aligned `mmap`) |
+
+Readers MUST validate `magic`, positive dimension bounds, supported `dtype`, exact `byte_len` match against `width * height * channels * elem_bytes`, and exact total file length `32 + byte_len`.

@@ -18,9 +18,11 @@ import bpy
 from .branch import BranchStore
 from .inverse_gn import solve_constraints
 from .inverse_light import solve_lighting
+from .optimizer import optimize_until
 from .oracles import verify_scene
 from .render_engine import export_scene, render_roi, render_scene
 from .scene_ir import apply_ir, inspect_scene
+from .skeleton import analyze_scene_impact, build_scene_skeleton
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
@@ -301,6 +303,46 @@ class AlbedoWorkerServer:
         include_materials = bool(params.get("include_materials", True))
         return inspect_scene(sc, include_materials=include_materials)
 
+    def _handle_scene_skeleton(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        max_objects = int(params.get("max_objects", 128))
+        raw_max_tokens = params.get("max_tokens", 380)
+        max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else None
+        return build_scene_skeleton(sc, max_objects=max_objects, max_tokens=max_tokens)
+
+    def _handle_scene_impact(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        obj_name = params.get("object")
+        mat_name = params.get("material")
+        if not obj_name and not mat_name:
+            raise _RpcError(-32602, "scene.impact requires 'object' or 'material'")
+        return analyze_scene_impact(
+            sc,
+            object=str(obj_name) if obj_name else None,
+            material=str(mat_name) if mat_name else None,
+            change_kind=str(params["change_kind"]) if params.get("change_kind") else None,
+        )
+
+    def _handle_agent_optimize_until(self, params: dict[str, Any]) -> dict[str, Any]:
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        raw_max_evals = params.get("max_evals")
+        if raw_max_evals is None:
+            raw_max_evals = params.get("max_iters", 48)
+        return optimize_until(
+            sc,
+            branch_store=sess.branch_store,
+            camera=params.get("camera"),
+            ground_z=float(params.get("ground_z", 0.0)),
+            max_evals=int(raw_max_evals),
+            time_budget_ms=float(params.get("time_budget_ms", 500.0)),
+            checks=params.get("checks"),
+            targets=params.get("targets"),
+            params=params.get("params"),
+            stop_loss=float(params.get("stop_loss", 1e-4)),
+            default_object=str(params["object"]) if params.get("object") else None,
+            rollback_on_fail=bool(params.get("rollback_on_fail", False)),
+        )
+
     def _handle_scene_apply_ir(self, params: dict[str, Any]) -> dict[str, Any]:
         _, sc = self._ensure_session_scene(params.get("session"))
         ops = params.get("ops")
@@ -359,6 +401,7 @@ class AlbedoWorkerServer:
             output_path=str(params.get("output_path") or ""),
             engine=str(params.get("engine") or "CYCLES"),
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+            shm_out=bool(params.get("shm_out", False)),
         )
 
     def _handle_render_roi(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -373,6 +416,7 @@ class AlbedoWorkerServer:
             res=params.get("res") or (1024, 768),
             samples=int(params.get("samples", 48)),
             output_path=str(params.get("output_path") or ""),
+            shm_out=bool(params.get("shm_out", False)),
         )
 
     def _handle_branch_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -438,7 +482,10 @@ class AlbedoWorkerServer:
             "session.open": self._handle_session_open,
             "session.close": self._handle_session_close,
             "scene.inspect": self._handle_scene_inspect,
+            "scene.skeleton": self._handle_scene_skeleton,
+            "scene.impact": self._handle_scene_impact,
             "scene.apply_ir": self._handle_scene_apply_ir,
+            "agent.optimize_until": self._handle_agent_optimize_until,
             "verify": self._handle_verify,
             "solve_lighting": self._handle_solve_lighting,
             "solve_constraints": self._handle_solve_constraints,

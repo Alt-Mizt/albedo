@@ -20,6 +20,12 @@ pub const METHOD_BRANCH_CHECKOUT: &str = "branch.checkout";
 pub const METHOD_BRANCH_DIFF: &str = "branch.diff";
 pub const METHOD_BRANCH_BISECT: &str = "branch.bisect";
 pub const METHOD_EXPORT: &str = "export";
+pub const METHOD_LEASE_ACQUIRE: &str = "lease.acquire";
+pub const METHOD_LEASE_RELEASE: &str = "lease.release";
+pub const METHOD_LEASE_LIST: &str = "lease.list";
+pub const METHOD_SCENE_SKELETON: &str = "scene.skeleton";
+pub const METHOD_SCENE_IMPACT: &str = "scene.impact";
+pub const METHOD_AGENT_OPTIMIZE_UNTIL: &str = "agent.optimize_until";
 
 /// Control-plane status and store methods intercepted by the Rust arbiter.
 pub const METHOD_ARBITER_STATUS: &str = "arbiter.status";
@@ -32,6 +38,8 @@ pub const METHOD_MEMORY_EVICT: &str = "memory.evict";
 
 /// Default session identifier when omitted.
 pub const DEFAULT_SESSION: &str = "default";
+/// Default collaborative lease TTL in seconds.
+pub const DEFAULT_LEASE_TTL_SECS: f64 = 60.0;
 
 /// Memory pressure tier determined by the arbiter watermarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +127,29 @@ pub struct SceneInspectParams {
 pub struct SceneApplyIrParams {
     #[serde(default = "default_session_string")]
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub ops: Vec<Value>,
+}
+
+/// Parameters for `scene.skeleton`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneSkeletonParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_objects: Option<usize>,
+}
+
+/// Parameters for `scene.impact`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneImpactParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
 }
 
 /// Parameters for `verify`.
@@ -142,6 +172,8 @@ pub struct VerifyParams {
 pub struct SolveLightingParams {
     #[serde(default = "default_session_string")]
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +219,8 @@ pub struct ConstraintParam {
 pub struct SolveConstraintsParams {
     #[serde(default = "default_session_string")]
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub object: String,
     pub targets: Vec<ConstraintTarget>,
     pub params: Vec<ConstraintParam>,
@@ -210,6 +244,8 @@ pub struct RenderParams {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_shape: Option<String>,
+    #[serde(default)]
+    pub shm_out: bool,
 }
 
 /// Parameters for `render_roi`.
@@ -227,6 +263,8 @@ pub struct RenderRoiParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<u32>,
     pub output_path: String,
+    #[serde(default)]
+    pub shm_out: bool,
 }
 
 /// Parameters for `branch.snapshot`.
@@ -243,6 +281,8 @@ pub struct BranchSnapshotParams {
 pub struct BranchCheckoutParams {
     #[serde(default = "default_session_string")]
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub commit_id: String,
 }
 
@@ -273,8 +313,105 @@ pub struct ExportParams {
     pub output_path: String,
 }
 
+/// Parameters for `lease.acquire`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseAcquireParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    pub agent_id: String,
+    pub objects: Vec<String>,
+    #[serde(default = "default_lease_ttl_secs")]
+    pub ttl_secs: f64,
+}
+
+/// Parameters for `lease.release`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseReleaseParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<Vec<String>>,
+}
+
+/// Parameters for `lease.list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// Active lease descriptor returned by `lease.list` and conflict reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseConflict {
+    pub session: String,
+    pub object: String,
+    pub owner: String,
+    pub remaining_secs: f64,
+}
+
+/// Active lease entry returned by `lease.list`.
+pub type LeaseEntry = LeaseConflict;
+
+/// Result returned by `lease.acquire`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseAcquireResult {
+    pub ok: bool,
+    pub session: String,
+    pub agent_id: String,
+    pub acquired: Vec<String>,
+    pub expires_in_secs: f64,
+}
+
+/// Result returned by `lease.release`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseReleaseResult {
+    pub ok: bool,
+    pub session: String,
+    pub agent_id: String,
+    pub released: Vec<String>,
+}
+
+/// Result returned by `lease.list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeaseListResult {
+    pub ok: bool,
+    pub leases: Vec<LeaseEntry>,
+}
+
+/// Parameters for `agent.optimize_until`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeUntilParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iters: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_on_fail: Option<bool>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
 fn default_session_string() -> String {
     DEFAULT_SESSION.to_owned()
+}
+
+const fn default_lease_ttl_secs() -> f64 {
+    DEFAULT_LEASE_TTL_SECS
 }
 
 const fn default_true() -> bool {
@@ -300,6 +437,7 @@ mod tests {
 
         let solve = SolveLightingParams {
             session: "s2".into(),
+            agent_id: Some("agent_lit".into()),
             camera: None,
             lights: Some(vec!["Key".into(), "Rim".into()]),
             target_exr: None,
@@ -315,6 +453,31 @@ mod tests {
         let s_enc = serde_json::to_string(&solve).expect("serialize");
         let s_dec: SolveLightingParams = serde_json::from_str(&s_enc).expect("deserialize");
         assert_eq!(s_dec, solve);
+
+        let lease_acq: LeaseAcquireParams =
+            serde_json::from_str(r#"{"agent_id":"agent_a","objects":["Hero","Key"]}"#)
+                .expect("deserialize lease acquire defaults");
+        assert_eq!(lease_acq.session, DEFAULT_SESSION);
+        assert_eq!(lease_acq.ttl_secs, DEFAULT_LEASE_TTL_SECS);
+        assert_eq!(lease_acq.objects, vec!["Hero", "Key"]);
+
+        let opt: OptimizeUntilParams = serde_json::from_str(
+            r#"{"session":"s3","agent_id":"a1","object":"Hero","max_iters":8,"custom_tol":0.01}"#,
+        )
+        .expect("deserialize optimize_until");
+        assert_eq!(opt.session, "s3");
+        assert_eq!(opt.agent_id.as_deref(), Some("a1"));
+        assert_eq!(opt.object.as_deref(), Some("Hero"));
+        assert_eq!(opt.max_iters, Some(8));
+        assert_eq!(opt.extra.get("custom_tol"), Some(&serde_json::json!(0.01)));
+
+        let render: RenderParams =
+            serde_json::from_str(r#"{"output_path":"out.png"}"#).expect("render defaults");
+        assert!(!render.shm_out);
+        let render_shm: RenderParams =
+            serde_json::from_str(r#"{"output_path":"out.png","shm_out":true}"#)
+                .expect("render shm_out");
+        assert!(render_shm.shm_out);
     }
 
     #[test]

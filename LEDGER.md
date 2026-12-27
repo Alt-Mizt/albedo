@@ -1,9 +1,9 @@
 # Albedo — Engineering Ledger
 
 ## Current Status
-**Milestone 1: COMPLETE (Verified live on Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS).**
+**Milestone 2: COMPLETE (Verified live on Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS).**
 
-Delivered compiled Rust `albedo` binary (`serve`, `mcp`, `status`, `open`, `close`, `inspect`, `verify`, `solve-light`, `roi`, `render`, `branch`, `export`, `rpc`), resident persistent Blender 5.2 MetalRT worker, adversarial oracle verification suite, live 4-agent M3 benchmark, live 489,531-hair tiger inverse-lighting proof, and 8 verified surgical C++/Metal patches for `blender-v5.2-release`.
+Delivered compiled Rust `albedo` v0.2 binary (`21` typed MCP tools, shared-scene collaborative object leases with `-32011` enforcement, zero-copy `ALBEDO01` `mmap` SHM frame bus, `skeleton`/`impact`/`optimize`/`lease` CLI subcommands), resident persistent Blender 5.2 MetalRT worker (`agent.optimize_until`, `scene.skeleton`, `scene.impact`, `shm_out`, X-Ray oracles, unbiased 2-basis & 3-way inverse lighting), turnkey macOS/Linux patched-Blender build & A/B benchmark harness (`.github/workflows/build-patched-blender.yml`, `scripts/build-patched-blender.sh`, `scripts/bench-ab-blender.py`), and 8 verified surgical C++/Metal patches for `blender-v5.2-release`.
 
 ## Standing Rules
 - Every number reported must come from a live measured run on real hardware.
@@ -17,6 +17,9 @@ Delivered compiled Rust `albedo` binary (`serve`, `mcp`, `status`, `open`, `clos
 | **M1-A: Rust Control Plane** | `albedo-proto`, `albedo-arbiter` (macOS `proc_pid_rusage` OOM shield), `albedo-store` (`XXH3-128` Merkle branches), `albedo-cli` (`serve` / `mcp` 2024-11-05 / CLI) | `done` | `28/28` Rust unit & integration tests pass; `target/release/albedo` built (`2.1 MiB`); live MCP stdio `initialize` + `15` tools + `tools/call` verified |
 | **M1-B: Persistent Blender Worker** | `worker/albedo_worker/`: Unix socket server, multi-session isolation, X-Ray oracles, unbiased 2-basis & 3-way cyclic smooth-glint inverse lighting (`B_0` emission separation), inverse GN solver, `SceneIR`, `render_roi`, fast `branch` | `done` | Idle `122.3 MiB` MetalRT footprint (`1.51%` of 8 GB RAM); `5.26 ms` clean oracle pass; `0.198%` studio & `2.27%` 489k-hair tiger weight recovery |
 | **M1-C: Adversarial Suite & 5.2 Patch Queue** | `tests/` adversarial fixtures + live 4-agent M3 benchmark + 8 verified `.patch` diffs in `patches/blender-5.2/` | `done` | All `8/8` patches pass `git apply --check` individually and sequentially against `blender-v5.2-release` (`7ff2de0b`); all 5 live M3 E2E suites green |
+| **M2-A: Collaborative Leases, SHM & 21 MCP Tools** | `albedo-arbiter/src/lease.rs` (`-32011` conflict enforcement), `albedo-proto/src/shm.rs` (`ALBEDO01` 32B `mmap` frames), CLI `skeleton`/`impact`/`lease`/`optimize`, `21` MCP tools | `done` | **`39/39`** Rust unit & daemon tests pass, `0` clippy warnings, compiled `target/release/albedo` (`2.32 MiB`), live 21-tool MCP verified |
+| **M2-B: Optimizer, Skeleton, Impact & SHM Worker** | `worker/albedo_worker/{optimizer,skeleton,shm}.py`, `shm_out` on `render`/`render_roi` | `done` | Live M3: `366`-token tiger skeleton (`0.34 ms`), `impact` (`0.02–0.07 ms`), `optimize_until` double-defect repair in `2` evals (`14.4 ms`, `0` errors), `ALBEDO01` zero-copy ROI readback verified |
+| **M2-C: Patched-Blender CI/Build & M2 Live Suite** | `scripts/build-patched-blender.sh`, `scripts/bench-ab-blender.py`, `.github/workflows/build-patched-blender.yml`, `tests/test_m2_features.py` | `done` | Dry-run verified `8/8` patches on `7ff2de0b`; `tests/test_m2_features.py --tiger` 100% green |
 
 ## Milestone 1 Live Measured Benchmarks (Apple M3, 8 GB RAM, Blender 5.2.1 LTS)
 - **Idle daemon + resident MetalRT worker:** `1.61 MiB` Rust daemon + `122.3 MiB` Blender 5.2.1 MetalRT worker = **`123.9 MiB` (`1.51%` of 8 GB RAM)**, `p50` status RTT `0.056 ms`.
@@ -31,8 +34,14 @@ Delivered compiled Rust `albedo` binary (`serve`, `mcp`, `status`, `open`, `clos
   - Procedural emissive studio (blind EXR target, fixed emission `B_0 = 0.120`): recovered `[1.5966, 0.3484, 1.9033, 0.4992]` vs `[1.6, 0.35, 1.9, 0.5]` (**`0.198%`** relative L2 error), `additivity_max_err = 0.0`, `512` rigs scored in **`0.57 ms`**, `253.7×` estimated speedup.
   - 489,531-hair Royal Bengal Tiger (`panthera_tigris.blend`, `Light_Eye_Catch` + World fixed in `B_0`): recovered `[1.5942, 0.3116, 1.9432, 0.5029]` vs `[1.6, 0.35, 1.9, 0.5]` (**`2.27%`** relative L2 error via 3-way cyclic smooth-glint-rejected U-statistic, vs `104%` naive single-basis fit), `additivity_max_err = 0.0`, `512` rigs scored in **`1.26 ms`**, `solve_wall_s = 6.14 s` (including cold BVH + target synthesis), **`307.61 s`** measured across `254` actual brute-force renders -> **`50.10×` measured lower-bound speedup** (`~101×` full 512-rig equivalent).
 
-## Next Milestone Candidates (Milestone 2)
-1. Compile patched Blender 5.2 (`patches/blender-5.2/0001..0008`) on Apple Silicon M3 and benchmark `E0/E1` wall-time and RAM improvements against stock 5.2.1 LTS on `panthera_tigris.blend`.
-2. Upstream bug-fix PRs (`0001`, `0002`, `0003`, `0004`, `0005`) to `projects.blender.org`.
-3. Zero-copy POSIX shared-memory (`mmap`) EXR/float32 image transport between worker and Rust control plane + direct Metal/MPS GPU Gram reduction.
-4. Elastic remote GPU overflow (`XXH3-128` Merkle delta sync to cloud GPUs).
+## Milestone 2 Live Measured Results (Apple M3, 8 GB RAM, Blender 5.2.1 LTS)
+- **Rust control plane:** `39/39` unit & daemon tests pass, `0` clippy warnings, release binary `2.32 MiB`.
+- **Shared-scene collaborative object leases (`tests/test_m2_features.py`):** `3/3` conflicts rejected (`-32011`), concurrent dual-agent edits in one shared session, clean lease release and ownership handoff (`Eye` transferred `agent_a -> agent_b`).
+- **Compact `scene.skeleton` & `scene.impact`:** 489,531-hair `panthera_tigris.blend` (`23` objects, `221,490` tris, `489,531` curves) compressed to **`366` tokens** (`0.34 ms`); material/object `impact` computed in **`0.02–0.07 ms`**.
+- **Zero-LLM-turn `agent.optimize_until`:** Fixed simultaneous buried eye + floating block (`initial_loss = 25.90 -> 1.22`, `0` errors) in **`2` evaluations (`14.4 ms`)**; coupled Geometry Nodes `modifier_input` + grounding height target converged to `1.800000 m` exact in `11` evals (`48.3 ms`).
+- **Zero-copy `ALBEDO01` POSIX `mmap` SHM bus (`shm_out=True`):** `render_roi` emitted `137×137` px float32 RGBA (`300,304` payload bytes, verified `ALBEDO01` magic + non-zero radiance via standalone `mmap` reader).
+
+## Next Milestone Candidates (Milestone 3)
+1. Compile patched Blender 5.2 (`0001..0008`) on ephemeral Linux VM (cross-platform C++ verification) and Apple Silicon `macos-15` runner (full Metal/MetalRT binary), then run `scripts/bench-ab-blender.py --strict`.
+2. Upstream pure bug-fix PRs (`0001`, `0002`, `0003`, `0004`, `0005`) to `projects.blender.org`.
+3. Direct Metal/MPS GPU Gram reduction for `solve_lighting` + elastic remote GPU overflow (`XXH3-128` Merkle delta sync).

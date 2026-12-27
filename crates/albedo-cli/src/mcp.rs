@@ -7,11 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use albedo_proto::{
-    METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT, METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF,
-    METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT, METHOD_PING, METHOD_RENDER, METHOD_RENDER_ROI,
-    METHOD_SCENE_APPLY_IR, METHOD_SCENE_INSPECT, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
-    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId,
-    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
+    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
+    METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
+    METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_PING, METHOD_RENDER,
+    METHOD_RENDER_ROI, METHOD_SCENE_APPLY_IR, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
+    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId, RpcRequest, RpcResponse,
+    UnixRpcClient, read_ndjson, write_ndjson,
 };
 use serde_json::{Value, json};
 
@@ -270,10 +272,13 @@ pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "albedo_session_open" => Some(METHOD_SESSION_OPEN),
         "albedo_session_close" => Some(METHOD_SESSION_CLOSE),
         "albedo_inspect" => Some(METHOD_SCENE_INSPECT),
+        "albedo_skeleton" => Some(METHOD_SCENE_SKELETON),
+        "albedo_impact" => Some(METHOD_SCENE_IMPACT),
         "albedo_apply_ir" => Some(METHOD_SCENE_APPLY_IR),
         "albedo_verify" => Some(METHOD_VERIFY),
         "albedo_solve_lighting" => Some(METHOD_SOLVE_LIGHTING),
         "albedo_solve_constraints" => Some(METHOD_SOLVE_CONSTRAINTS),
+        "albedo_optimize_until" => Some(METHOD_AGENT_OPTIMIZE_UNTIL),
         "albedo_render_roi" => Some(METHOD_RENDER_ROI),
         "albedo_render" => Some(METHOD_RENDER),
         "albedo_branch_snapshot" => Some(METHOD_BRANCH_SNAPSHOT),
@@ -281,6 +286,9 @@ pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "albedo_branch_diff" => Some(METHOD_BRANCH_DIFF),
         "albedo_branch_bisect" => Some(METHOD_BRANCH_BISECT),
         "albedo_export" => Some(METHOD_EXPORT),
+        "albedo_lease_acquire" => Some(METHOD_LEASE_ACQUIRE),
+        "albedo_lease_release" => Some(METHOD_LEASE_RELEASE),
+        "albedo_lease_list" => Some(METHOD_LEASE_LIST),
         _ => None,
     }
 }
@@ -332,6 +340,29 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "albedo_skeleton",
+            "description": "Return an ultra-compact bounded world skeleton summarizing top objects, bounds, and counts within tight token budgets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "max_objects": { "type": "integer", "minimum": 1, "description": "Maximum number of scene objects to include in the skeleton." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_impact",
+            "description": "Compute the downstream dependency and blast-radius graph for a target scene object or material before mutating it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "object": { "type": ["string", "null"], "description": "Scene object name to inspect impact for." },
+                    "material": { "type": ["string", "null"], "description": "Material name to inspect impact for." }
+                }
+            }
+        }),
+        json!({
             "name": "albedo_apply_ir",
             "description": "Apply declarative, context-free SceneIR mutations (primitives, transforms, lights, cameras, PBR materials, bulk mesh/fcurve uploads, deletes) with zero bpy.ops overhead.",
             "inputSchema": {
@@ -339,6 +370,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["ops"],
                 "properties": {
                     "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for shared-scene lease validation." },
                     "ops": {
                         "type": "array",
                         "description": "Ordered list of SceneIR operation objects.",
@@ -374,6 +406,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for shared-scene lease validation." },
                     "camera": { "type": ["string", "null"] },
                     "lights": { "type": ["array", "null"], "items": { "type": "string" } },
                     "target_exr": { "type": ["string", "null"] },
@@ -396,6 +429,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["object", "targets", "params"],
                 "properties": {
                     "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for shared-scene lease validation." },
                     "object": { "type": "string" },
                     "targets": {
                         "type": "array",
@@ -426,6 +460,25 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "albedo_optimize_until",
+            "description": "Run a bounded autonomous optimization loop inside the resident worker until target metrics and verification oracles pass (with rollback safety).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for shared-scene lease validation." },
+                    "object": { "type": ["string", "null"] },
+                    "camera": { "type": ["string", "null"] },
+                    "ground_z": { "type": "number", "default": 0.0 },
+                    "checks": { "type": "array", "items": { "type": "string" } },
+                    "targets": { "type": "array", "items": { "type": "object" } },
+                    "params": { "type": "array", "items": { "type": "object" } },
+                    "max_iters": { "type": "integer", "default": 12 },
+                    "rollback_on_fail": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
             "name": "albedo_render_roi",
             "description": "Project a target object into camera NDC and render only the padded cropped region at full optical resolution.",
             "inputSchema": {
@@ -438,7 +491,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "pad": { "type": "number", "default": 1.8 },
                     "res": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                     "samples": { "type": "integer", "default": 48 },
-                    "output_path": { "type": "string" }
+                    "output_path": { "type": "string" },
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." }
                 }
             }
         }),
@@ -455,7 +509,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "samples": { "type": "integer", "default": 64 },
                     "output_path": { "type": "string" },
                     "engine": { "type": "string", "enum": ["CYCLES", "BLENDER_EEVEE"] },
-                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"] }
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"] },
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." }
                 }
             }
         }),
@@ -478,6 +533,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["commit_id"],
                 "properties": {
                     "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for exclusive-session lease validation." },
                     "commit_id": { "type": "string" }
                 }
             }
@@ -518,6 +574,50 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "session": { "type": "string", "default": "default" },
                     "format": { "type": "string", "enum": ["glb", "usdz", "blend"] },
                     "output_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_lease_acquire",
+            "description": "Atomically acquire or renew exclusive collaborative object leases in a session with automatic TTL expiration.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "objects"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string", "description": "Unique identifier for the acquiring agent." },
+                    "objects": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Scene object names to lock exclusively."
+                    },
+                    "ttl_secs": { "type": "number", "default": 60.0, "exclusiveMinimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_lease_release",
+            "description": "Release specified object leases (or all leases owned by agent_id in the session when objects is omitted).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "agent_id": { "type": "string" },
+                    "objects": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_lease_list",
+            "description": "List all active (non-expired) collaborative object leases across all sessions or a specific session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": ["string", "null"] }
                 }
             }
         }),
@@ -585,7 +685,31 @@ mod tests {
                 }),
             ),
         )
-        .expect("encode tools/call");
+        .expect("encode tools/call verify");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                4,
+                "tools/call",
+                json!({
+                    "name": "albedo_lease_acquire",
+                    "arguments": { "session": "s1", "agent_id": "agent_a", "objects": ["Hero"], "ttl_secs": 30.0 }
+                }),
+            ),
+        )
+        .expect("encode tools/call lease_acquire");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                5,
+                "tools/call",
+                json!({
+                    "name": "albedo_skeleton",
+                    "arguments": { "session": "s1", "max_objects": 16 }
+                }),
+            ),
+        )
+        .expect("encode tools/call skeleton");
 
         let mut reader = Cursor::new(input);
         let mut output = Vec::new();
@@ -602,9 +726,15 @@ mod tests {
             .expect("tools/list response");
         let r3: RpcResponse = read_ndjson(&mut resp_cursor)
             .expect("read r3")
-            .expect("tools/call response");
-        let r4: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
-        assert!(r4.is_none(), "notification must not emit a response");
+            .expect("tools/call verify response");
+        let r4: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r4")
+            .expect("tools/call lease_acquire response");
+        let r5: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r5")
+            .expect("tools/call skeleton response");
+        let r6: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
+        assert!(r6.is_none(), "notification must not emit a response");
 
         // Validate initialize response.
         assert_eq!(r1.id, RpcId::Number(1));
@@ -612,27 +742,58 @@ mod tests {
         assert_eq!(init_res["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
         assert_eq!(init_res["serverInfo"]["name"], json!("albedo"));
 
-        // Validate tools/list exposes all 15 Albedo tools with JSON schemas.
+        // Validate tools/list exposes all 21 Albedo tools with JSON schemas.
         assert_eq!(r2.id, RpcId::Number(2));
         let tools_res = r2.into_result().expect("tools/list ok");
         let tools = tools_res["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 21);
+        let mut tool_names = std::collections::BTreeSet::new();
         for tool in tools {
             let name = tool["name"].as_str().expect("tool name");
+            assert!(
+                tool_names.insert(name.to_owned()),
+                "duplicate MCP tool name: {name}"
+            );
             assert!(
                 map_tool_to_rpc_method(name).is_some(),
                 "tool {name} missing RPC mapping"
             );
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
         }
+        for required_new in [
+            "albedo_lease_acquire",
+            "albedo_lease_release",
+            "albedo_lease_list",
+            "albedo_skeleton",
+            "albedo_impact",
+            "albedo_optimize_until",
+        ] {
+            assert!(
+                tool_names.contains(required_new),
+                "missing Milestone 2 tool: {required_new}"
+            );
+        }
 
-        // Validate tools/call forwarded cleanly to `verify`.
+        // Validate tools/call forwarded cleanly to `verify`, `lease.acquire`, and `scene.skeleton`.
         assert_eq!(r3.id, RpcId::Number(3));
-        let call_res = r3.into_result().expect("tools/call ok");
-        assert_eq!(call_res["isError"], json!(false));
-        assert_eq!(exec.calls.len(), 1);
+        assert_eq!(
+            r3.into_result().expect("verify ok")["isError"],
+            json!(false)
+        );
+        assert_eq!(r4.id, RpcId::Number(4));
+        assert_eq!(r4.into_result().expect("lease ok")["isError"], json!(false));
+        assert_eq!(r5.id, RpcId::Number(5));
+        assert_eq!(
+            r5.into_result().expect("skeleton ok")["isError"],
+            json!(false)
+        );
+        assert_eq!(exec.calls.len(), 3);
         assert_eq!(exec.calls[0].0, METHOD_VERIFY);
         assert_eq!(exec.calls[0].1["session"], json!("s1"));
+        assert_eq!(exec.calls[1].0, METHOD_LEASE_ACQUIRE);
+        assert_eq!(exec.calls[1].1["agent_id"], json!("agent_a"));
+        assert_eq!(exec.calls[2].0, METHOD_SCENE_SKELETON);
+        assert_eq!(exec.calls[2].1["max_objects"], json!(16));
     }
 
     #[test]

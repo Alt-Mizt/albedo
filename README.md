@@ -19,6 +19,10 @@ All numbers below were measured directly on an Apple M3 (10-core MetalRT GPU, 8 
 | 512-rig inverse lighting search — procedural emissive studio (blind EXR only) | `~512` full Cycles renders | **`2.20 s`** wall · **`0.57 ms`** to score 512 rigs · **`0.198%`** weight L2 error · `additivity_max_err = 0.0` | **`253.7×`** estimated speedup |
 | 512-rig inverse lighting search — **489,531-hair Royal Bengal Tiger** (`panthera_tigris.blend`, fixed `Light_Eye_Catch` + World) | **`307.61 s`** measured for just `254` brute-force renders (`~620 s` for `512`) | **`6.14 s`** total (incl. cold BVH + target synthesis) · **`1.26 ms`** to score 512 rigs · **`2.27%`** weight L2 error (vs `104%` naive single-basis fit) | **`>50.1×`** measured lower bound (`~101×` full 512-rig equivalent) |
 | Regression root-cause search (`branch.bisect`) | Manual `.blend` rollback | Binary-searches commit DAG against `verify` oracles, pinpointing exact `first_bad_edit` | $O(\log N)$ automated bisect |
+| Zero-LLM-turn auto-repair (`agent.optimize_until`) | Multiple VLM + render turns (minutes) | Fixes simultaneous buried eye + floating block (`25.90 -> 1.22` loss, **`0` errors**) in **`2` evaluations (`14.4 ms`)**; GN slider targets exact in `48.3 ms` | **`>1,000×`** faster repair loop |
+| Compact scene graph & blast-radius (`scene.skeleton` / `scene.impact`) | Full object dump (`5k–20k` tokens) | 489,531-hair tiger compressed to **`366` tokens** in **`0.34 ms`**; depsgraph/material `impact` in **`0.02–0.07 ms`** | **`~30×`** fewer context tokens |
+| Shared-scene multi-agent leases (`lease.*`) | Race conditions / clobbered edits | Atomic object-level TTL locks in Rust arbiter (`-32011` on conflict), concurrent dual-agent edits + clean handoff | Conflict-free shared-scene editing |
+| Zero-copy binary frame bus (`shm_out`) | PNG/EXR disk decode overhead | Direct `mmap` 32-byte `ALBEDO01` float32/u8 RGBA frames (`137×137` ROI = `300 KB` payload) | Zero-copy Rust/Python handoff |
 
 ---
 
@@ -35,20 +39,21 @@ Albedo strictly separates its permissive control plane from the resident Blender
  │  Rust Control Plane (`crates/*`, Apache-2.0)                       │
  │  • `albedo-proto`   Typed NDJSON wire protocol & Unix RPC client   │
  │  • `albedo-arbiter` Single-worker supervisor, latency tracker,     │
+ │                     shared-scene object lease locks (`-32011`),    │
  │                     macOS `proc_pid_rusage` (`ri_phys_footprint`)  │
  │                     OOM shield (55% soft evict / 72% hard reject)  │
  │  • `albedo-store`   Content-addressed `XXH3-128` Merkle branch DAG │
  │  • `albedo-cli`     Unified `albedo` binary (`serve`, `mcp`, CLI)  │
  └────────────────────────────────────────────────────────────────────┘
                                   │
-                       Local Unix Domain Socket
+                  Unix Socket + `ALBEDO01` mmap SHM
                                   ▼
  ┌────────────────────────────────────────────────────────────────────┐
  │  Resident Blender 5.2 MetalRT Worker (`worker/albedo_worker/`)     │
  │  • Multi-session `bpy.data.scenes` isolation inside 1 GPU process  │
  │  • Declarative context-free `SceneIR` + `foreach_set` bulk ops     │
- │  • Sub-10ms X-Ray Oracles (BVH overlap, 26-ray visibility/escape,  │
- │    grounding, camera framing, shader/glTF lint, radiance probe)    │
+ │  • Sub-10ms X-Ray Oracles + `agent.optimize_until` inner loop      │
+ │  • `<400`-token `scene.skeleton` + depsgraph `scene.impact`        │
  │  • Exact Unbiased Inverse Lighting (2-basis & 3-way cyclic smooth  │
  │    glint-rejected U-statistic with `B_0` fixed-emission split)     │
  │  • Inverse Geometry Nodes / transform Gauss-Newton solver          │
@@ -139,8 +144,20 @@ This produces `target/release/albedo`.
 # Solve lighting weights against a linear OpenEXR target
 ./target/release/albedo solve-light --session hero --target-exr /path/to/target.exr --apply
 
-# Render a tightly cropped ROI around a single object at full optical resolution
-./target/release/albedo roi --session hero --object Eye_L --pad 1.8 --samples 48 --out eye_roi.png
+# Compact <400-token scene graph & depsgraph blast-radius forecast
+./target/release/albedo skeleton --session hero
+./target/release/albedo impact --session hero --material Mat_Tiger_Iris
+
+# Shared-scene collaborative object leases across parallel agents
+./target/release/albedo lease acquire --session hero --agent-id agent_a --objects Body,Eye --ttl-secs 30
+./target/release/albedo lease list --session hero
+./target/release/albedo lease release --session hero --agent-id agent_a --objects Eye
+
+# Zero-LLM-turn inner-loop auto-repair against X-Ray oracles
+./target/release/albedo optimize --session hero --spec-json @optimize_spec.json
+
+# Render a tightly cropped ROI around a single object (optionally emitting zero-copy SHM frame)
+./target/release/albedo roi --session hero --object Eye_L --pad 1.8 --samples 48 --shm-out --out eye_roi.png
 
 # Snapshot, diff, checkout, or bisect scene history
 ./target/release/albedo branch snapshot --session hero --label "before-tweaks"
@@ -151,7 +168,7 @@ This produces `target/release/albedo`.
 ```
 
 ### Connect via MCP (`2024-11-05` stdio)
-Albedo exposes all 15 typed tools (`albedo_status`, `albedo_session_open`, `albedo_session_close`, `albedo_inspect`, `albedo_apply_ir`, `albedo_verify`, `albedo_solve_lighting`, `albedo_solve_constraints`, `albedo_render_roi`, `albedo_render`, `albedo_branch_snapshot`, `albedo_branch_checkout`, `albedo_branch_diff`, `albedo_branch_bisect`, `albedo_export`) over standard MCP stdio, with optional `--auto-start`:
+Albedo exposes all **21** typed tools (`albedo_status`, `albedo_session_open`, `albedo_session_close`, `albedo_inspect`, `albedo_skeleton`, `albedo_impact`, `albedo_apply_ir`, `albedo_verify`, `albedo_optimize_until`, `albedo_solve_lighting`, `albedo_solve_constraints`, `albedo_render_roi`, `albedo_render`, `albedo_branch_snapshot`, `albedo_branch_checkout`, `albedo_branch_diff`, `albedo_branch_bisect`, `albedo_lease_acquire`, `albedo_lease_release`, `albedo_lease_list`, `albedo_export`) over standard MCP stdio, with optional `--auto-start`:
 
 ```json
 {
@@ -181,8 +198,26 @@ Run the live adversarial, multi-agent M3, and inverse-lighting test suites again
 ```sh
 ./target/release/albedo serve --socket /tmp/albedo-check.sock
 python3 tests/test_oracles_adversarial.py --socket /tmp/albedo-check.sock
+python3 tests/test_m2_features.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend
 python3 tests/bench_multi_agent_m3.py --socket /tmp/albedo-check.sock
 python3 tests/test_inverse_light_live.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend
+```
+
+### Building Patched Blender 5.2 (`0001`–`0008`)
+Compile patched Blender 5.2 locally (macOS Apple Silicon or Linux) or via GitHub Actions (`.github/workflows/build-patched-blender.yml` on `macos-15`), then run the stock-vs-patched A/B fidelity & speedup benchmark:
+
+```sh
+# Dry-run patch + toolchain check (zero disk mutations)
+./scripts/build-patched-blender.sh --dry-run --blender-src /path/to/blender-5.2
+
+# Full patched build (requires >= 20 GiB free disk)
+./scripts/build-patched-blender.sh --blender-src /path/to/blender-5.2 --build-dir /path/to/build-albedo
+
+# Stock vs patched A/B regression & speedup comparison (enforces PSNR >= 42 dB with --strict)
+python3 scripts/bench-ab-blender.py \
+  --stock-blender /Applications/Blender.app/Contents/MacOS/Blender \
+  --patched-blender /path/to/build-albedo/bin/Blender.app/Contents/MacOS/Blender \
+  --blend /path/to/panthera_tigris.blend --strict
 ```
 
 ---

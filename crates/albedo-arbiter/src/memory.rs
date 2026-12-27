@@ -1,8 +1,9 @@
 //! Unified Memory telemetry (`proc_pid_rusage` on macOS) and hard OOM admission guard.
 
 use albedo_proto::{
-    METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
-    METHOD_SOLVE_LIGHTING, MemoryPressure, MemoryStatus,
+    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI,
+    METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, MemoryPressure,
+    MemoryStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -232,6 +233,7 @@ pub fn is_heavy_method(method: &str) -> bool {
             | METHOD_RENDER_ROI
             | METHOD_SOLVE_LIGHTING
             | METHOD_SOLVE_CONSTRAINTS
+            | METHOD_AGENT_OPTIMIZE_UNTIL
             | METHOD_SESSION_OPEN
             | METHOD_EXPORT
     )
@@ -266,6 +268,7 @@ pub fn estimate_request_extra_bytes(method: &str, params: &Value) -> u64 {
                 .max(64 * MIB)
         }
         METHOD_SOLVE_CONSTRAINTS => 16 * MIB,
+        METHOD_AGENT_OPTIMIZE_UNTIL => 32 * MIB,
         METHOD_SESSION_OPEN => {
             if let Some(path) = params.get("blend_path").and_then(Value::as_str)
                 && let Ok(meta) = std::fs::metadata(path)

@@ -1,0 +1,104 @@
+name: Verify and build patched Blender 5.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      compile_blender:
+        description: Compile and package Blender for Apple Silicon
+        type: boolean
+        default: false
+      macos_runner:
+        description: Apple Silicon runner (macos-14 requires a custom runner)
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-14
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_BRANCH: blender-v5.2-release
+  BLENDER_REPO: https://projects.blender.org/blender/blender.git
+
+jobs:
+  verify-patch-queue:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check each patch against upstream and apply the ordered queue
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/blender"
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
+          patches=("$PWD"/patches/blender-5.2/*.patch)
+          test "${#patches[@]}" -eq 8
+          for patch in "${patches[@]}"; do
+            git -C "$src" apply --check "$patch"
+          done
+          ./scripts/build-patched-blender.sh --blender-src "$src" --apply-only
+          for patch in "${patches[@]}"; do
+            git -C "$src" apply --reverse --check "$patch"
+          done
+      - run: cargo test --workspace
+      - run: python3 -m compileall worker tests
+
+  build-macos-arm64:
+    if: inputs.compile_blender == true
+    needs: verify-patch-queue
+    runs-on: ${{ inputs.macos_runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          test "$(uname -m)" = arm64
+          brew install cmake ninja git-lfs
+          git lfs install --skip-repo
+      - name: Reclaim space from unused Xcode versions on the disposable VM
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          active=$(cd "$(xcode-select -p)" && pwd -P)
+          [[ "$active" == /Applications/Xcode*.app/Contents/Developer ]]
+          for app in /Applications/Xcode_*.app; do
+            [[ -d "$app" && ! -L "$app" ]] || continue
+            [[ "$app/Contents/Developer" -ef "$active" ]] && continue
+            sudo rm -rf -- "$app"
+          done
+          df -h "$RUNNER_TEMP"
+      - name: Fetch Blender and Apple Silicon libraries
+        run: |
+          src="$RUNNER_TEMP/blender"
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
+          git -C "$src" config lfs.fetchexclude 'tests/**'
+          make -C "$src" update
+      - name: Compile, install and record the build
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/build-albedo"
+          {
+            git rev-parse HEAD
+            shasum -a 256 patches/blender-5.2/*.patch
+            ./scripts/build-patched-blender.sh --blender-src "$RUNNER_TEMP/blender" \
+              --build-dir "$build" --skip-update
+            "$build/bin/Blender.app/Contents/MacOS/Blender" --background --factory-startup --version
+          } 2>&1 | tee "$RUNNER_TEMP/build-report.txt"
+          tar -C "$build/bin" -czf "$RUNNER_TEMP/Blender-macos-arm64.tar.gz" Blender.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: albedo-blender-5.2-macos-arm64
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/Blender-macos-arm64.tar.gz
+            ${{ runner.temp }}/build-report.txt

@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod discovery;
+pub mod lease;
 pub mod memory;
 pub mod metrics;
 
@@ -14,6 +15,10 @@ pub use daemon::{
 };
 pub use discovery::{
     default_store_dir, discover_blender_bin, discover_worker_dir, resolve_worker_entry,
+};
+pub use lease::{
+    ANONYMOUS_AGENT_ID, LeaseManager, MAX_LEASE_TTL_SECS, extract_caller_agent_id,
+    extract_mutation_targets, format_lease_conflict_error,
 };
 pub use memory::{
     AdmissionDecision, MemoryGuard, MemoryPolicy, estimate_request_extra_bytes, is_heavy_method,
