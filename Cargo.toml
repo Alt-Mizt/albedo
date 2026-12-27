@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/albedo-proto",
+    "crates/albedo-arbiter",
+    "crates/albedo-store",
+    "crates/albedo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Thato Tladi <68872430+Alt-Mizt@users.noreply.github.com>"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+libc = "0.2"
+clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,462 @@
+//! Unified Memory telemetry (`proc_pid_rusage` on macOS) and hard OOM admission guard.
+
+use albedo_proto::{
+    METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_SOLVE_LIGHTING, MemoryPressure, MemoryStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ArbiterError;
+
+/// Default soft watermark percentage of total physical RAM (evict/GC trigger).
+pub const DEFAULT_SOFT_WATERMARK_PCT: f64 = 55.0;
+/// Default hard watermark percentage of total physical RAM (reject heavy jobs).
+pub const DEFAULT_HARD_WATERMARK_PCT: f64 = 72.0;
+
+/// Soft and hard Unified Memory watermarks enforced by the arbiter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MemoryPolicy {
+    pub soft_watermark_pct: f64,
+    pub hard_watermark_pct: f64,
+}
+
+impl Default for MemoryPolicy {
+    fn default() -> Self {
+        Self {
+            soft_watermark_pct: DEFAULT_SOFT_WATERMARK_PCT,
+            hard_watermark_pct: DEFAULT_HARD_WATERMARK_PCT,
+        }
+    }
+}
+
+impl MemoryPolicy {
+    pub fn new(soft_watermark_pct: f64, hard_watermark_pct: f64) -> Result<Self, ArbiterError> {
+        let policy = Self {
+            soft_watermark_pct,
+            hard_watermark_pct,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<(), ArbiterError> {
+        if !self.soft_watermark_pct.is_finite() || !self.hard_watermark_pct.is_finite() {
+            return Err(ArbiterError::InvalidMemoryPolicy(
+                "watermarks must be finite numbers".into(),
+            ));
+        }
+        if self.soft_watermark_pct <= 0.0 || self.hard_watermark_pct > 100.0 {
+            return Err(ArbiterError::InvalidMemoryPolicy(format!(
+                "watermarks must satisfy 0 < soft ({}) <= hard ({}) <= 100",
+                self.soft_watermark_pct, self.hard_watermark_pct
+            )));
+        }
+        if self.soft_watermark_pct > self.hard_watermark_pct {
+            return Err(ArbiterError::InvalidMemoryPolicy(format!(
+                "soft watermark ({}) must not exceed hard watermark ({})",
+                self.soft_watermark_pct, self.hard_watermark_pct
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn soft_limit_bytes(&self, total_ram_bytes: u64) -> u64 {
+        ((total_ram_bytes as f64) * (self.soft_watermark_pct / 100.0)) as u64
+    }
+
+    pub fn hard_limit_bytes(&self, total_ram_bytes: u64) -> u64 {
+        ((total_ram_bytes as f64) * (self.hard_watermark_pct / 100.0)) as u64
+    }
+}
+
+/// Admission verdict returned before scheduling a heavy job on the worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionDecision {
+    Allow,
+    AllowWithEvict {
+        current_bytes: u64,
+        soft_limit_bytes: u64,
+        reason: String,
+    },
+    Reject {
+        current_bytes: u64,
+        limit_bytes: u64,
+        reason: String,
+    },
+}
+
+/// Evaluates real physical memory pressure and makes admission decisions.
+#[derive(Debug, Clone)]
+pub struct MemoryGuard {
+    policy: MemoryPolicy,
+    system_total_ram_bytes: u64,
+}
+
+impl MemoryGuard {
+    /// Create a guard backed by real host physical RAM size.
+    pub fn new(policy: MemoryPolicy) -> Result<Self, ArbiterError> {
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            system_total_ram_bytes: system_total_ram_bytes(),
+        })
+    }
+
+    /// Create a guard with an explicit total RAM ceiling (useful for tests or cgroup caps).
+    pub fn with_total_ram_bytes(
+        policy: MemoryPolicy,
+        system_total_ram_bytes: u64,
+    ) -> Result<Self, ArbiterError> {
+        policy.validate()?;
+        if system_total_ram_bytes == 0 {
+            return Err(ArbiterError::InvalidMemoryPolicy(
+                "system_total_ram_bytes must be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            policy,
+            system_total_ram_bytes,
+        })
+    }
+
+    pub fn policy(&self) -> MemoryPolicy {
+        self.policy
+    }
+
+    pub fn system_total_ram_bytes(&self) -> u64 {
+        self.system_total_ram_bytes
+    }
+
+    /// Sample live physical footprints for the daemon and optional worker PID.
+    pub fn sample(&self, daemon_pid: u32, worker_pid: Option<u32>) -> MemoryStatus {
+        let daemon_bytes = process_phys_footprint_bytes(daemon_pid).unwrap_or(0);
+        let worker_bytes = worker_pid
+            .and_then(|pid| process_phys_footprint_bytes(pid).ok())
+            .unwrap_or(0);
+        self.status_from_bytes(daemon_bytes, worker_bytes)
+    }
+
+    /// Build a [`MemoryStatus`] snapshot from measured byte counts.
+    pub fn status_from_bytes(&self, daemon_bytes: u64, worker_bytes: u64) -> MemoryStatus {
+        let total = daemon_bytes.saturating_add(worker_bytes);
+        let soft_limit = self.policy.soft_limit_bytes(self.system_total_ram_bytes);
+        let hard_limit = self.policy.hard_limit_bytes(self.system_total_ram_bytes);
+        let usage_pct = if self.system_total_ram_bytes > 0 {
+            (total as f64 / self.system_total_ram_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let pressure = if total >= hard_limit {
+            MemoryPressure::HardExceeded
+        } else if total >= soft_limit {
+            MemoryPressure::SoftExceeded
+        } else {
+            MemoryPressure::Normal
+        };
+
+        MemoryStatus {
+            daemon_phys_footprint_bytes: daemon_bytes,
+            worker_phys_footprint_bytes: worker_bytes,
+            total_phys_footprint_bytes: total,
+            system_total_ram_bytes: self.system_total_ram_bytes,
+            usage_pct,
+            soft_watermark_pct: self.policy.soft_watermark_pct,
+            hard_watermark_pct: self.policy.hard_watermark_pct,
+            soft_limit_bytes: soft_limit,
+            hard_limit_bytes: hard_limit,
+            pressure,
+        }
+    }
+
+    /// Check whether a job requiring `estimated_extra_bytes` can be admitted given live footprints.
+    pub fn check_admission_for_pids(
+        &self,
+        daemon_pid: u32,
+        worker_pid: Option<u32>,
+        estimated_extra_bytes: u64,
+    ) -> AdmissionDecision {
+        let status = self.sample(daemon_pid, worker_pid);
+        self.check_admission(status.total_phys_footprint_bytes, estimated_extra_bytes)
+    }
+
+    /// Check admission against `current_total_bytes` plus `estimated_extra_bytes`.
+    pub fn check_admission(
+        &self,
+        current_total_bytes: u64,
+        estimated_extra_bytes: u64,
+    ) -> AdmissionDecision {
+        let soft_limit = self.policy.soft_limit_bytes(self.system_total_ram_bytes);
+        let hard_limit = self.policy.hard_limit_bytes(self.system_total_ram_bytes);
+        let projected = current_total_bytes.saturating_add(estimated_extra_bytes);
+
+        if current_total_bytes >= hard_limit || projected >= hard_limit {
+            return AdmissionDecision::Reject {
+                current_bytes: current_total_bytes,
+                limit_bytes: hard_limit,
+                reason: format!(
+                    "projected memory footprint ({} MiB = {} MiB current + {} MiB est.) exceeds hard limit ({} MiB, {:.1}% of {} MiB RAM)",
+                    bytes_to_mib(projected),
+                    bytes_to_mib(current_total_bytes),
+                    bytes_to_mib(estimated_extra_bytes),
+                    bytes_to_mib(hard_limit),
+                    self.policy.hard_watermark_pct,
+                    bytes_to_mib(self.system_total_ram_bytes),
+                ),
+            };
+        }
+
+        if current_total_bytes >= soft_limit || projected >= soft_limit {
+            return AdmissionDecision::AllowWithEvict {
+                current_bytes: current_total_bytes,
+                soft_limit_bytes: soft_limit,
+                reason: format!(
+                    "projected memory footprint ({} MiB) crossed soft watermark ({} MiB, {:.1}% of {} MiB RAM); triggering cache eviction",
+                    bytes_to_mib(projected),
+                    bytes_to_mib(soft_limit),
+                    self.policy.soft_watermark_pct,
+                    bytes_to_mib(self.system_total_ram_bytes),
+                ),
+            };
+        }
+
+        AdmissionDecision::Allow
+    }
+}
+
+/// Return whether a method allocates substantial GPU/scene memory and must pass admission control.
+pub fn is_heavy_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_RENDER
+            | METHOD_RENDER_ROI
+            | METHOD_SOLVE_LIGHTING
+            | METHOD_SOLVE_CONSTRAINTS
+            | METHOD_SESSION_OPEN
+            | METHOD_EXPORT
+    )
+}
+
+/// Estimate incremental working-set bytes for a heavy RPC request.
+pub fn estimate_request_extra_bytes(method: &str, params: &Value) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let res_pixels = extract_resolution_pixels(params);
+
+    match method {
+        METHOD_RENDER => {
+            // 16 bytes/px (RGBA f32) * 3 passes/buffers, minimum 32 MiB working headroom.
+            let pixels = res_pixels.unwrap_or(960 * 720);
+            pixels.saturating_mul(48).max(32 * MIB)
+        }
+        METHOD_RENDER_ROI => {
+            let pixels = res_pixels.unwrap_or(1024 * 768);
+            pixels.saturating_mul(24).max(16 * MIB)
+        }
+        METHOD_SOLVE_LIGHTING => {
+            // Dual-basis light-group passes (A + B) across lights, minimum 64 MiB.
+            let pixels = res_pixels.unwrap_or(512 * 384);
+            let light_count = params
+                .get("lights")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len().max(1) as u64)
+                .unwrap_or(6);
+            pixels
+                .saturating_mul(16)
+                .saturating_mul(light_count.saturating_mul(2))
+                .max(64 * MIB)
+        }
+        METHOD_SOLVE_CONSTRAINTS => 16 * MIB,
+        METHOD_SESSION_OPEN => {
+            if let Some(path) = params.get("blend_path").and_then(Value::as_str)
+                && let Ok(meta) = std::fs::metadata(path)
+            {
+                return meta.len().saturating_mul(2).clamp(16 * MIB, 512 * MIB);
+            }
+            16 * MIB
+        }
+        METHOD_EXPORT => 32 * MIB,
+        _ => 0,
+    }
+}
+
+fn extract_resolution_pixels(params: &Value) -> Option<u64> {
+    let arr = params.get("res")?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let w = arr[0].as_u64()?;
+    let h = arr[1].as_u64()?;
+    Some(w.saturating_mul(h))
+}
+
+fn bytes_to_mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+/// Query total physical RAM installed on the host in bytes.
+#[cfg(target_os = "macos")]
+pub fn system_total_ram_bytes() -> u64 {
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `mib` has length 2, `memsize` points to valid `u64` storage of size `len`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&raw mut memsize).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && memsize > 0 {
+        memsize
+    } else {
+        8 * 1024 * 1024 * 1024
+    }
+}
+
+/// Query total physical RAM installed on Linux via `/proc/meminfo`.
+#[cfg(target_os = "linux")]
+pub fn system_total_ram_bytes() -> u64 {
+    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    8 * 1024 * 1024 * 1024
+}
+
+/// Fallback total physical RAM estimate on unsupported platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn system_total_ram_bytes() -> u64 {
+    8 * 1024 * 1024 * 1024
+}
+
+/// Query real physical memory footprint (`ri_phys_footprint`) for `pid` on macOS.
+#[cfg(target_os = "macos")]
+pub fn process_phys_footprint_bytes(pid: u32) -> Result<u64, ArbiterError> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid zero-initialized `rusage_info_v4` matching `RUSAGE_INFO_V4`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut info).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(ArbiterError::MemoryTelemetry {
+            pid,
+            message: format!("proc_pid_rusage failed (rc={rc}): {err}"),
+        });
+    }
+    Ok(info.ri_phys_footprint)
+}
+
+/// Query resident set size (`VmRSS`) for `pid` on Linux.
+#[cfg(target_os = "linux")]
+pub fn process_phys_footprint_bytes(pid: u32) -> Result<u64, ArbiterError> {
+    let path = format!("/proc/{pid}/status");
+    let contents = std::fs::read_to_string(&path).map_err(|err| ArbiterError::MemoryTelemetry {
+        pid,
+        message: err.to_string(),
+    })?;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+        {
+            return Ok(kb.saturating_mul(1024));
+        }
+    }
+    Err(ArbiterError::MemoryTelemetry {
+        pid,
+        message: "VmRSS field not found".into(),
+    })
+}
+
+/// Fallback footprint query on other platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_phys_footprint_bytes(_pid: u32) -> Result<u64, ArbiterError> {
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn real_host_telemetry_reports_positive_ram_and_self_footprint() {
+        let total_ram = system_total_ram_bytes();
+        assert!(
+            total_ram >= GIB,
+            "expected >= 1 GiB physical RAM, got {total_ram}"
+        );
+
+        let self_footprint =
+            process_phys_footprint_bytes(std::process::id()).expect("query self phys_footprint");
+        assert!(
+            self_footprint > 0,
+            "expected positive physical footprint, got {self_footprint}"
+        );
+    }
+
+    #[test]
+    fn policy_validation_rejects_invalid_bounds() {
+        assert!(MemoryPolicy::new(0.0, 72.0).is_err());
+        assert!(MemoryPolicy::new(80.0, 72.0).is_err());
+        assert!(MemoryPolicy::new(55.0, 105.0).is_err());
+        assert!(MemoryPolicy::new(55.0, 72.0).is_ok());
+    }
+
+    #[test]
+    fn admission_transitions_across_normal_soft_and_hard_watermarks() {
+        let guard = MemoryGuard::with_total_ram_bytes(MemoryPolicy::default(), EIGHT_GIB)
+            .expect("valid guard");
+
+        // 2 GiB current + 64 MiB extra -> well below 55% (4.4 GiB).
+        assert_eq!(
+            guard.check_admission(2 * GIB, 64 * 1024 * 1024),
+            AdmissionDecision::Allow
+        );
+
+        // 4.5 GiB current + 64 MiB extra -> crosses 55% soft (4.4 GiB) but under 72% hard (5.76 GiB).
+        let soft = guard.check_admission(4_500 * 1024 * 1024, 64 * 1024 * 1024);
+        assert!(matches!(soft, AdmissionDecision::AllowWithEvict { .. }));
+
+        // 5.75 GiB current + 128 MiB extra -> crosses 72% hard watermark.
+        let hard = guard.check_admission(5_888 * 1024 * 1024, 128 * 1024 * 1024);
+        assert!(matches!(hard, AdmissionDecision::Reject { .. }));
+    }
+
+    #[test]
+    fn request_extra_bytes_estimates_heavy_methods() {
+        assert!(is_heavy_method(METHOD_RENDER));
+        assert!(is_heavy_method(METHOD_SOLVE_LIGHTING));
+        assert!(!is_heavy_method("ping"));
+        assert!(!is_heavy_method("session.close"));
+
+        let render_est = estimate_request_extra_bytes(METHOD_RENDER, &json!({"res": [1920, 1080]}));
+        assert!(render_est >= 90 * 1024 * 1024);
+
+        let light_est = estimate_request_extra_bytes(
+            METHOD_SOLVE_LIGHTING,
+            &json!({"res": [512, 384], "lights": ["A", "B", "C", "D", "E"]}),
+        );
+        assert!(light_est >= 64 * 1024 * 1024);
+    }
+}

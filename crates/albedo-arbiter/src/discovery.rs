@@ -1,0 +1,155 @@
+//! Discovery helpers for locating Blender, the resident worker directory, and the store path.
+
+use std::path::{Path, PathBuf};
+
+use crate::ArbiterError;
+
+const MACOS_DEFAULT_BLENDER: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
+
+/// Candidate worker entrypoint filenames searched inside a worker directory.
+const WORKER_ENTRY_CANDIDATES: &[&str] = &[
+    "run_worker.py",
+    "main.py",
+    "server.py",
+    "worker.py",
+    "entry.py",
+    "albedo_worker/__main__.py",
+    "albedo_worker/main.py",
+    "albedo_worker/cli.py",
+];
+
+/// Discover the Blender executable path from environment, macOS `/Applications`, or `PATH`.
+pub fn discover_blender_bin() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ALBEDO_BLENDER")
+        && !env_path.trim().is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let macos_path = Path::new(MACOS_DEFAULT_BLENDER);
+    if macos_path.is_file() {
+        return Some(macos_path.to_path_buf());
+    }
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("blender");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Discover the `worker/` directory from environment, current working directory, or executable ancestors.
+pub fn discover_worker_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("ALBEDO_WORKER_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        let p = PathBuf::from(env_dir);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join("worker");
+            if candidate.is_dir() && resolve_worker_entry(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor.join("worker");
+            if candidate.is_dir() && resolve_worker_entry(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // Fallback to sibling `worker/` directory even before scripts exist.
+    if let Ok(cwd) = std::env::current_dir() {
+        let direct = cwd.join("worker");
+        if direct.is_dir() {
+            return Some(direct);
+        }
+    }
+
+    None
+}
+
+/// Resolve the Python entrypoint file inside `worker_path` (which may be a `.py` file or directory).
+pub fn resolve_worker_entry(worker_path: &Path) -> Result<PathBuf, ArbiterError> {
+    if worker_path.is_file() {
+        return Ok(worker_path.to_path_buf());
+    }
+
+    for rel in WORKER_ENTRY_CANDIDATES {
+        let candidate = worker_path.join(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(ArbiterError::WorkerEntryNotFound(worker_path.to_path_buf()))
+}
+
+/// Default persistent directory for [`albedo_store::AlbedoStore`].
+pub fn default_store_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("ALBEDO_STORE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("albedo").join("store");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("albedo")
+            .join("store");
+    }
+    // SAFETY: `geteuid` has no preconditions on Unix.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/albedo-store-{uid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn resolves_run_worker_py_first() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("albedo-disc-test-{}-{id}", std::process::id()));
+        let pkg = dir.join("albedo_worker");
+        fs::create_dir_all(&pkg).expect("mkdir");
+        fs::write(pkg.join("server.py"), "# module").expect("write server");
+        fs::write(dir.join("run_worker.py"), "# entry").expect("write run_worker");
+
+        let resolved = resolve_worker_entry(&dir).expect("resolve");
+        assert_eq!(resolved, dir.join("run_worker.py"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

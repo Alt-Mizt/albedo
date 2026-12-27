@@ -1,0 +1,60 @@
+Subject: [PATCH] GPU: Report the Metal working set budget and remaining headroom
+
+Use the active device's working set recommendation and its current
+allocations. Clamp before subtracting and convert to the KiB units
+expected by the status bar and EEVEE. On iOS, also respect the process
+memory limit for unified memory devices.
+
+diff --git a/source/blender/gpu/metal/mtl_context.mm b/source/blender/gpu/metal/mtl_context.mm
+index 2a2cf302c3d3..ebb37ae4d9b1 100644
+--- a/source/blender/gpu/metal/mtl_context.mm
++++ b/source/blender/gpu/metal/mtl_context.mm
+@@ -32,8 +32,14 @@
+ 
+ #include "BLI_time.h"
+ 
++#include <algorithm>
++#include <climits>
+ #include <fstream>
+ #include <string>
++
++#if TARGET_OS_IOS
++#  include <os/proc.h>
++#endif
+ 
+ using namespace blender::gpu;
+ 
+@@ -459,9 +465,17 @@
+ 
+ void MTLContext::memory_statistics_get(int *r_total_mem, int *r_free_mem)
+ {
+-  /* TODO(Metal): Implement. */
+-  *r_total_mem = 0;
+-  *r_free_mem = 0;
++  const uint64_t budget = device.recommendedMaxWorkingSetSize;
++  const uint64_t allocated = device.currentAllocatedSize;
++  uint64_t available = budget - std::min(budget, allocated);
++#if TARGET_OS_IOS
++  if (device.hasUnifiedMemory) {
++    available = std::min<uint64_t>(available, os_proc_available_memory());
++  }
++#endif
++
++  *r_total_mem = int(std::min<uint64_t>(budget / 1024, INT_MAX));
++  *r_free_mem = int(std::min<uint64_t>(available / 1024, INT_MAX));
+ }
+ 
+ void MTLContext::framebuffer_bind(MTLFrameBuffer *framebuffer)
+diff --git a/source/blender/gpu/metal/mtl_backend.mm b/source/blender/gpu/metal/mtl_backend.mm
+index cdfc00dac655..bb3b7d53f93e 100644
+--- a/source/blender/gpu/metal/mtl_backend.mm
++++ b/source/blender/gpu/metal/mtl_backend.mm
+@@ -524,7 +524,7 @@
+   GCaps.max_varying_floats = 60;
+ 
+   /* Feature support */
+-  GCaps.mem_stats_support = false;
++  GCaps.mem_stats_support = device.recommendedMaxWorkingSetSize > 0;
+   GCaps.hdr_viewport_support = true;
+ 
+   GCaps.geometry_shader_support = false;

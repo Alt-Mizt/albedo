@@ -1,0 +1,671 @@
+"""Persistent Unix Domain Socket NDJSON JSON-RPC 2.0 server for Blender 5.2."""
+
+from __future__ import annotations
+
+import json
+import os
+import selectors
+import signal
+import socket
+import sys
+import time
+import traceback
+from dataclasses import dataclass, field
+from typing import Any
+
+import bpy
+
+from .branch import BranchStore
+from .inverse_gn import solve_constraints
+from .inverse_light import solve_lighting
+from .oracles import verify_scene
+from .render_engine import export_scene, render_roi, render_scene
+from .scene_ir import apply_ir, inspect_scene
+from .utils import (
+    activate_scene,
+    configure_cycles_metalrt,
+    ensure_scene_world,
+    get_process_memory_bytes,
+    is_metalrt_active,
+    purge_orphans,
+)
+
+MAX_CONTROL_MSG_BYTES = 16 * 1024 * 1024
+
+
+@dataclass
+class _SessionState:
+    session_id: str
+    scene_name: str
+    branch_store: BranchStore = field(default_factory=BranchStore)
+
+
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+class AlbedoWorkerServer:
+    """Single-process persistent MetalRT Blender 5.2 JSON-RPC 2.0 worker."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        allow_exec_safe: bool = False,
+        quiet: bool = False,
+    ) -> None:
+        self.socket_path = os.path.abspath(socket_path)
+        self.allow_exec_safe = bool(allow_exec_safe)
+        self.quiet = bool(quiet)
+        self._running = False
+        self._server_sock: socket.socket | None = None
+        self._selector = selectors.DefaultSelector()
+        self._client_buffers: dict[socket.socket, bytearray] = {}
+
+        self._sessions: dict[str, _SessionState] = {}
+        self.active_session: str = "default"
+        self.loaded_blend: str | None = None
+
+        self._bootstrap_default_session()
+
+    def _bootstrap_default_session(self) -> None:
+        """Initialize the default isolated session and warm up Cycles MetalRT once."""
+        sc = bpy.context.scene
+        if sc is None:
+            sc = bpy.data.scenes.new("albedo_sess_default")
+        else:
+            sc.name = "albedo_sess_default"
+        ensure_scene_world(sc)
+        configure_cycles_metalrt(sc, force_refresh=True)
+        activate_scene(sc)
+        self._sessions["default"] = _SessionState(
+            session_id="default",
+            scene_name=sc.name,
+        )
+        self.active_session = "default"
+
+    def _ensure_session_scene(self, session_id: str | None) -> tuple[_SessionState, bpy.types.Scene]:
+        """Resolve an existing session or auto-create a clean isolated scene for it."""
+        sid = str(session_id or "default")
+        sess = self._sessions.get(sid)
+        if sess is not None:
+            sc = bpy.data.scenes.get(sess.scene_name)
+            if sc is not None:
+                self.active_session = sid
+                activate_scene(sc)
+                return sess, sc
+
+        # Auto-create isolated blank session scene on first access.
+        sc = self._create_clean_scene(f"albedo_sess_{sid}")
+        sess = _SessionState(session_id=sid, scene_name=sc.name)
+        self._sessions[sid] = sess
+        self.active_session = sid
+        activate_scene(sc)
+        return sess, sc
+
+    def _create_clean_scene(self, target_name: str) -> bpy.types.Scene:
+        """Create a fresh empty scene with Cycles MetalRT configured, replacing existing if needed."""
+        old = bpy.data.scenes.get(target_name)
+        temp_name = f"{target_name}_new" if old is not None else target_name
+        sc = bpy.data.scenes.new(temp_name)
+        ensure_scene_world(sc)
+        configure_cycles_metalrt(sc)
+        activate_scene(sc)
+
+        if old is not None:
+            # Remove objects exclusively used by old scene before removing old scene.
+            old_objs = list(old.objects)
+            bpy.data.scenes.remove(old, do_unlink=True)
+            for obj in old_objs:
+                if obj.users == 0:
+                    try:
+                        bpy.data.objects.remove(obj, do_unlink=True)
+                    except Exception:
+                        pass
+            sc.name = target_name
+        return sc
+
+    def _prune_stale_sessions(self) -> None:
+        live_names = {s.name for s in bpy.data.scenes}
+        for sid in list(self._sessions.keys()):
+            if self._sessions[sid].scene_name not in live_names:
+                self._sessions[sid].branch_store.clear()
+                del self._sessions[sid]
+
+    # ------------------------------------------------------------------
+    # RPC Method Handlers
+    # ------------------------------------------------------------------
+
+    def _handle_ping(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "blender_version": list(bpy.app.version),
+            "metalrt": is_metalrt_active(),
+            "pid": os.getpid(),
+            "sessions": sorted(self._sessions.keys()),
+        }
+
+    def _handle_health(self, _params: dict[str, Any]) -> dict[str, Any]:
+        cur_mem, peak_mem = get_process_memory_bytes()
+        return {
+            "pid": os.getpid(),
+            "blender_mem_bytes": cur_mem,
+            "blender_peak_bytes": peak_mem,
+            "sessions": sorted(self._sessions.keys()),
+            "active_session": self.active_session,
+            "loaded_blend": self.loaded_blend,
+            "metalrt": is_metalrt_active(),
+            "blender_version": list(bpy.app.version),
+        }
+
+    def _handle_session_open(self, params: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        sid = str(params.get("session") or "default")
+        blend_path = params.get("blend_path")
+        reset = bool(params.get("reset", True))
+
+        if not blend_path:
+            # Blank isolated scene inside the shared persistent MetalRT worker.
+            existing = self._sessions.get(sid)
+            if existing is not None and not reset:
+                sc = bpy.data.scenes.get(existing.scene_name)
+                if sc is not None:
+                    self.active_session = sid
+                    activate_scene(sc)
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    return {
+                        "session": sid,
+                        "scene_name": sc.name,
+                        "objects": len(sc.objects),
+                        "elapsed_ms": elapsed_ms,
+                    }
+
+            if existing is not None:
+                existing.branch_store.clear()
+            sc = self._create_clean_scene(f"albedo_sess_{sid}")
+            self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+            self.active_session = sid
+            activate_scene(sc)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return {
+                "session": sid,
+                "scene_name": sc.name,
+                "objects": len(sc.objects),
+                "elapsed_ms": elapsed_ms,
+            }
+
+        # Loading a .blend file.
+        abs_path = os.path.abspath(str(blend_path))
+        if not os.path.exists(abs_path):
+            raise FileNotFoundError(f"Blend file not found: {abs_path}")
+
+        if self.loaded_blend == abs_path and not reset:
+            existing = self._sessions.get(sid)
+            if existing is not None and bpy.data.scenes.get(existing.scene_name) is not None:
+                sc = bpy.data.scenes[existing.scene_name]
+                configure_cycles_metalrt(sc)
+                self.active_session = sid
+                activate_scene(sc)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                return {
+                    "session": sid,
+                    "scene_name": sc.name,
+                    "objects": len(sc.objects),
+                    "blend_path": abs_path,
+                    "reused": True,
+                    "elapsed_ms": elapsed_ms,
+                }
+            # Create a lightweight shallow scene copy for a new session on the same loaded .blend.
+            base_scene = bpy.context.scene or (bpy.data.scenes[0] if len(bpy.data.scenes) > 0 else None)
+            if base_scene is not None:
+                sc = base_scene.copy()
+                sc.name = f"albedo_sess_{sid}"
+                configure_cycles_metalrt(sc)
+                self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+                self.active_session = sid
+                activate_scene(sc)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                return {
+                    "session": sid,
+                    "scene_name": sc.name,
+                    "objects": len(sc.objects),
+                    "blend_path": abs_path,
+                    "reused": True,
+                    "elapsed_ms": elapsed_ms,
+                }
+
+        # Freshly load .blend file via wm.open_mainfile and configure MetalRT.
+        for s in self._sessions.values():
+            s.branch_store.clear()
+        self._sessions.clear()
+
+        bpy.ops.wm.open_mainfile(filepath=abs_path)
+        self.loaded_blend = abs_path
+        sc = bpy.context.scene or bpy.data.scenes[0]
+        configure_cycles_metalrt(sc, force_refresh=False)
+        self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+        self.active_session = sid
+        activate_scene(sc)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "session": sid,
+            "scene_name": sc.name,
+            "objects": len(sc.objects),
+            "blend_path": abs_path,
+            "reused": False,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def _handle_session_close(self, params: dict[str, Any]) -> dict[str, Any]:
+        sid = str(params.get("session") or "default")
+        sess = self._sessions.pop(sid, None)
+        if sess is not None:
+            sess.branch_store.clear()
+            sc = bpy.data.scenes.get(sess.scene_name)
+            if sc is not None:
+                # Blender requires at least one scene to remain in bpy.data.scenes.
+                if len(bpy.data.scenes) <= 1:
+                    idle = bpy.data.scenes.new("_albedo_idle")
+                    activate_scene(idle)
+                else:
+                    other = next(s for s in bpy.data.scenes if s != sc)
+                    activate_scene(other)
+                sc_objs = list(sc.objects)
+                bpy.data.scenes.remove(sc, do_unlink=True)
+                for obj in sc_objs:
+                    if obj.users == 0:
+                        try:
+                            bpy.data.objects.remove(obj, do_unlink=True)
+                        except Exception:
+                            pass
+
+        self._prune_stale_sessions()
+        if self.active_session == sid:
+            self.active_session = next(iter(self._sessions.keys()), "")
+
+        gc_stats = purge_orphans()
+        return {
+            "closed": sid,
+            "purged_datablocks": gc_stats["purged_datablocks"],
+            "freed_bytes": gc_stats["freed_bytes"],
+            "blender_mem_bytes": gc_stats["mem_after_bytes"],
+            "sessions": sorted(self._sessions.keys()),
+        }
+
+    def _handle_scene_inspect(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        include_materials = bool(params.get("include_materials", True))
+        return inspect_scene(sc, include_materials=include_materials)
+
+    def _handle_scene_apply_ir(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        ops = params.get("ops")
+        if not isinstance(ops, list):
+            raise _RpcError(-32602, "scene.apply_ir requires 'ops' list")
+        return apply_ir(sc, ops=ops, allow_exec_safe=self.allow_exec_safe)
+
+    def _handle_verify(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        return verify_scene(
+            sc,
+            camera=params.get("camera"),
+            checks=params.get("checks"),
+            ground_z=float(params.get("ground_z", 0.0)),
+            radiance_probe=bool(params.get("radiance_probe", False)),
+        )
+
+    def _handle_solve_lighting(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        return solve_lighting(
+            sc,
+            camera=params.get("camera"),
+            lights=params.get("lights"),
+            target_exr=params.get("target_exr"),
+            target_weights=params.get("target_weights"),
+            res=params.get("res") or (512, 384),
+            basis_samples=int(params.get("basis_samples", 16)),
+            candidates=int(params.get("candidates", 512)),
+            region_mask=params.get("region_mask"),
+            min_weight=float(params.get("min_weight", 0.0)),
+            max_weight=float(params.get("max_weight", 5.0)),
+            apply_solution=bool(params.get("apply_solution", False)),
+            seed_a=int(params.get("seed_a", 101)),
+            seed_b=int(params.get("seed_b", 202)),
+        )
+
+    def _handle_solve_constraints(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        if "object" not in params:
+            raise _RpcError(-32602, "solve_constraints requires 'object'")
+        return solve_constraints(
+            sc,
+            object_name=str(params["object"]),
+            targets=list(params.get("targets") or []),
+            params=list(params.get("params") or []),
+            max_iters=int(params.get("max_iters", 12)),
+        )
+
+    def _handle_render(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        return render_scene(
+            sc,
+            camera=params.get("camera"),
+            res=params.get("res") or (960, 720),
+            samples=int(params.get("samples", 64)),
+            output_path=str(params.get("output_path") or ""),
+            engine=str(params.get("engine") or "CYCLES"),
+            curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+        )
+
+    def _handle_render_roi(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        if "object" not in params:
+            raise _RpcError(-32602, "render_roi requires 'object'")
+        return render_roi(
+            sc,
+            object_name=str(params["object"]),
+            camera=params.get("camera"),
+            pad=float(params.get("pad", 1.8)),
+            res=params.get("res") or (1024, 768),
+            samples=int(params.get("samples", 48)),
+            output_path=str(params.get("output_path") or ""),
+        )
+
+    def _handle_branch_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        return sess.branch_store.snapshot(sc, label=str(params.get("label") or ""))
+
+    def _handle_branch_checkout(self, params: dict[str, Any]) -> dict[str, Any]:
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        if "commit_id" not in params:
+            raise _RpcError(-32602, "branch.checkout requires 'commit_id'")
+        return sess.branch_store.checkout(sc, commit_id=str(params["commit_id"]))
+
+    def _handle_branch_diff(self, params: dict[str, Any]) -> dict[str, Any]:
+        sess, _ = self._ensure_session_scene(params.get("session"))
+        if "from" not in params or "to" not in params:
+            raise _RpcError(-32602, "branch.diff requires 'from' and 'to'")
+        return sess.branch_store.diff(str(params["from"]), str(params["to"]))
+
+    def _handle_branch_bisect(self, params: dict[str, Any]) -> dict[str, Any]:
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        commits = params.get("commits")
+        if not isinstance(commits, list) or not commits:
+            raise _RpcError(-32602, "branch.bisect requires a non-empty 'commits' list")
+        oracle_code = params.get("oracle_code")
+        ground_z = float(params.get("ground_z", 0.0))
+        camera = params.get("camera")
+        checks = params.get("checks")
+
+        def _verify_cb(target_scene: bpy.types.Scene) -> dict[str, Any]:
+            return verify_scene(
+                target_scene,
+                camera=camera,
+                checks=checks,
+                ground_z=ground_z,
+                radiance_probe=False,
+            )
+
+        return sess.branch_store.bisect(
+            sc,
+            commits=[str(c) for c in commits],
+            oracle_code=str(oracle_code) if oracle_code else None,
+            verify_fn=_verify_cb,
+        )
+
+    def _handle_export(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        return export_scene(
+            sc,
+            fmt=str(params.get("format") or "glb"),
+            output_path=str(params.get("output_path") or ""),
+        )
+
+    def _handle_gc(self, _params: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        stats = purge_orphans()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {"ok": True, **stats, "elapsed_ms": elapsed_ms}
+
+    def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        handlers = {
+            "ping": self._handle_ping,
+            "health": self._handle_health,
+            "session.open": self._handle_session_open,
+            "session.close": self._handle_session_close,
+            "scene.inspect": self._handle_scene_inspect,
+            "scene.apply_ir": self._handle_scene_apply_ir,
+            "verify": self._handle_verify,
+            "solve_lighting": self._handle_solve_lighting,
+            "solve_constraints": self._handle_solve_constraints,
+            "render": self._handle_render,
+            "render_roi": self._handle_render_roi,
+            "branch.snapshot": self._handle_branch_snapshot,
+            "branch.checkout": self._handle_branch_checkout,
+            "branch.diff": self._handle_branch_diff,
+            "branch.bisect": self._handle_branch_bisect,
+            "export": self._handle_export,
+            "gc": self._handle_gc,
+        }
+        fn = handlers.get(method)
+        if fn is None:
+            raise _RpcError(-32601, f"Method not found: '{method}'")
+        return fn(params)
+
+    # ------------------------------------------------------------------
+    # JSON-RPC 2.0 Framing & Socket Loop
+    # ------------------------------------------------------------------
+
+    def _process_line(self, raw_line: bytes) -> bytes | None:
+        if not raw_line.strip():
+            return None
+        req_id: Any = None
+        try:
+            msg = json.loads(raw_line.decode("utf-8"))
+        except Exception as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            return (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"},
+            }
+            return (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+
+        req_id = msg.get("id")
+        method = msg["method"]
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Request 'params' must be a JSON object"},
+            }
+            return (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+
+        try:
+            result = self._dispatch(method, params)
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except _RpcError as rpc_err:
+            err_obj: dict[str, Any] = {"code": rpc_err.code, "message": rpc_err.message}
+            if rpc_err.data is not None:
+                err_obj["data"] = rpc_err.data
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
+        except Exception as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": str(exc),
+                    "data": {
+                        "type": type(exc).__name__,
+                        "traceback": traceback.format_exc(limit=8),
+                    },
+                },
+            }
+
+        return (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+
+    def _close_client(self, conn: socket.socket) -> None:
+        self._client_buffers.pop(conn, None)
+        try:
+            self._selector.unregister(conn)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _accept_client(self, server_sock: socket.socket) -> None:
+        try:
+            conn, _ = server_sock.accept()
+            conn.setblocking(False)
+            self._client_buffers[conn] = bytearray()
+            self._selector.register(conn, selectors.EVENT_READ, data="client")
+        except OSError:
+            pass
+
+    def _read_client(self, conn: socket.socket) -> None:
+        buf = self._client_buffers.get(conn)
+        if buf is None:
+            self._close_client(conn)
+            return
+        try:
+            chunk = conn.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close_client(conn)
+            return
+
+        if not chunk:
+            self._close_client(conn)
+            return
+
+        buf.extend(chunk)
+        if len(buf) > MAX_CONTROL_MSG_BYTES:
+            err_payload = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32000,
+                            "message": f"Control message exceeds {MAX_CONTROL_MSG_BYTES} byte limit",
+                        },
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            try:
+                conn.setblocking(True)
+                conn.sendall(err_payload)
+            except OSError:
+                pass
+            self._close_client(conn)
+            return
+
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            reply = self._process_line(line)
+            if reply is not None:
+                try:
+                    conn.setblocking(True)
+                    conn.sendall(reply)
+                    conn.setblocking(False)
+                except OSError:
+                    self._close_client(conn)
+                    return
+
+    def request_shutdown(self, *_args: Any) -> None:
+        self._running = False
+
+    def serve_forever(self) -> None:
+        """Bind Unix Domain Socket and run the main-thread NDJSON JSON-RPC 2.0 event loop."""
+        parent_dir = os.path.dirname(self.socket_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        if os.path.exists(self.socket_path):
+            os.unlink(self.socket_path)
+
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server_sock.bind(self.socket_path)
+        os.chmod(self.socket_path, 0o600)
+        server_sock.listen(32)
+        server_sock.setblocking(False)
+        self._server_sock = server_sock
+        self._selector.register(server_sock, selectors.EVENT_READ, data="server")
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGTERM, self.request_shutdown)
+        signal.signal(signal.SIGINT, self.request_shutdown)
+
+        self._running = True
+        if not self.quiet:
+            sys.stderr.write(
+                f"ALBEDO_WORKER_READY socket={self.socket_path} pid={os.getpid()} "
+                f"metalrt={is_metalrt_active()}\n"
+            )
+            sys.stderr.flush()
+
+        try:
+            while self._running:
+                try:
+                    events = self._selector.select(timeout=0.25)
+                except InterruptedError:
+                    continue
+                for key, _mask in events:
+                    if key.data == "server":
+                        self._accept_client(key.fileobj)  # type: ignore[arg-type]
+                    else:
+                        self._read_client(key.fileobj)  # type: ignore[arg-type]
+        finally:
+            if prev_sigterm is not None:
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except Exception:
+                    pass
+            if prev_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except Exception:
+                    pass
+            for conn in list(self._client_buffers.keys()):
+                self._close_client(conn)
+            try:
+                self._selector.unregister(server_sock)
+            except Exception:
+                pass
+            try:
+                server_sock.close()
+            except Exception:
+                pass
+            try:
+                self._selector.close()
+            except Exception:
+                pass
+            if os.path.exists(self.socket_path):
+                try:
+                    os.unlink(self.socket_path)
+                except OSError:
+                    pass

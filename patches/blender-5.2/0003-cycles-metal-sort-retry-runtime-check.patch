@@ -1,0 +1,25 @@
+Subject: [PATCH] Cycles: Restore the global sort count on a texture retry
+
+A kernel built with local atomics can still use global sorting when
+partitioning is disabled. Follow the same counter selection as the
+initial enqueue and reuse the stored partitioned key.
+
+diff --git a/intern/cycles/kernel/integrator/state_flow.h b/intern/cycles/kernel/integrator/state_flow.h
+index e43477ea3673..04f92158c5ba 100644
+--- a/intern/cycles/kernel/integrator/state_flow.h
++++ b/intern/cycles/kernel/integrator/state_flow.h
+@@ -110,10 +110,10 @@
+   /* Queued kernel and counter is unmodified, so it will be re-executed. */
+   kernel_integrator_state.queue_counter->cache_miss = true;
+ 
+-#  if !defined(__KERNEL_LOCAL_ATOMIC_SORT__)
+-  const int key_ = INTEGRATOR_STATE_WRITE(state, path, shader_sort_key);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.sort_key_counter[current_kernel][key_], 1);
+-#  endif
++  if (kernel_integrator_state.sort_key_counter[current_kernel] != nullptr) {
++    const uint32_t key = INTEGRATOR_STATE(state, path, shader_sort_key);
++    atomic_fetch_and_add_uint32(&kernel_integrator_state.sort_key_counter[current_kernel][key], 1);
++  }
+ }
+ 
+ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(

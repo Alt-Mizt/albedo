@@ -1,0 +1,44 @@
+Subject: [PATCH] Cycles: Schedule MetalRT tiles and tune Metal path compaction
+
+Use accelerated traversal scheduling for MetalRT. Increase the group
+size for path list construction and state moves on M3 and the newer
+default architecture. Keep shading, intersection and local sort tuning
+unchanged.
+
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index f493940cd117..4858c37e4778 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -368,8 +368,8 @@
+    * become busy after adding new tiles). This is especially important for the shadow catcher which
+    * schedules work in halves of available number of paths. */
+   work_tile_scheduler_.set_max_num_path_states(max_num_paths_ / 8);
+-  work_tile_scheduler_.set_accelerated_rt(
+-      (device_->get_bvh_layout_mask(device_scene_->data.kernel_features) & BVH_LAYOUT_OPTIX) != 0);
++  const BVHLayoutMask layout = device_->get_bvh_layout_mask(device_scene_->data.kernel_features);
++  work_tile_scheduler_.set_accelerated_rt((layout & (BVH_LAYOUT_OPTIX | BVH_LAYOUT_METAL)) != 0);
+   work_tile_scheduler_.reset(effective_buffer_params_,
+                              start_sample,
+                              samples_num,
+diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
+index df7e637f942b..da4919df6b35 100644
+--- a/intern/cycles/device/metal/kernel.mm
++++ b/intern/cycles/device/metal/kernel.mm
+@@ -55,6 +55,17 @@
+         for (size_t i = 0; i < DEVICE_KERNEL_NUM; i++) {
+           occupancy_tuning[i] = {64, 64};
+         }
++        /* Amortize the global counter updates when compacting path lists. */
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_SORTED_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_ACTIVE_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_TERMINATED_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_TERMINATED_SHADOW_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_COMPACT_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_PATHS_ARRAY] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_COMPACT_STATES] = {512, 512};
++        occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_STATES] = {512, 512};
+         break;
+       case APPLE_M2_BIG:
+         occupancy_tuning[DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_STATES] = {384, 128};

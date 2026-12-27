@@ -1,0 +1,207 @@
+# Albedo
+
+**Multi-tenant, self-checking, agent-native 3D control plane for Blender 5.2 + Cycles.**
+
+Albedo turns stock Blender 5.2 LTS into a warm, memory-guarded, sub-10ms verifiable 3D engine that lets multiple concurrent coding/3D agents build, inspect, light, bisect, and render photorealistic Cycles MetalRT scenes on an **8 GB Apple Silicon laptop** with zero loss in visual fidelity — while keeping core C++/Metal engine fixes as a clean, upstreamable patch stack.
+
+---
+
+## Live Measured Results (Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS)
+
+All numbers below were measured directly on an Apple M3 (10-core MetalRT GPU, 8 GB RAM) through the compiled Rust `albedo` daemon (`target/release/albedo`):
+
+| Workload | Stock Blender 5.2 CLI | Albedo (M3 Live Measured) | Improvement |
+|---|---:|---:|---|
+| Daemon + persistent MetalRT worker idle memory | `~250–350 MiB` per cold process | **`123.9 MiB`** total (`1.6 MiB` Rust daemon + `122.3 MiB` MetalRT worker, **`1.51%` of 8 GB RAM**) | Single shared GPU/OIDN context |
+| 4 concurrent agents × 5 edit/verify/snapshot rounds + MetalRT render (`80` RPCs) | `1.63–2.55 s` wall · `944–965 MiB` peak RSS | **`0.58–0.62 s`** wall · **`553–605 MiB`** peak RSS · `p50` IPC **`1.10 ms`** (`apply_ir` `0.58 ms`, `verify` `0.81 ms`) | **`2.8×–4.1×`** faster · **`1.56×–1.75×`** less RAM |
+| Pre-render 3D X-Ray defect check (`verify`) | Manual render + visual inspection (minutes) | **`5.26 ms`** clean control (`0` false positives) · **100% recall** on buried geometry, mesh overlap, `0.08 m` float, framing clip, `Coat` glare trap | **`>1,000×`** faster feedback |
+| Tight-crop object inspection (`render_roi`) | Full-frame Cycles render | Auto-projected `R_BORDER\|R_CROP` (`132×131 px`, **`15.6%`** of frame pixels) | **`6.4×`** fewer pixels rendered |
+| 512-rig inverse lighting search — procedural emissive studio (blind EXR only) | `~512` full Cycles renders | **`2.20 s`** wall · **`0.57 ms`** to score 512 rigs · **`0.198%`** weight L2 error · `additivity_max_err = 0.0` | **`253.7×`** estimated speedup |
+| 512-rig inverse lighting search — **489,531-hair Royal Bengal Tiger** (`panthera_tigris.blend`, fixed `Light_Eye_Catch` + World) | **`307.61 s`** measured for just `254` brute-force renders (`~620 s` for `512`) | **`6.14 s`** total (incl. cold BVH + target synthesis) · **`1.26 ms`** to score 512 rigs · **`2.27%`** weight L2 error (vs `104%` naive single-basis fit) | **`>50.1×`** measured lower bound (`~101×` full 512-rig equivalent) |
+| Regression root-cause search (`branch.bisect`) | Manual `.blend` rollback | Binary-searches commit DAG against `verify` oracles, pinpointing exact `first_bad_edit` | $O(\log N)$ automated bisect |
+
+---
+
+## Architecture
+
+Albedo strictly separates its permissive control plane from the resident Blender worker and upstream C++/Metal engine patches:
+
+```text
+  MCP Clients (stdio 2024-11-05) / CLI (`albedo ...`) / Parallel Agents
+                                  │
+                     NDJSON JSON-RPC 2.0 (Unix Socket)
+                                  ▼
+ ┌────────────────────────────────────────────────────────────────────┐
+ │  Rust Control Plane (`crates/*`, Apache-2.0)                       │
+ │  • `albedo-proto`   Typed NDJSON wire protocol & Unix RPC client   │
+ │  • `albedo-arbiter` Single-worker supervisor, latency tracker,     │
+ │                     macOS `proc_pid_rusage` (`ri_phys_footprint`)  │
+ │                     OOM shield (55% soft evict / 72% hard reject)  │
+ │  • `albedo-store`   Content-addressed `XXH3-128` Merkle branch DAG │
+ │  • `albedo-cli`     Unified `albedo` binary (`serve`, `mcp`, CLI)  │
+ └────────────────────────────────────────────────────────────────────┘
+                                  │
+                       Local Unix Domain Socket
+                                  ▼
+ ┌────────────────────────────────────────────────────────────────────┐
+ │  Resident Blender 5.2 MetalRT Worker (`worker/albedo_worker/`)     │
+ │  • Multi-session `bpy.data.scenes` isolation inside 1 GPU process  │
+ │  • Declarative context-free `SceneIR` + `foreach_set` bulk ops     │
+ │  • Sub-10ms X-Ray Oracles (BVH overlap, 26-ray visibility/escape,  │
+ │    grounding, camera framing, shader/glTF lint, radiance probe)    │
+ │  • Exact Unbiased Inverse Lighting (2-basis & 3-way cyclic smooth  │
+ │    glint-rejected U-statistic with `B_0` fixed-emission split)     │
+ │  • Inverse Geometry Nodes / transform Gauss-Newton solver          │
+ │  • In-memory `branch` snapshot/checkout/diff/bisect + `render_roi` │
+ └────────────────────────────────────────────────────────────────────┘
+                                  │
+         Surgical C++/Metal Patch Queue (`patches/blender-5.2/`)
+         8 independently verified patches cleanly applying to 5.2
+```
+
+---
+
+## Core Capabilities
+
+### 1. Multi-Tenant Unified Memory Arbiter (`albedo-arbiter`)
+- Supervises a single persistent headless Blender 5.2 MetalRT worker so Metal pipelines, OIDN weights, and persistent BVHs stay hot across concurrent sessions.
+- Queries real macOS physical memory (`proc_pid_rusage` `ri_phys_footprint` + `sysctl hw.memsize`) to enforce configurable watermarks (`--soft-mem-pct 55`, `--hard-mem-pct 72`), triggering orphan datablock eviction before macOS enters swap death and rejecting runaway jobs with JSON-RPC `-32010`.
+
+### 2. Sub-10ms X-Ray Verification Oracles (`verify`)
+Before spending GPU seconds rendering, agents run deterministic C++/bmesh/BVH checks returning ranked machine-actionable issues with exact `fix_hint` vectors:
+- **Geometry:** `BVHTree.overlap` mesh interpenetrations, non-manifold/degenerate counts, sharp dihedral discontinuities on smooth-shaded meshes.
+- **Visibility:** 26-direction Fibonacci sphere + camera raycasts detecting buried sub-objects with `occluded_fraction`, `occluder`, and exact `escape_vector`.
+- **Grounding:** Exact world-space evaluated AABB grounding vs `ground_z` (`gap_m`, `delta_z`).
+- **Framing:** Active camera NDC projection flagging clipped edges and subject coverage.
+- **Materials:** Static shader node audit catching missing images, `sRGB` colorspace errors on Normal/Roughness maps, `Coat` glare traps over dark albedo, and glTF2 vertex-color export traps.
+- **Radiance (optional):** Fast `64×64` linear HDR probe reporting `p01/p50/p99` luminance, highlight clipping, and shadow crush.
+
+### 3. Exact Unbiased Linear Light-Group Inverse Lighting (`solve-light`)
+Instead of rendering hundreds of trial lighting rigs:
+- Enforces strict Cycles linearity (`sample_clamp = 0`, adaptive sampling off, denoising off), assigns temporary ViewLayer LightGroups, and partitions fixed/ungrouped scene emission $B_0 = \text{Combined} - \sum_i B_i$.
+- Renders independent Monte Carlo basis passes so the cross-Gram matrix $G_{\text{cross}} = \frac{1}{2}(A^\top W B + B^\top W A)$ eliminates squared noise bias (`E1` exact linear transport).
+- For high-contrast HDR rigs (e.g., weak accent lights next to 489,531 specular hair strands and glass corneas), automatically uses a **3-way cyclic smooth-glint-rejected U-statistic** where each pass pair $(i, j)$ is weighted strictly by a smooth highlight mask derived from the third independent pass $k$ — preserving zero bias while dropping recovery error on the 489k-hair tiger from `104%` (naive single-basis fit) to **`2.27%`** (`1.5%–5.2%` across random seeds).
+- Evaluates `512` candidate rigs against the compact float64 Gram matrix (`160–248` bytes) in **`~1 ms`**.
+
+### 4. Scene DAG, `branch.bisect`, and `render_roi`
+- `albedo-store` records deterministic `XXH3-128` Merkle commits alongside the worker's millisecond in-memory scene state snapshots (`branch snapshot`, `checkout`, `diff`).
+- `branch bisect` binary-searches any commit range against any `verify` oracle code (`BURIED_OBJECT`, `MESH_OVERLAP`, `FLOATING_OBJECT`, etc.) to pinpoint the exact regressing edit.
+- `render_roi` projects an object's evaluated vertices into camera NDC and renders only the padded `R_BORDER | R_CROP` pixel window at full optical resolution.
+
+### 5. Surgical Blender 5.2 C++/Metal Patch Queue (`patches/blender-5.2/`)
+Eight minimal, upstream-ready patches verified individually and sequentially via `git apply --check` against `blender-v5.2-release` (`7ff2de0b`):
+
+| Patch | Target in Blender 5.2 | Summary | Class |
+|---|---|---|---|
+| `0001` | `eevee_shader.cc` | Moves `handles.append(...)` inside the `use_transmission` loop so opaque deferred-light shaders precompile asynchronously | `E0` bug fix |
+| `0002` | `bsdf_principled_hair_chiang.h` | Samples primary `p == 0` coat lobe using `bsdf->m0_roughness` instead of `bsdf->v` to eliminate PDF mismatch when `Coat > 0` | `E1` bug fix |
+| `0003` | `state_flow.h` | Checks runtime `sort_key_counter != nullptr` instead of compile-time macro on texture-miss retry (`>= 300` shaders) | `E0` bug fix |
+| `0004` | `path_trace_work_gpu.cpp` | Accounts for real volume stack depth (`<= 32`, not hardcoded `4`) in `estimate_single_state_size()` (prevents up to `1.75 GiB` unbudgeted RAM on 8 GB Macs) | `E0` memory fix |
+| `0005` | `mtl_context.mm`, `mtl_backend.mm` | Implements `MTLContext::memory_statistics_get()` via `recommendedMaxWorkingSetSize` and `currentAllocatedSize` | `E0` telemetry |
+| `0006` | `path_trace_work_gpu.cpp`, `kernel.mm` | Includes `BVH_LAYOUT_METAL` in `set_accelerated_rt()` and tunes M3/M4 compaction threadgroup size to `{512, 512}` | `E0` speedup |
+| `0007` | `curves.cpp`, `geometry.cpp` | Enables dynamic hair refits for position/radius edits and reuses unchanged Metal BLAS on primitive offset moves | `E0` sync speedup |
+| `0008` | `rna_attribute.cc`, `bpy_rna.cc`, `makesrna.cc`, `rna_access.cc` | Avoids unsharing implicit-sharing attribute arrays during read-only `foreach_get()` probes and reads | `E0` memory/speedup |
+
+See [patches/blender-5.2/README.md](patches/blender-5.2/README.md) for per-patch build and validation notes.
+
+---
+
+## Quickstart
+
+### Build
+Requires Rust (`edition = 2024`), Python 3.11+, and Blender 5.2 LTS.
+
+```sh
+cargo build --release
+```
+
+This produces `target/release/albedo`.
+
+### Start the Resident Daemon
+```sh
+./target/release/albedo serve
+```
+
+### Run CLI Commands
+```sh
+# Check Unified Memory telemetry, MetalRT state, and RPC latency
+./target/release/albedo status
+
+# Open an isolated session (empty or from an existing .blend)
+./target/release/albedo open --session hero --blend /path/to/scene.blend
+
+# Inspect compact world skeleton (AABBs, poly/curve counts, lights, cameras)
+./target/release/albedo inspect --session hero
+
+# Run sub-10ms X-Ray verification oracles
+./target/release/albedo verify --session hero --ground-z 0.0
+
+# Solve lighting weights against a linear OpenEXR target
+./target/release/albedo solve-light --session hero --target-exr /path/to/target.exr --apply
+
+# Render a tightly cropped ROI around a single object at full optical resolution
+./target/release/albedo roi --session hero --object Eye_L --pad 1.8 --samples 48 --out eye_roi.png
+
+# Snapshot, diff, checkout, or bisect scene history
+./target/release/albedo branch snapshot --session hero --label "before-tweaks"
+./target/release/albedo branch bisect --session hero --commits c1,c2,c3,c4 --oracle-code BURIED_OBJECT
+
+# Export safely to GLB, USDZ, or .blend
+./target/release/albedo export --session hero --format glb --out scene.glb
+```
+
+### Connect via MCP (`2024-11-05` stdio)
+Albedo exposes all 15 typed tools (`albedo_status`, `albedo_session_open`, `albedo_session_close`, `albedo_inspect`, `albedo_apply_ir`, `albedo_verify`, `albedo_solve_lighting`, `albedo_solve_constraints`, `albedo_render_roi`, `albedo_render`, `albedo_branch_snapshot`, `albedo_branch_checkout`, `albedo_branch_diff`, `albedo_branch_bisect`, `albedo_export`) over standard MCP stdio, with optional `--auto-start`:
+
+```json
+{
+  "mcpServers": {
+    "albedo": {
+      "command": "/absolute/path/to/albedo/target/release/albedo",
+      "args": ["mcp", "--auto-start"]
+    }
+  }
+}
+```
+
+---
+
+## Verification & Benchmarks
+
+Run all static, Rust unit/integration, Python bytecode, and Blender 5.2 patch-apply gates:
+
+```sh
+./scripts/check.sh
+# With a local Blender 5.2 checkout to dry-run all 8 C++/Metal patches:
+BLENDER_SRC=/path/to/blender-5.2 ./scripts/check.sh
+```
+
+Run the live adversarial, multi-agent M3, and inverse-lighting test suites against a disposable daemon (see [tests/README.md](tests/README.md)):
+
+```sh
+./target/release/albedo serve --socket /tmp/albedo-check.sock
+python3 tests/test_oracles_adversarial.py --socket /tmp/albedo-check.sock
+python3 tests/bench_multi_agent_m3.py --socket /tmp/albedo-check.sock
+python3 tests/test_inverse_light_live.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend
+```
+
+---
+
+## Repository Layout
+
+- `crates/albedo-proto` — NDJSON JSON-RPC 2.0 wire types, framing, and Unix socket client
+- `crates/albedo-store` — Content-addressed `XXH3-128` blob & Merkle commit DAG store
+- `crates/albedo-arbiter` — Multi-tenant daemon supervisor and macOS Unified Memory OOM shield
+- `crates/albedo-cli` — Unified CLI + MCP `2024-11-05` stdio server (`albedo`)
+- `worker/albedo_worker` — Resident Blender 5.2 MetalRT worker (oracles, inverse lighting, inverse GN, SceneIR, branching, ROI/export)
+- `patches/blender-5.2` — Eight verified surgical C++/Metal patches for `blender-v5.2-release`
+- `tests` — Live adversarial oracle suite, 4-agent M3 concurrency benchmark, and inverse-lighting validation
+- `SPEC.md` / `PROTOCOL.md` / `LEDGER.md` — Architecture spec, wire protocol reference, and engineering ledger
+
+---
+
+## Licensing
+
+- **Rust Control Plane (`crates/*`):** Apache-2.0 (see [LICENSE](LICENSE)).
+- **Blender Worker (`worker/albedo_worker/*`):** Runs in-process with Blender's `bpy` API (`GPL-2.0-or-later` compatible).
+- **Blender 5.2 Patch Queue (`patches/blender-5.2/*`):** Matches the upstream license of each patched file (`Apache-2.0` under `intern/cycles/`, `GPL-2.0-or-later` under `source/blender/`).

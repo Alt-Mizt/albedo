@@ -1,0 +1,608 @@
+//! Command-line argument definitions and parsers for the `albedo` binary.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use albedo_arbiter::memory::{DEFAULT_HARD_WATERMARK_PCT, DEFAULT_SOFT_WATERMARK_PCT};
+use albedo_proto::DEFAULT_SESSION;
+
+/// Albedo — multi-tenant, self-checking agent-native 3D control plane for Blender 5.2.
+#[derive(Debug, Parser)]
+#[command(name = "albedo", version, about)]
+pub struct Cli {
+    /// Unix domain socket path for the Albedo daemon.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Emit compact single-line JSON instead of pretty-printed JSON.
+    #[arg(long, global = true)]
+    pub compact: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Run the resident Albedo arbiter daemon supervising a single Blender 5.2 worker.
+    Serve(ServeArgs),
+    /// Run a Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC server.
+    Mcp(McpArgs),
+    /// Query arbiter memory telemetry, latency stats, active sessions, and worker health.
+    Status(StatusArgs),
+    /// Open or reset a named scene session (optionally loading a .blend file).
+    Open(OpenArgs),
+    /// Close a named scene session and release its datablocks.
+    Close(CloseArgs),
+    /// Inspect the compact structured world skeleton of a session.
+    Inspect(InspectArgs),
+    /// Run the sub-10ms X-Ray verification suite on a session.
+    Verify(VerifyArgs),
+    /// Run the unbiased two-basis linear light-group inverse lighting solver.
+    #[command(name = "solve-light")]
+    SolveLight(SolveLightArgs),
+    /// Render a tightly cropped region-of-interest around a target object.
+    Roi(RoiArgs),
+    /// Render a frame using persistent Cycles MetalRT or EEVEE.
+    Render(RenderArgs),
+    /// Scene branch snapshot, checkout, diff, bisect, and store listing commands.
+    Branch(BranchArgs),
+    /// Export the active session scene to GLB, USDZ, or .blend.
+    Export(ExportArgs),
+    /// Send a raw JSON-RPC method call directly to the daemon.
+    Rpc(RpcArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Path to the Blender executable (auto-discovered if omitted).
+    #[arg(long, value_name = "PATH")]
+    pub blender: Option<PathBuf>,
+
+    /// Path to the worker directory or Python entry script (auto-discovered if omitted).
+    #[arg(long, value_name = "PATH")]
+    pub worker_dir: Option<PathBuf>,
+
+    /// Directory for the content-addressed XXH3-128 branch/blob store.
+    #[arg(long, value_name = "PATH")]
+    pub store_dir: Option<PathBuf>,
+
+    /// Soft physical memory watermark percentage triggering cache eviction.
+    #[arg(long, default_value_t = DEFAULT_SOFT_WATERMARK_PCT)]
+    pub soft_mem_pct: f64,
+
+    /// Hard physical memory watermark percentage rejecting heavy new jobs.
+    #[arg(long, default_value_t = DEFAULT_HARD_WATERMARK_PCT)]
+    pub hard_mem_pct: f64,
+
+    /// Forward worker output to stderr for debugging.
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Automatically start `albedo serve` in the background if the socket is not listening.
+    #[arg(long)]
+    pub auto_start: bool,
+
+    /// Optional Blender binary path forwarded when `--auto-start` spawns `albedo serve`.
+    #[arg(long, value_name = "PATH")]
+    pub blender: Option<PathBuf>,
+
+    /// Optional worker directory path forwarded when `--auto-start` spawns `albedo serve`.
+    #[arg(long, value_name = "PATH")]
+    pub worker_dir: Option<PathBuf>,
+
+    /// Optional store directory path forwarded when `--auto-start` spawns `albedo serve`.
+    #[arg(long, value_name = "PATH")]
+    pub store_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Skip calling `health` on the worker and report arbiter telemetry only.
+    #[arg(long)]
+    pub skip_worker_health: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OpenArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Optional `.blend` file to load into the session.
+    #[arg(long, value_name = "PATH")]
+    pub blend: Option<PathBuf>,
+
+    /// Keep existing session state instead of resetting before opening.
+    #[arg(long)]
+    pub no_reset: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CloseArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+}
+
+#[derive(Debug, Args)]
+pub struct InspectArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Omit material metadata from the inspection output.
+    #[arg(long)]
+    pub no_materials: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Comma-separated subset of checks (geometry,visibility,grounding,framing,materials,radiance).
+    #[arg(long, value_delimiter = ',')]
+    pub checks: Option<Vec<String>>,
+
+    /// Ground plane Z coordinate in meters for grounding checks.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub ground_z: f64,
+
+    /// Enable the 64x64 linear radiance probe.
+    #[arg(long)]
+    pub radiance_probe: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SolveLightArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Comma-separated subset of light object names to solve for.
+    #[arg(long, value_delimiter = ',')]
+    pub lights: Option<Vec<String>>,
+
+    /// Target reference EXR file path.
+    #[arg(long, value_name = "PATH")]
+    pub target_exr: Option<PathBuf>,
+
+    /// Comma-separated synthetic target weights (e.g. `1.4,0.4,0.8`).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_parser = parse_finite_f64,
+        allow_hyphen_values = true
+    )]
+    pub target_weights: Option<Vec<f64>>,
+
+    /// Basis render resolution (`WxH`, default `512x384`).
+    #[arg(long, value_parser = parse_resolution)]
+    pub res: Option<[u32; 2]>,
+
+    /// Samples per basis pass (`basis_samples`).
+    #[arg(long, default_value_t = 16)]
+    pub samples: u32,
+
+    /// Number of candidate lighting rigs scored against the cross-Gram matrix.
+    #[arg(long, default_value_t = 512)]
+    pub candidates: u32,
+
+    /// Lower weight bound for box-constrained optimization.
+    #[arg(long, allow_hyphen_values = true)]
+    pub min_weight: Option<f64>,
+
+    /// Upper weight bound for box-constrained optimization.
+    #[arg(long, allow_hyphen_values = true)]
+    pub max_weight: Option<f64>,
+
+    /// Apply the solved light weights to the live scene.
+    #[arg(long)]
+    pub apply: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RoiArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Target object name to project and crop tightly around.
+    #[arg(long)]
+    pub object: String,
+
+    /// Output image path.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Padding multiplier around the projected bounding box.
+    #[arg(long, default_value_t = 1.8)]
+    pub pad: f64,
+
+    /// Full optical resolution (`WxH`, default `1024x768`).
+    #[arg(long, value_parser = parse_resolution)]
+    pub res: Option<[u32; 2]>,
+
+    /// Render samples for the cropped ROI.
+    #[arg(long, default_value_t = 48)]
+    pub samples: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RenderEngine {
+    #[value(name = "CYCLES", alias = "cycles")]
+    Cycles,
+    #[value(name = "BLENDER_EEVEE", alias = "eevee", alias = "blender_eevee")]
+    BlenderEevee,
+}
+
+impl RenderEngine {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Cycles => "CYCLES",
+            Self::BlenderEevee => "BLENDER_EEVEE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CurveShape {
+    #[value(name = "RIBBONS", alias = "ribbons")]
+    Ribbons,
+    #[value(name = "THICK", alias = "thick")]
+    Thick,
+}
+
+impl CurveShape {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Ribbons => "RIBBONS",
+            Self::Thick => "THICK",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RenderArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Output image path.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Render resolution (`WxH`, default `960x720`).
+    #[arg(long, default_value = "960x720", value_parser = parse_resolution)]
+    pub res: [u32; 2],
+
+    /// Path tracing samples.
+    #[arg(long, default_value_t = 64)]
+    pub samples: u32,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub engine: Option<RenderEngine>,
+
+    #[arg(long, value_enum)]
+    pub curve_shape: Option<CurveShape>,
+}
+
+#[derive(Debug, Args)]
+pub struct BranchArgs {
+    #[command(subcommand)]
+    pub action: BranchCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchCommand {
+    /// Capture an in-memory snapshot and record a deterministic XXH3-128 commit.
+    Snapshot {
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Restore a previously snapshotted commit atomically.
+    Checkout {
+        /// Commit identifier returned by `branch snapshot`.
+        commit_id: String,
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+    },
+    /// Diff two commits (returns worker scene delta plus XXH3-128 store delta bytes).
+    Diff {
+        /// Base commit ID or XXH3-128 hash.
+        from: String,
+        /// Target commit ID or XXH3-128 hash.
+        to: String,
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+    },
+    /// Binary-search commits against `verify` to pinpoint the first regressing commit.
+    Bisect {
+        /// Comma-separated ordered commit IDs (oldest to newest).
+        #[arg(long, value_delimiter = ',', required = true)]
+        commits: Vec<String>,
+        /// Verification oracle issue code to bisect against.
+        #[arg(long)]
+        oracle_code: String,
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+    },
+    /// List persisted XXH3-128 commits from the control-plane store.
+    List {
+        #[arg(long)]
+        session: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    Glb,
+    Usdz,
+    Blend,
+}
+
+impl ExportFormat {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Glb => "glb",
+            Self::Usdz => "usdz",
+            Self::Blend => "blend",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    #[arg(long, value_enum)]
+    pub format: ExportFormat,
+
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct RpcArgs {
+    /// JSON-RPC method name (e.g. `ping`, `scene.apply_ir`).
+    pub method: String,
+
+    /// JSON object string passed as `params`.
+    #[arg(long, default_value = "{}")]
+    pub params: String,
+}
+
+/// Parse `WxH` (or `W,H`) resolution strings into `[width, height]`.
+pub fn parse_resolution(raw: &str) -> Result<[u32; 2], String> {
+    let sep = if raw.contains('x') {
+        'x'
+    } else if raw.contains('X') {
+        'X'
+    } else if raw.contains(',') {
+        ','
+    } else {
+        return Err(format!(
+            "invalid resolution '{raw}'; expected WxH (e.g. 960x720)"
+        ));
+    };
+
+    let mut parts = raw.split(sep);
+    let w_str = parts.next().unwrap_or("");
+    let h_str = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return Err(format!("invalid resolution '{raw}'; expected WxH"));
+    }
+
+    let w: u32 = w_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid width in resolution '{raw}'"))?;
+    let h: u32 = h_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid height in resolution '{raw}'"))?;
+
+    if w == 0 || h == 0 {
+        return Err(format!("resolution dimensions must be positive: '{raw}'"));
+    }
+    Ok([w, h])
+}
+
+/// Parse a single finite floating-point number for comma-delimited weight flags.
+pub fn parse_finite_f64(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{trimmed}'"))?;
+    if !val.is_finite() {
+        return Err(format!("non-finite number '{trimmed}'"));
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_serve_and_global_flags() {
+        let cli = Cli::try_parse_from([
+            "albedo",
+            "serve",
+            "--socket",
+            "/tmp/custom.sock",
+            "--blender",
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+            "--soft-mem-pct",
+            "50",
+            "--hard-mem-pct",
+            "70",
+        ])
+        .expect("parse serve");
+
+        assert_eq!(cli.socket, Some(PathBuf::from("/tmp/custom.sock")));
+        match cli.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.soft_mem_pct, 50.0);
+                assert_eq!(args.hard_mem_pct, 70.0);
+                assert!(args.blender.is_some());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_solve_light_roi_render_and_branch_args() {
+        let cli = Cli::try_parse_from([
+            "albedo",
+            "--compact",
+            "solve-light",
+            "--session",
+            "tiger",
+            "--target-weights",
+            "1.4,0.4,0.9",
+            "--samples",
+            "16",
+            "--candidates",
+            "512",
+            "--apply",
+        ])
+        .expect("parse solve-light");
+        assert!(cli.compact);
+        match cli.command {
+            Commands::SolveLight(args) => {
+                assert_eq!(args.session, "tiger");
+                assert_eq!(args.target_weights, Some(vec![1.4, 0.4, 0.9]));
+                assert_eq!(args.samples, 16);
+                assert_eq!(args.candidates, 512);
+                assert!(args.apply);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let roi = Cli::try_parse_from([
+            "albedo",
+            "roi",
+            "--object",
+            "EyeLeft",
+            "--out",
+            "eye.png",
+            "--pad",
+            "1.8",
+            "--samples",
+            "48",
+        ])
+        .expect("parse roi");
+        match roi.command {
+            Commands::Roi(args) => {
+                assert_eq!(args.object, "EyeLeft");
+                assert_eq!(args.out, PathBuf::from("eye.png"));
+                assert_eq!(args.pad, 1.8);
+                assert_eq!(args.samples, 48);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let render = Cli::try_parse_from([
+            "albedo",
+            "render",
+            "--out",
+            "frame.png",
+            "--res",
+            "1280x720",
+            "--samples",
+            "32",
+            "--camera",
+            "HeroCam",
+        ])
+        .expect("parse render");
+        match render.command {
+            Commands::Render(args) => {
+                assert_eq!(args.res, [1280, 720]);
+                assert_eq!(args.samples, 32);
+                assert_eq!(args.camera.as_deref(), Some("HeroCam"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bisect = Cli::try_parse_from([
+            "albedo",
+            "branch",
+            "bisect",
+            "--commits",
+            "c1,c2,c3",
+            "--oracle-code",
+            "BURIED_OBJECT",
+        ])
+        .expect("parse branch bisect");
+        match bisect.command {
+            Commands::Branch(BranchArgs {
+                action:
+                    BranchCommand::Bisect {
+                        commits,
+                        oracle_code,
+                        ..
+                    },
+            }) => {
+                assert_eq!(commits, vec!["c1", "c2", "c3"]);
+                assert_eq!(oracle_code, "BURIED_OBJECT");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_verify_negative_ground_z_and_export() {
+        let verify = Cli::try_parse_from([
+            "albedo",
+            "verify",
+            "--session",
+            "s1",
+            "--ground-z",
+            "-0.5",
+            "--radiance-probe",
+        ])
+        .expect("parse verify");
+        match verify.command {
+            Commands::Verify(args) => {
+                assert_eq!(args.ground_z, -0.5);
+                assert!(args.radiance_probe);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let export =
+            Cli::try_parse_from(["albedo", "export", "--format", "glb", "--out", "scene.glb"])
+                .expect("parse export");
+        match export.command {
+            Commands::Export(args) => {
+                assert_eq!(args.format, ExportFormat::Glb);
+                assert_eq!(args.out, PathBuf::from("scene.glb"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp =
+            Cli::try_parse_from(["albedo", "mcp", "--socket", "/tmp/mcp.sock", "--auto-start"])
+                .expect("parse mcp");
+        assert_eq!(mcp.socket, Some(PathBuf::from("/tmp/mcp.sock")));
+        match mcp.command {
+            Commands::Mcp(args) => assert!(args.auto_start),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

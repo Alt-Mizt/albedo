@@ -1,0 +1,705 @@
+//! Model Context Protocol (`2024-11-05`) stdio JSON-RPC 2.0 server for Albedo.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use albedo_proto::{
+    METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT, METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF,
+    METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT, METHOD_PING, METHOD_RENDER, METHOD_RENDER_ROI,
+    METHOD_SCENE_APPLY_IR, METHOD_SCENE_INSPECT, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
+    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId,
+    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
+};
+use serde_json::{Value, json};
+
+/// Supported MCP specification protocol version.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Configuration for connecting an MCP stdio server to the Albedo daemon.
+#[derive(Debug, Clone)]
+pub struct McpDaemonBridge {
+    pub socket_path: PathBuf,
+    pub auto_start: bool,
+    pub blender: Option<PathBuf>,
+    pub worker_dir: Option<PathBuf>,
+    pub store_dir: Option<PathBuf>,
+}
+
+/// Execution backend invoked when MCP clients call a tool.
+pub trait ToolExecutor {
+    fn invoke(&mut self, method: &str, params: Value) -> Result<Value, String>;
+}
+
+/// Daemon-backed [`ToolExecutor`] communicating over the Albedo Unix domain socket.
+pub struct SocketToolExecutor {
+    bridge: McpDaemonBridge,
+    client: Option<UnixRpcClient>,
+}
+
+impl SocketToolExecutor {
+    pub fn new(bridge: McpDaemonBridge) -> Self {
+        Self {
+            bridge,
+            client: None,
+        }
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut UnixRpcClient, String> {
+        if self.client.is_none() {
+            match UnixRpcClient::connect(&self.bridge.socket_path) {
+                Ok(mut client) => {
+                    let _ = client.set_timeout(Some(Duration::from_secs(600)));
+                    self.client = Some(client);
+                }
+                Err(connect_err) => {
+                    if !self.bridge.auto_start {
+                        return Err(format!(
+                            "failed to connect to Albedo daemon at {} ({connect_err}); start it with `albedo serve` or pass `--auto-start`",
+                            self.bridge.socket_path.display()
+                        ));
+                    }
+                    spawn_background_daemon(&self.bridge)?;
+                    let client =
+                        wait_for_daemon_ready(&self.bridge.socket_path, Duration::from_secs(30))?;
+                    self.client = Some(client);
+                }
+            }
+        }
+        self.client
+            .as_mut()
+            .ok_or_else(|| "daemon client unavailable".to_owned())
+    }
+}
+
+impl ToolExecutor for SocketToolExecutor {
+    fn invoke(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let client = self.ensure_connected()?;
+        match client.call(method, params.clone()) {
+            Ok(val) => Ok(val),
+            Err(ProtoError::Io(_) | ProtoError::UnexpectedEof) => {
+                // Reconnect once in case the daemon was restarted between tool calls.
+                self.client = None;
+                let client = self.ensure_connected()?;
+                client.call(method, params).map_err(|err| err.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+fn spawn_background_daemon(bridge: &McpDaemonBridge) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate current albedo executable: {err}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve").arg("--socket").arg(&bridge.socket_path);
+    if let Some(blender) = &bridge.blender {
+        cmd.arg("--blender").arg(blender);
+    }
+    if let Some(worker_dir) = &bridge.worker_dir {
+        cmd.arg("--worker-dir").arg(worker_dir);
+    }
+    if let Some(store_dir) = &bridge.store_dir {
+        cmd.arg("--store-dir").arg(store_dir);
+    }
+    // Never inherit MCP stdio pipes so the child cannot corrupt JSON-RPC stdout framing.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    cmd.spawn()
+        .map_err(|err| format!("failed to auto-start `albedo serve`: {err}"))?;
+    Ok(())
+}
+
+fn wait_for_daemon_ready(socket_path: &Path, timeout: Duration) -> Result<UnixRpcClient, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("timed out waiting for daemon socket");
+    while Instant::now() < deadline {
+        if socket_path.exists() {
+            match UnixRpcClient::connect(socket_path) {
+                Ok(mut client) => {
+                    let _ = client.set_timeout(Some(Duration::from_secs(5)));
+                    match client.call(METHOD_PING, json!({})) {
+                        Ok(_) => {
+                            let _ = client.set_timeout(Some(Duration::from_secs(600)));
+                            return Ok(client);
+                        }
+                        Err(err) => last_err = err.to_string(),
+                    }
+                }
+                Err(err) => last_err = err.to_string(),
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "auto-started daemon at {} did not become ready within {:?}: {last_err}",
+        socket_path.display(),
+        timeout
+    ))
+}
+
+/// Run the MCP stdio JSON-RPC loop until EOF on `reader`.
+pub fn serve_mcp_stdio<R: BufRead, W: Write, E: ToolExecutor>(
+    reader: &mut R,
+    writer: &mut W,
+    executor: &mut E,
+) -> Result<(), ProtoError> {
+    loop {
+        match read_ndjson::<_, RpcRequest>(reader) {
+            Ok(Some(req)) => {
+                if let Some(resp) = handle_mcp_request(req, executor) {
+                    write_ndjson(writer, &resp)?;
+                }
+            }
+            Ok(None) => return Ok(()),
+            Err(ProtoError::Json(err)) => {
+                let resp = RpcResponse::err(RpcId::Null, RpcError::parse_error(err.to_string()));
+                write_ndjson(writer, &resp)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Process a single MCP JSON-RPC request; returns `None` for notifications.
+pub fn handle_mcp_request<E: ToolExecutor>(
+    req: RpcRequest,
+    executor: &mut E,
+) -> Option<RpcResponse> {
+    if let Err(err) = req.validate() {
+        return req.id.map(|id| RpcResponse::err(id, err));
+    }
+
+    // Notifications (e.g. `notifications/initialized`, `notifications/cancelled`) emit no reply.
+    if req.is_notification() || req.method.starts_with("notifications/") {
+        return None;
+    }
+
+    let id = req.id.unwrap_or(RpcId::Null);
+
+    let response = match req.method.as_str() {
+        "initialize" => RpcResponse::ok(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "albedo",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "ping" => RpcResponse::ok(id, json!({})),
+        "tools/list" => RpcResponse::ok(id, json!({ "tools": mcp_tool_definitions() })),
+        "tools/call" => handle_tool_call(id, &req.params, executor),
+        other => RpcResponse::err(id, RpcError::method_not_found(other)),
+    };
+
+    Some(response)
+}
+
+fn handle_tool_call<E: ToolExecutor>(id: RpcId, params: &Value, executor: &mut E) -> RpcResponse {
+    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+        return RpcResponse::err(
+            id,
+            RpcError::invalid_params("missing required field 'name'"),
+        );
+    };
+
+    let Some(rpc_method) = map_tool_to_rpc_method(tool_name) else {
+        return RpcResponse::err(
+            id,
+            RpcError::invalid_params(format!("unknown Albedo MCP tool: {tool_name}")),
+        );
+    };
+
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return RpcResponse::err(
+            id,
+            RpcError::invalid_params("'arguments' must be a JSON object"),
+        );
+    }
+
+    match executor.invoke(rpc_method, arguments) {
+        Ok(result) => {
+            let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
+            RpcResponse::ok(
+                id,
+                json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text
+                        }
+                    ],
+                    "isError": false
+                }),
+            )
+        }
+        Err(err_msg) => RpcResponse::ok(
+            id,
+            json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": err_msg
+                    }
+                ],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+/// Map an MCP tool name to the corresponding Albedo JSON-RPC method.
+pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "albedo_status" => Some(METHOD_ALBEDO_STATUS),
+        "albedo_session_open" => Some(METHOD_SESSION_OPEN),
+        "albedo_session_close" => Some(METHOD_SESSION_CLOSE),
+        "albedo_inspect" => Some(METHOD_SCENE_INSPECT),
+        "albedo_apply_ir" => Some(METHOD_SCENE_APPLY_IR),
+        "albedo_verify" => Some(METHOD_VERIFY),
+        "albedo_solve_lighting" => Some(METHOD_SOLVE_LIGHTING),
+        "albedo_solve_constraints" => Some(METHOD_SOLVE_CONSTRAINTS),
+        "albedo_render_roi" => Some(METHOD_RENDER_ROI),
+        "albedo_render" => Some(METHOD_RENDER),
+        "albedo_branch_snapshot" => Some(METHOD_BRANCH_SNAPSHOT),
+        "albedo_branch_checkout" => Some(METHOD_BRANCH_CHECKOUT),
+        "albedo_branch_diff" => Some(METHOD_BRANCH_DIFF),
+        "albedo_branch_bisect" => Some(METHOD_BRANCH_BISECT),
+        "albedo_export" => Some(METHOD_EXPORT),
+        _ => None,
+    }
+}
+
+/// Return the full typed JSON-Schema catalog of Albedo MCP tools.
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "albedo_status",
+            "description": "Return live Albedo arbiter Unified Memory telemetry (phys_footprint), latency p50/p95 stats, active sessions, and resident Blender 5.2 worker health.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skip_worker_health": { "type": "boolean", "description": "Skip querying worker health and return arbiter telemetry only." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_session_open",
+            "description": "Open or reset an isolated scene session inside the resident Blender 5.2 MetalRT worker, optionally loading a .blend file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "blend_path": { "type": ["string", "null"], "description": "Optional absolute path to a .blend file to load." },
+                    "reset": { "type": "boolean", "default": true, "description": "Reset existing session scene before loading." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_session_close",
+            "description": "Close a named scene session and release its scene and orphan datablocks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Session identifier to close." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_inspect",
+            "description": "Return a compact structured world skeleton (objects, world AABBs, dimensions, poly/curve counts, materials, lights, cameras).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "include_materials": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_apply_ir",
+            "description": "Apply declarative, context-free SceneIR mutations (primitives, transforms, lights, cameras, PBR materials, bulk mesh/fcurve uploads, deletes) with zero bpy.ops overhead.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ops"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "ops": {
+                        "type": "array",
+                        "description": "Ordered list of SceneIR operation objects.",
+                        "items": { "type": "object" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_verify",
+            "description": "Run the sub-10ms X-Ray verification suite catching mesh interpenetrations, buried parts, floating/sunk grounding, framing clipping, shader/glTF lint, and optional radiance probe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "camera": { "type": ["string", "null"] },
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["geometry", "visibility", "grounding", "framing", "materials", "radiance"]
+                        }
+                    },
+                    "ground_z": { "type": "number", "default": 0.0 },
+                    "radiance_probe": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_solve_lighting",
+            "description": "Run the unbiased two-basis linear light-group inverse lighting solver with fixed-emission separation and fast candidate rig scoring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "camera": { "type": ["string", "null"] },
+                    "lights": { "type": ["array", "null"], "items": { "type": "string" } },
+                    "target_exr": { "type": ["string", "null"] },
+                    "target_weights": { "type": ["array", "null"], "items": { "type": "number" } },
+                    "res": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "basis_samples": { "type": "integer", "default": 16 },
+                    "candidates": { "type": "integer", "default": 512 },
+                    "region_mask": { "type": ["object", "array", "null"] },
+                    "min_weight": { "type": "number", "default": 0.0 },
+                    "max_weight": { "type": "number", "default": 5.0 },
+                    "apply_solution": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_solve_constraints",
+            "description": "Solve inverse procedural/geometry constraints (height, width, depth, min_z, center_z) via damped Gauss-Newton with automatic rollback.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["object", "targets", "params"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "object": { "type": "string" },
+                    "targets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["metric", "value"],
+                            "properties": {
+                                "metric": { "type": "string", "enum": ["height", "width", "depth", "min_z", "center_z"] },
+                                "value": { "type": "number" }
+                            }
+                        }
+                    },
+                    "params": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["kind", "target", "min", "max"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["modifier_input", "transform"] },
+                                "target": { "type": "string" },
+                                "min": { "type": "number" },
+                                "max": { "type": "number" }
+                            }
+                        }
+                    },
+                    "max_iters": { "type": "integer", "default": 12 }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_render_roi",
+            "description": "Project a target object into camera NDC and render only the padded cropped region at full optical resolution.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["object", "output_path"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "object": { "type": "string" },
+                    "camera": { "type": ["string", "null"] },
+                    "pad": { "type": "number", "default": 1.8 },
+                    "res": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "samples": { "type": "integer", "default": 48 },
+                    "output_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_render",
+            "description": "Render a full frame via persistent Cycles MetalRT or EEVEE.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_path"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "camera": { "type": ["string", "null"] },
+                    "res": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "samples": { "type": "integer", "default": 64 },
+                    "output_path": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["CYCLES", "BLENDER_EEVEE"] },
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"] }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_branch_snapshot",
+            "description": "Capture an in-memory scene state checkpoint and record a deterministic XXH3-128 Merkle commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "label": { "type": "string", "default": "" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_branch_checkout",
+            "description": "Atomically restore a session to a previously snapshotted commit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["commit_id"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "commit_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_branch_diff",
+            "description": "Return typed object/light/material delta and content-addressed XXH3-128 byte delta between two commits.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_branch_bisect",
+            "description": "Binary-search a sequence of commits against `verify` to identify the exact first commit introducing an oracle failure.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["commits", "oracle_code"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "commits": { "type": "array", "items": { "type": "string" } },
+                    "oracle_code": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_export",
+            "description": "Export a scene session cleanly to GLB, USDZ, or .blend (with automatic glTF2 vertex-color safety wiring).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["format", "output_path"],
+                "properties": {
+                    "session": { "type": "string", "default": "default" },
+                    "format": { "type": "string", "enum": ["glb", "usdz", "blend"] },
+                    "output_path": { "type": "string" }
+                }
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct MockExecutor {
+        calls: Vec<(String, Value)>,
+    }
+
+    impl MockExecutor {
+        fn new() -> Self {
+            Self { calls: Vec::new() }
+        }
+    }
+
+    impl ToolExecutor for MockExecutor {
+        fn invoke(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.calls.push((method.to_owned(), params.clone()));
+            Ok(json!({
+                "method": method,
+                "echo": params,
+                "ok": true
+            }))
+        }
+    }
+
+    #[test]
+    fn mcp_initialize_notifications_tools_list_and_call_framing() {
+        let mut input = Vec::new();
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" }
+                }),
+            ),
+        )
+        .expect("encode init");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::notification("notifications/initialized", json!({})),
+        )
+        .expect("encode notification");
+        write_ndjson(&mut input, &RpcRequest::new(2, "tools/list", json!({})))
+            .expect("encode tools/list");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                3,
+                "tools/call",
+                json!({
+                    "name": "albedo_verify",
+                    "arguments": { "session": "s1", "ground_z": 0.0 }
+                }),
+            ),
+        )
+        .expect("encode tools/call");
+
+        let mut reader = Cursor::new(input);
+        let mut output = Vec::new();
+        let mut exec = MockExecutor::new();
+
+        serve_mcp_stdio(&mut reader, &mut output, &mut exec).expect("serve mcp");
+
+        let mut resp_cursor = Cursor::new(output);
+        let r1: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r1")
+            .expect("init response");
+        let r2: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r2")
+            .expect("tools/list response");
+        let r3: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r3")
+            .expect("tools/call response");
+        let r4: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
+        assert!(r4.is_none(), "notification must not emit a response");
+
+        // Validate initialize response.
+        assert_eq!(r1.id, RpcId::Number(1));
+        let init_res = r1.into_result().expect("init ok");
+        assert_eq!(init_res["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
+        assert_eq!(init_res["serverInfo"]["name"], json!("albedo"));
+
+        // Validate tools/list exposes all 15 Albedo tools with JSON schemas.
+        assert_eq!(r2.id, RpcId::Number(2));
+        let tools_res = r2.into_result().expect("tools/list ok");
+        let tools = tools_res["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 15);
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            assert!(
+                map_tool_to_rpc_method(name).is_some(),
+                "tool {name} missing RPC mapping"
+            );
+            assert_eq!(tool["inputSchema"]["type"], json!("object"));
+        }
+
+        // Validate tools/call forwarded cleanly to `verify`.
+        assert_eq!(r3.id, RpcId::Number(3));
+        let call_res = r3.into_result().expect("tools/call ok");
+        assert_eq!(call_res["isError"], json!(false));
+        assert_eq!(exec.calls.len(), 1);
+        assert_eq!(exec.calls[0].0, METHOD_VERIFY);
+        assert_eq!(exec.calls[0].1["session"], json!("s1"));
+    }
+
+    #[test]
+    fn mcp_error_handling_for_unknown_tool_unknown_method_and_parse_error() {
+        struct FailingExecutor;
+        impl ToolExecutor for FailingExecutor {
+            fn invoke(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+                Err("JSON-RPC error -32010: memory budget exceeded".into())
+            }
+        }
+
+        let mut raw_input = Vec::new();
+        raw_input.extend_from_slice(b"{not-valid-json\n");
+        write_ndjson(
+            &mut raw_input,
+            &RpcRequest::new(10, "unknown/method", json!({})),
+        )
+        .expect("enc");
+        write_ndjson(
+            &mut raw_input,
+            &RpcRequest::new(11, "tools/call", json!({"name": "nonexistent_tool"})),
+        )
+        .expect("enc");
+        write_ndjson(
+            &mut raw_input,
+            &RpcRequest::new(
+                12,
+                "tools/call",
+                json!({"name": "albedo_render", "arguments": {"output_path": "out.png"}}),
+            ),
+        )
+        .expect("enc");
+
+        let mut reader = Cursor::new(raw_input);
+        let mut output = Vec::new();
+        let mut exec = FailingExecutor;
+        serve_mcp_stdio(&mut reader, &mut output, &mut exec).expect("serve");
+
+        let mut resp_cursor = Cursor::new(output);
+        let r_parse: RpcResponse = read_ndjson(&mut resp_cursor).expect("read").expect("r");
+        assert_eq!(
+            r_parse.into_result().expect_err("parse err").code,
+            albedo_proto::ERR_PARSE
+        );
+
+        let r_method: RpcResponse = read_ndjson(&mut resp_cursor).expect("read").expect("r");
+        assert_eq!(
+            r_method.into_result().expect_err("method err").code,
+            albedo_proto::ERR_METHOD_NOT_FOUND
+        );
+
+        let r_tool: RpcResponse = read_ndjson(&mut resp_cursor).expect("read").expect("r");
+        assert_eq!(
+            r_tool.into_result().expect_err("unknown tool err").code,
+            albedo_proto::ERR_INVALID_PARAMS
+        );
+
+        let r_fail: RpcResponse = read_ndjson(&mut resp_cursor).expect("read").expect("r");
+        let fail_body = r_fail
+            .into_result()
+            .expect("tool error returns ok envelope");
+        assert_eq!(fail_body["isError"], json!(true));
+        assert!(
+            fail_body["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("-32010")
+        );
+    }
+}

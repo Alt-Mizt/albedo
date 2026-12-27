@@ -1,0 +1,115 @@
+Subject: [PATCH] RNA: Keep shared attribute arrays shared during foreach_get
+
+Mark the Python type probe, raw reads and conversion loop as read-only.
+Preserve that hint through both iterator initializers. Ordinary iteration,
+indexed access and bulk writes still need writable storage because the
+returned RNA pointers may be used to mutate their elements.
+
+diff --git a/source/blender/makesrna/RNA_types.hh b/source/blender/makesrna/RNA_types.hh
+index 4e1ca4b37c65..6f1d431224b3 100644
+--- a/source/blender/makesrna/RNA_types.hh
++++ b/source/blender/makesrna/RNA_types.hh
+@@ -631,6 +631,14 @@
+   /* external */
+   PointerRNA ptr;
+   bool valid;
++
++  /** Set before begin only if no item will be modified or escape the iteration. */
++  bool read_only = false;
++
++  void reset()
++  {
++    *this = {.read_only = this->read_only};
++  }
+ };
+ 
+ struct CollectionVector {
+diff --git a/source/blender/makesrna/RNA_access.hh b/source/blender/makesrna/RNA_access.hh
+index 1b7433dd382a..977b1feeab19 100644
+--- a/source/blender/makesrna/RNA_access.hh
++++ b/source/blender/makesrna/RNA_access.hh
+@@ -791,9 +791,12 @@
+   } \
+   ((void)0)
+ 
+-#define RNA_PROP_BEGIN(sptr, itemptr, prop) \
++#define RNA_PROP_BEGIN(sptr, itemptr, prop) RNA_PROP_BEGIN_EX(sptr, itemptr, prop, false)
++
++#define RNA_PROP_BEGIN_EX(sptr, itemptr, prop, is_read_only) \
+   { \
+     CollectionPropertyIterator rna_macro_iter; \
++    rna_macro_iter.read_only = (is_read_only); \
+     for (RNA_property_collection_begin(sptr, prop, &rna_macro_iter); rna_macro_iter.valid; \
+          RNA_property_collection_next(&rna_macro_iter)) \
+     { \
+diff --git a/source/blender/makesrna/intern/makesrna.cc b/source/blender/makesrna/intern/makesrna.cc
+index b92485662afb..5f5f46c58779 100644
+--- a/source/blender/makesrna/intern/makesrna.cc
++++ b/source/blender/makesrna/intern/makesrna.cc
+@@ -1582,7 +1582,7 @@
+     rna_print_data_get(f, dp);
+   }
+ 
+-  fprintf(f, "\n    *iter = {};\n");
++  fprintf(f, "\n    iter->reset();\n");
+   fprintf(f, "    iter->parent = *ptr;\n");
+   fprintf(f, "    iter->prop = &rna_%s_%s;\n", srna->identifier, prop->identifier);
+ 
+diff --git a/source/blender/makesrna/intern/rna_access.cc b/source/blender/makesrna/intern/rna_access.cc
+index 24e0f0814a75..ce40ab015f31 100644
+--- a/source/blender/makesrna/intern/rna_access.cc
++++ b/source/blender/makesrna/intern/rna_access.cc
+@@ -4795,7 +4795,7 @@
+ 
+   BLI_assert(RNA_property_type(prop) == PROP_COLLECTION);
+ 
+-  *iter = {};
++  iter->reset();
+ 
+   if ((idprop = rna_idproperty_check(&prop, ptr)) || (prop->flag & PROP_IDPROPERTY)) {
+     iter->parent = *ptr;
+@@ -5335,6 +5335,7 @@
+     return 0;
+   }
+ 
++  iter.read_only = !set;
+   RNA_property_collection_begin(ptr, prop, &iter);
+ 
+   if (iter.valid) {
+@@ -5613,7 +5614,7 @@
+     }
+     /* no item property pointer, can still be id property, or
+      * property of a type derived from the collection pointer type */
+-    RNA_PROP_BEGIN (ptr, itemptr, prop) {
++    RNA_PROP_BEGIN_EX (ptr, itemptr, prop, !set) {
+       if (itemptr.data) {
+         if (itemprop) {
+           /* we got the property already */
+diff --git a/source/blender/python/intern/bpy_rna.cc b/source/blender/python/intern/bpy_rna.cc
+index 726f467baba4..7bb641e6b8f0 100644
+--- a/source/blender/python/intern/bpy_rna.cc
++++ b/source/blender/python/intern/bpy_rna.cc
+@@ -5817,7 +5817,7 @@
+   *r_is_empty = true;
+ 
+   /* NOTE: this is fail with zero length lists, so don't let this get called in that case. */
+-  RNA_PROP_BEGIN (&self->ptr.value(), itemptr, self->prop) {
++  RNA_PROP_BEGIN_EX (&self->ptr.value(), itemptr, self->prop, true) {
+     prop = RNA_struct_find_property(&itemptr, attr);
+     if (prop) {
+       *r_raw_type = RNA_property_raw_type(prop);
+diff --git a/source/blender/makesrna/intern/rna_attribute.cc b/source/blender/makesrna/intern/rna_attribute.cc
+index 6c548885c4cd..a3b58314be04 100644
+--- a/source/blender/makesrna/intern/rna_attribute.cc
++++ b/source/blender/makesrna/intern/rna_attribute.cc
+@@ -629,7 +629,9 @@
+   const CPPType &type = bke::attribute_type_to_cpp_type(attr->data_type());
+ 
+   auto begin_array = [&]() {
+-    const auto &data = std::get<bke::Attribute::ArrayData>(attr->data_for_write());
++    const bke::Attribute::DataVariant &storage = iter->read_only ? attr->data() :
++                                                                 attr->data_for_write();
++    const auto &data = std::get<bke::Attribute::ArrayData>(storage);
+     rna_iterator_array_begin(iter, ptr, data.data, type.size, domain_size, false, nullptr);
+   };
+   switch (attr->storage_type()) {

@@ -1,0 +1,27 @@
+Subject: [PATCH] Cycles: Sample the Chiang reflection lobe with its coated roughness
+
+Match the longitudinal variance used by both PDF evaluations, including
+the residual lobe. The reflection lobe can be narrower than the base
+roughness when coat is enabled.
+
+diff --git a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+index d27480e2b9d1..2814e921c4b2 100644
+--- a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
++++ b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+@@ -387,13 +387,9 @@
+   }
+   rand.z /= Ap_energy[p];
+ 
+-  float v = bsdf->v;
+-  if (p == 1) {
+-    v *= 0.25f;
+-  }
+-  if (p >= 2) {
+-    v *= 4.0f;
+-  }
++  const float v = (p == 0) ? bsdf->m0_roughness :
++                  (p == 1) ? 0.25f * bsdf->v :
++                             4.0f * bsdf->v;
+ 
+   float angles[6];
+   hair_alpha_angles(sin_theta_o, cos_theta_o, bsdf->alpha, angles);

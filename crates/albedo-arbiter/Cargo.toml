@@ -1,0 +1,15 @@
+[package]
+name = "albedo-arbiter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-tenant resident Blender worker supervisor and macOS memory arbiter for Albedo"
+
+[dependencies]
+albedo-proto = { path = "../albedo-proto" }
+albedo-store = { path = "../albedo-store" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

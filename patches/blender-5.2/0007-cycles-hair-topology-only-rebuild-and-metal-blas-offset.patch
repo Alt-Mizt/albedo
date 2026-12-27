@@ -1,0 +1,82 @@
+Subject: [PATCH] Cycles: Refit deformed hair and reuse Metal BLAS on offset changes
+
+Compare strand offsets before socket transfer. The last strand ends at
+the total key count, and the curve shape selects the segment layout.
+Position and radius edits can use the existing dynamic refit path.
+
+Metal stores the primitive offset in the instance descriptor. Refresh
+the TLAS for offset-only changes and keep the unchanged BLAS. Mixed
+Embree layouts still need to update per-geometry user data.
+
+diff --git a/intern/cycles/blender/curves.cpp b/intern/cycles/blender/curves.cpp
+index 652d6028842e..b388c45c19ea 100644
+--- a/intern/cycles/blender/curves.cpp
++++ b/intern/cycles/blender/curves.cpp
+@@ -1192,7 +1192,10 @@
+     }
+   }
+ 
+-  /* update original sockets */
++  /* Compare before transferring the sockets and attributes. The final curve ends at num_keys(). */
++  const bool rebuild = hair->num_keys() != new_hair.num_keys() ||
++                       hair->curve_shape != new_hair.curve_shape ||
++                       hair->get_curve_first_key() != new_hair.get_curve_first_key();
+ 
+   for (const SocketType &socket : new_hair.type->inputs) {
+     /* Those sockets are updated in sync_object, so do not modify them. */
+@@ -1206,12 +1209,10 @@
+ 
+   hair->curve_shape = new_hair.curve_shape;
+ 
+-  /* tag update */
+-
+-  /* Compares curve_keys rather than strands in order to handle quick hair
+-   * adjustments in dynamic BVH - other methods could probably do this better. */
+-  const bool rebuild = (hair->position_is_modified() || hair->radius_is_modified());
+-
++  if (rebuild) {
++    /* The curve shape is not a socket. */
++    hair->tag_modified();
++  }
+   hair->tag_update(scene, rebuild);
+ }
+ 
+diff --git a/intern/cycles/scene/geometry.cpp b/intern/cycles/scene/geometry.cpp
+index 1fe20811ee4e..0bcb91fe1266 100644
+--- a/intern/cycles/scene/geometry.cpp
++++ b/intern/cycles/scene/geometry.cpp
+@@ -411,15 +411,10 @@
+     }
+ 
+     if (prim_offset_changed) {
+-      /* Need to rebuild BVH in OptiX, since refit only allows modified mesh data.
+-       * Metal has optimization for static BVH, that also require a rebuild. */
+-      const bool need_update_rebuild = (bvh_layout == BVH_LAYOUT_OPTIX ||
+-                                        bvh_layout == BVH_LAYOUT_MULTI_OPTIX ||
+-                                        bvh_layout == BVH_LAYOUT_MULTI_OPTIX_EMBREE) ||
+-                                       ((bvh_layout == BVH_LAYOUT_METAL ||
+-                                         bvh_layout == BVH_LAYOUT_MULTI_METAL ||
+-                                         bvh_layout == BVH_LAYOUT_MULTI_METAL_EMBREE) &&
+-                                        scene->params.bvh_type == BVH_TYPE_STATIC);
++      /* OptiX refits only allow modified mesh data. */
++      const bool need_update_rebuild = bvh_layout == BVH_LAYOUT_OPTIX ||
++                                       bvh_layout == BVH_LAYOUT_MULTI_OPTIX ||
++                                       bvh_layout == BVH_LAYOUT_MULTI_OPTIX_EMBREE;
+       geom->need_update_rebuild |= need_update_rebuild;
+       geom->need_update_bvh_for_offset = true;
+     }
+@@ -1090,6 +1085,14 @@
+     for (Geometry *geom : scene->geometry) {
+       if (geom->is_modified() || geom->need_update_bvh_for_offset) {
+         need_update_scene_bvh = true;
++
++        /* Metal stores primitive offsets on TLAS instances. Embree also needs a BLAS update. */
++        if ((bvh_layout == BVH_LAYOUT_METAL || bvh_layout == BVH_LAYOUT_MULTI_METAL) &&
++            !geom->is_modified() && !geom->need_update_rebuild && geom->bvh)
++        {
++          geom->need_update_bvh_for_offset = false;
++          continue;
++        }
+ 
+         if (geom->need_build_bvh(bvh_layout)) {
+           i++;
