@@ -29,6 +29,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Ensure Rust toolchain supports edition 2024
+        run: rustc --version && cargo --version
       - name: Check each patch against upstream and apply the ordered queue
         shell: bash
         run: |
@@ -56,12 +58,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Ensure Rust toolchain supports edition 2024
+        run: rustc --version && cargo --version
       - name: Install build tools
         run: |
           test "$(uname -m)" = arm64
           brew install cmake ninja git-lfs
           git lfs install --skip-repo
-      - name: Reclaim space from unused Xcode versions on the disposable VM
+      - name: Reclaim space from unused Xcode and SDKs on the disposable VM
         if: runner.environment == 'github-hosted'
         shell: bash
         run: |
@@ -73,6 +77,11 @@ jobs:
             [[ "$app/Contents/Developer" -ef "$active" ]] && continue
             sudo rm -rf -- "$app"
           done
+          xcrun simctl delete all 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Images/* \
+            /Library/Developer/CoreSimulator/Volumes/* \
+            /Users/runner/Library/Android \
+            /usr/local/share/dotnet 2>/dev/null || true
           df -h "$RUNNER_TEMP"
       - name: Fetch Blender and Apple Silicon libraries
         run: |
