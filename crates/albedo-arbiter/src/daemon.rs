@@ -1067,6 +1067,14 @@ impl WorkerSupervisor {
                 }) {
                     c.env("ALBEDO_METALFX_BIN", metalfx_bin);
                 }
+                // Enable strictly bit-exact (E0) compiled-engine optimizations by default
+                // unless the caller explicitly configured them in the environment.
+                if std::env::var_os("BLENDER_ALBEDO_HEADLESS").is_none() {
+                    c.env("BLENDER_ALBEDO_HEADLESS", "1");
+                }
+                if std::env::var_os("CYCLES_ALBEDO_FAST_SYNC").is_none() {
+                    c.env("CYCLES_ALBEDO_FAST_SYNC", "1");
+                }
                 c
             }
             WorkerCommand::Custom { program, args } => {

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::ArbiterError;
 
+const MACOS_ALBEDO_BLENDER_REL: &str = "Applications/Albedo-Blender.app/Contents/MacOS/Blender";
+const MACOS_SYSTEM_ALBEDO_BLENDER: &str = "/Applications/Albedo-Blender.app/Contents/MacOS/Blender";
 const MACOS_DEFAULT_BLENDER: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
 const METALFX_REL_PATH: &str = "native/albedo-metalfx/bin/albedo-metalfx";
 
@@ -19,24 +21,54 @@ const WORKER_ENTRY_CANDIDATES: &[&str] = &[
     "albedo_worker/cli.py",
 ];
 
-/// Discover the Blender executable path from environment, macOS `/Applications`, or `PATH`.
+/// Discover the Blender executable path from environment, compiled `Albedo-Blender.app`,
+/// macOS `/Applications/Blender.app`, or `PATH`.
 pub fn discover_blender_bin() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("ALBEDO_BLENDER")
-        && !env_path.trim().is_empty()
+    let env_path = std::env::var("ALBEDO_BLENDER").ok();
+    let home = std::env::var("HOME").ok();
+    let path_var = std::env::var("PATH").ok();
+    resolve_blender_bin(
+        env_path.as_deref(),
+        home.as_deref().map(Path::new),
+        Path::new(MACOS_SYSTEM_ALBEDO_BLENDER),
+        Path::new(MACOS_DEFAULT_BLENDER),
+        path_var.as_deref(),
+    )
+}
+
+fn resolve_blender_bin(
+    env_path: Option<&str>,
+    home_dir: Option<&Path>,
+    system_albedo_blender: &Path,
+    stock_macos_blender: &Path,
+    path_var: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_path
+        && !raw.trim().is_empty()
     {
-        let p = PathBuf::from(env_path);
+        let p = PathBuf::from(raw);
         if p.is_file() {
             return Some(p);
         }
     }
 
-    let macos_path = Path::new(MACOS_DEFAULT_BLENDER);
-    if macos_path.is_file() {
-        return Some(macos_path.to_path_buf());
+    if let Some(home) = home_dir {
+        let user_albedo = home.join(MACOS_ALBEDO_BLENDER_REL);
+        if user_albedo.is_file() {
+            return Some(user_albedo);
+        }
     }
 
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if system_albedo_blender.is_file() {
+        return Some(system_albedo_blender.to_path_buf());
+    }
+
+    if stock_macos_blender.is_file() {
+        return Some(stock_macos_blender.to_path_buf());
+    }
+
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
             let candidate = dir.join("blender");
             if candidate.is_file() {
                 return Some(candidate);
@@ -241,6 +273,55 @@ mod tests {
         // 4) Returns None when absent from env, cwd, and exe ancestors.
         let none_found = resolve_metalfx_bin(None, Some(other_dir), Some(other_dir));
         assert!(none_found.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_compiled_albedo_blender_before_stock_and_honors_env_override() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "albedo-blender-disc-test-{}-{id}",
+            std::process::id()
+        ));
+        let fake_home = root.join("home");
+        let user_albedo = fake_home.join(MACOS_ALBEDO_BLENDER_REL);
+        let sys_albedo = root.join("sys_albedo_blender");
+        let stock = root.join("stock_blender");
+        let env_custom = root.join("env_custom_blender");
+
+        fs::create_dir_all(user_albedo.parent().expect("parent")).expect("mkdir");
+        fs::write(&user_albedo, b"#!/bin/sh\n").expect("write user albedo");
+        fs::write(&sys_albedo, b"#!/bin/sh\n").expect("write sys albedo");
+        fs::write(&stock, b"#!/bin/sh\n").expect("write stock");
+        fs::write(&env_custom, b"#!/bin/sh\n").expect("write env");
+
+        // 1) ALBEDO_BLENDER env var takes top priority.
+        assert_eq!(
+            resolve_blender_bin(
+                Some(env_custom.to_str().expect("utf8")),
+                Some(&fake_home),
+                &sys_albedo,
+                &stock,
+                None,
+            ),
+            Some(env_custom)
+        );
+        // 2) User ~/Applications/Albedo-Blender.app beats system and stock.
+        assert_eq!(
+            resolve_blender_bin(None, Some(&fake_home), &sys_albedo, &stock, None),
+            Some(user_albedo)
+        );
+        // 3) System /Applications/Albedo-Blender.app beats stock when user copy absent.
+        assert_eq!(
+            resolve_blender_bin(None, Some(&root), &sys_albedo, &stock, None),
+            Some(sys_albedo)
+        );
+        // 4) Falls back to stock Blender.app when no Albedo-Blender.app exists.
+        assert_eq!(
+            resolve_blender_bin(None, Some(&root), &root.join("missing_sys"), &stock, None,),
+            Some(stock)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
