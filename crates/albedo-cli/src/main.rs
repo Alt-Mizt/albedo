@@ -18,11 +18,12 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_RENDER,
-    METHOD_RENDER_ROI, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_SKELETON,
-    METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_LIGHTING, METHOD_STORE_COMMITS,
-    METHOD_VERIFY, OptimizeUntilParams, RenderParams, RenderRoiParams, SceneImpactParams,
-    SceneInspectParams, SceneSkeletonParams, SessionCloseParams, SessionOpenParams,
-    SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
+    METHOD_RENDER_ROI, METHOD_RENDER_TURBO, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
+    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_LIGHTING,
+    METHOD_STORE_COMMITS, METHOD_VERIFY, OptimizeUntilParams, RenderParams, RenderRoiParams,
+    RenderTurboParams, SceneImpactParams, SceneInspectParams, SceneSkeletonParams,
+    SessionCloseParams, SessionOpenParams, SolveLightingParams, UnixRpcClient, VerifyParams,
+    default_socket_path,
 };
 use clap::Parser;
 use serde_json::{Value, json};
@@ -208,6 +209,22 @@ fn run(cli: Cli) -> Result<(), String> {
                 shm_out: args.shm_out,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Turbo(args) => {
+            let params = RenderTurboParams {
+                session: args.session,
+                camera: args.camera,
+                res: Some(args.res),
+                samples: Some(args.samples),
+                scale: Some(args.scale),
+                mode: Some(args.mode.as_protocol_str().to_owned()),
+                jitter_frames: Some(args.jitter_frames),
+                output_path: absolutize_path(&args.out),
+                shm_out: args.shm_out,
+                curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
+            };
+            let result = call_daemon_typed(&socket, METHOD_RENDER_TURBO, &params)?;
             print_json(&result, compact)
         }
         Commands::Branch(BranchArgs { action }) => match action {

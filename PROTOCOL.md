@@ -77,10 +77,16 @@ Every scene-mutating or querying method accepts an optional `"session": "<sessio
     - Computes the static dependency and blast-radius graph for a target object or material (parent/child hierarchy, modifier/constraint references, shared meshes/materials, and affected renderables) before mutation.
 22. **`agent.optimize_until`** (`{"session": "s1", "agent_id": "agent_a", "object": "...", "camera": null, "ground_z": 0.0, "checks": [...], "targets": [...], "params": [...], "max_iters": 12, "rollback_on_fail": true}`)
     - Executes a bounded autonomous optimization loop inside the resident worker combining constraint/parameter updates with sub-10ms `verify` checks until targets and verification gates pass, rolling back automatically on regression. Guarded by arbiter lease checks across `object` and every `p["object"]` in `params`.
+23. **`render.turbo`** (`{"session": "s1", "camera": null, "res": [1280, 960], "samples": 16, "scale": 0.5, "mode": "auto"|"denoised"|"spatial", "jitter_frames": 1, "output_path": "...", "shm_out": false, "curve_shape": "RIBBONS"|"THICK"|null}`)
+    - Apple Silicon hardware-accelerated turbo rendering pipeline: renders Cycles MetalRT at scaled internal resolution (`round(res * scale)`) and upscales/denoises to full target `res` via the native `albedo-metalfx` helper (auto-discovered by the Rust arbiter from `ALBEDO_METALFX_BIN` or `native/albedo-metalfx/bin/albedo-metalfx` and passed into the worker environment).
+    - **Hardware MetalFX modes:**
+      - `metalfx_denoised` (`mode: "denoised"` or `"auto"` when supported on macOS / Apple Silicon): Apple `MTLFXTemporalDenoisedScaler` fed with Cycles linear radiance + diffuse/specular albedo + world normals + depth/motion AOVs and optional sub-pixel Halton `jitter_frames` for simultaneous hardware denoising and upscaling.
+      - `metalfx_spatial_oidn` (`mode: "spatial"` or `"auto"` fallback): Cycles OIDN denoising at internal resolution followed by Apple `MTLFXSpatialScaler` HDR upscaling to target `res`.
+    - Returns `{output_path, res, render_res, scale, samples, mode, backend, jitter_frames, cycles_ms, metalfx_ms, elapsed_ms, metalrt}` (plus optional `shm_path` when `shm_out: true`).
 
 ## Binary Shared-Memory (`shm_out`) Frame Format (`ALBEDO01`)
 
-When `render` or `render_roi` is invoked with `"shm_out": true`, bulk pixel buffers are written atomically (write temp file + `rename`) under `/tmp/albedo-shm-<uid>/` (or `ALBEDO_SHM_DIR`) using the fixed **32-byte little-endian `ALBEDO01`** binary frame header followed by contiguous row-major pixel data, enabling zero-copy `mmap` readback in Rust (`albedo_proto::shm::ShmFrame`):
+When `render`, `render_roi`, or `render.turbo` is invoked with `"shm_out": true`, bulk pixel buffers are written atomically (write temp file + `rename`) under `/tmp/albedo-shm-<uid>/` (or `ALBEDO_SHM_DIR`) using the fixed **32-byte little-endian `ALBEDO01`** binary frame header followed by contiguous row-major pixel data, enabling zero-copy `mmap` readback in Rust (`albedo_proto::shm::ShmFrame`):
 
 | Byte Offset | Size | Field | Encoding / Validation |
 |---:|---:|---|---|

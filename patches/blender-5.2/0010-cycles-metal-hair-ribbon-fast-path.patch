@@ -1,0 +1,187 @@
+Subject: [PATCH] Cycles: Reuse clamped MetalRT ribbon keys and size hair staging once
+
+E0: ka = max(k0 - 1, first) equals k0 at the root, and
+kb = min(k1 + 1, last) equals k1 at the tip. Reuse those identical
+float4 values (or radii for acceptance). The four Catmull-Rom inputs,
+derivative, normalization, signed projection divided by radius, clamp
+and motion interpolation are unchanged. A single segment needs only
+two distinct key reads.
+
+Share the descriptor choices across static and motion builds. Flat
+geometry alone does not guarantee that removing disk caps preserves
+endpoint hits. Keep disks on both Catmull-Rom types and spheres on
+linear hair. Reserve K + 2N control points per non-linear step (K for
+linear) and K - N indices once for K keys on N strands.
+
+diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
+index 97018dbeab34..1475edd2ea2c 100644
+--- a/intern/cycles/device/metal/bvh.mm
++++ b/intern/cycles/device/metal/bvh.mm
+@@ -409,20 +409,31 @@ static bool support_refit_blas()
+     id<MTLBuffer> radiusBuffer = nil;
+     id<MTLBuffer> idxBuffer = nil;
+ 
++    const bool linear = hair->curve_shape == CURVE_THICK_LINEAR;
++    const MTLCurveType curve_type = hair->curve_shape == CURVE_RIBBON ? MTLCurveTypeFlat :
++                                                                       MTLCurveTypeRound;
++    const MTLCurveBasis basis = linear ? MTLCurveBasisLinear : MTLCurveBasisCatmullRom;
++    /* Keep the original intersection policy for both flat and round Catmull-Rom curves. */
++    const MTLCurveEndCaps end_caps = linear ? MTLCurveEndCapsSphere : MTLCurveEndCapsDisk;
++
++    /* Catmull-Rom duplicates both endpoints per strand and step. Indices are shared. */
++    const size_t numCurves = hair->num_curves();
++    const size_t numKeys = hair->num_keys();
++    const size_t control_points = (numKeys + (linear ? 0 : 2 * numCurves)) * num_motion_steps;
++    const size_t segments = numKeys - numCurves;
++
+     MTLAccelerationStructureGeometryDescriptor *geomDesc;
+     if (num_motion_steps > 1) {
+       MTLAccelerationStructureMotionCurveGeometryDescriptor *geomDescCrv =
+           [MTLAccelerationStructureMotionCurveGeometryDescriptor descriptor];
+ 
+-      uint64_t numKeys = hair->num_keys();
+-      uint64_t numCurves = hair->num_curves();
+-
+       /* Gather the curve geometry. */
+       std::vector<packed_float3> cpData;
+       std::vector<int> idxData;
+       std::vector<float> radiusData;
+-      cpData.reserve(numKeys);
+-      radiusData.reserve(numKeys);
++      cpData.reserve(control_points);
++      radiusData.reserve(control_points);
++      idxData.reserve(segments);
+ 
+       std::vector<int> step_offsets;
+       for (size_t step = 0; step < num_motion_steps; ++step) {
+@@ -437,7 +448,7 @@ static bool support_refit_blas()
+           int segCount = curve.num_segments();
+           int firstKey = curve.first_key;
+           uint64_t idxBase = cpData.size();
+-          if (hair->curve_shape != CURVE_THICK_LINEAR) {
++          if (!linear) {
+             cpData.push_back(keys[firstKey]);
+             radiusData.push_back(radii[firstKey]);
+           }
+@@ -450,7 +461,7 @@ static bool support_refit_blas()
+           }
+           cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+           radiusData.push_back(radii[firstKey + curve.num_keys - 1]);
+-          if (hair->curve_shape != CURVE_THICK_LINEAR) {
++          if (!linear) {
+             cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+             radiusData.push_back(radii[firstKey + curve.num_keys - 1]);
+           }
+@@ -499,17 +510,10 @@ static bool support_refit_blas()
+       geomDescCrv.radiusStride = sizeof(float);
+       geomDescCrv.radiusFormat = MTLAttributeFormatFloat;
+       geomDescCrv.segmentCount = idxData.size();
+-      geomDescCrv.segmentControlPointCount = (hair->curve_shape == CURVE_THICK_LINEAR) ? 2 : 4;
+-      geomDescCrv.curveType = (hair->curve_shape == CURVE_RIBBON) ? MTLCurveTypeFlat :
+-                                                                    MTLCurveTypeRound;
+-      if (hair->curve_shape == CURVE_THICK_LINEAR) {
+-        geomDescCrv.curveBasis = MTLCurveBasisLinear;
+-        geomDescCrv.curveEndCaps = MTLCurveEndCapsSphere;
+-      }
+-      else {
+-        geomDescCrv.curveBasis = MTLCurveBasisCatmullRom;
+-        geomDescCrv.curveEndCaps = MTLCurveEndCapsDisk;
+-      }
++      geomDescCrv.segmentControlPointCount = linear ? 2 : 4;
++      geomDescCrv.curveType = curve_type;
++      geomDescCrv.curveBasis = basis;
++      geomDescCrv.curveEndCaps = end_caps;
+       geomDescCrv.indexType = MTLIndexTypeUInt32;
+       geomDescCrv.indexBuffer = idxBuffer;
+       geomDescCrv.intersectionFunctionTableOffset = 1;
+@@ -525,23 +529,22 @@ static bool support_refit_blas()
+       MTLAccelerationStructureCurveGeometryDescriptor *geomDescCrv =
+           [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+ 
+-      uint64_t numKeys = hair->num_keys();
+-      uint64_t numCurves = hair->num_curves();
+       const float *radiuses = hair->get_radius();
+ 
+       /* Gather the curve geometry. */
+       std::vector<packed_float3> cpData;
+       std::vector<int> idxData;
+       std::vector<float> radiusData;
+-      cpData.reserve(numKeys);
+-      radiusData.reserve(numKeys);
++      cpData.reserve(control_points);
++      radiusData.reserve(control_points);
++      idxData.reserve(segments);
+       const packed_float3 *keys = hair->get_position();
+       for (int c = 0; c < numCurves; ++c) {
+         const Hair::Curve curve = hair->get_curve(c);
+         int segCount = curve.num_segments();
+         int firstKey = curve.first_key;
+         uint64_t idxBase = cpData.size();
+-        if (hair->curve_shape != CURVE_THICK_LINEAR) {
++        if (!linear) {
+           cpData.push_back(keys[firstKey]);
+           radiusData.push_back(radiuses[firstKey]);
+         }
+@@ -552,7 +555,7 @@ static bool support_refit_blas()
+         }
+         cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+         radiusData.push_back(radiuses[firstKey + curve.num_keys - 1]);
+-        if (hair->curve_shape != CURVE_THICK_LINEAR) {
++        if (!linear) {
+           cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+           radiusData.push_back(radiuses[firstKey + curve.num_keys - 1]);
+         }
+@@ -578,17 +581,10 @@ static bool support_refit_blas()
+       geomDescCrv.controlPointFormat = MTLAttributeFormatFloat3;
+       geomDescCrv.controlPointBufferOffset = 0;
+       geomDescCrv.segmentCount = idxData.size();
+-      geomDescCrv.segmentControlPointCount = (hair->curve_shape == CURVE_THICK_LINEAR) ? 2 : 4;
+-      geomDescCrv.curveType = (hair->curve_shape == CURVE_RIBBON) ? MTLCurveTypeFlat :
+-                                                                    MTLCurveTypeRound;
+-      if (hair->curve_shape == CURVE_THICK_LINEAR) {
+-        geomDescCrv.curveBasis = MTLCurveBasisLinear;
+-        geomDescCrv.curveEndCaps = MTLCurveEndCapsSphere;
+-      }
+-      else {
+-        geomDescCrv.curveBasis = MTLCurveBasisCatmullRom;
+-        geomDescCrv.curveEndCaps = MTLCurveEndCapsDisk;
+-      }
++      geomDescCrv.segmentControlPointCount = linear ? 2 : 4;
++      geomDescCrv.curveType = curve_type;
++      geomDescCrv.curveBasis = basis;
++      geomDescCrv.curveEndCaps = end_caps;
+       geomDescCrv.indexType = MTLIndexTypeUInt32;
+       geomDescCrv.indexBuffer = idxBuffer;
+       geomDescCrv.intersectionFunctionTableOffset = 1;
+diff --git a/intern/cycles/kernel/device/metal/bvh.h b/intern/cycles/kernel/device/metal/bvh.h
+index f47d2824f6ce..2cea9f49da90 100644
+--- a/intern/cycles/kernel/device/metal/bvh.h
++++ b/intern/cycles/kernel/device/metal/bvh.h
+@@ -77,10 +77,11 @@ ccl_device_forceinline bool curve_ribbon_accept(KernelGlobals kg,
+    * radius. */
+   const int position_offset = kernel_data_fetch(objects, object).position_offset;
+   float radius[4];
+-  radius[0] = kernel_data_fetch(curve_keys, position_offset + ka).w;
++  /* Clamping duplicates the first and last keys, including both on a single segment. */
+   radius[1] = kernel_data_fetch(curve_keys, position_offset + k0).w;
+   radius[2] = kernel_data_fetch(curve_keys, position_offset + k1).w;
+-  radius[3] = kernel_data_fetch(curve_keys, position_offset + kb).w;
++  radius[0] = (ka == k0) ? radius[1] : kernel_data_fetch(curve_keys, position_offset + ka).w;
++  radius[3] = (kb == k1) ? radius[2] : kernel_data_fetch(curve_keys, position_offset + kb).w;
+   const float r = metal::catmull_rom(u, radius[0], radius[1], radius[2], radius[3]);
+ 
+   /* MPJ TODO: Can we ignore motion and/or object transforms here? Depends on scaling? */
+@@ -126,10 +127,11 @@ ccl_device_forceinline float curve_ribbon_v(KernelGlobals kg,
+   float4 curve[4];
+   if (!is_motion) {
+     const int position_offset = kernel_data_fetch(objects, object).position_offset;
+-    curve[0] = kernel_data_fetch(curve_keys, position_offset + ka);
++    /* Clamping duplicates the first and last keys, including both on a single segment. */
+     curve[1] = kernel_data_fetch(curve_keys, position_offset + k0);
+     curve[2] = kernel_data_fetch(curve_keys, position_offset + k1);
+-    curve[3] = kernel_data_fetch(curve_keys, position_offset + kb);
++    curve[0] = (ka == k0) ? curve[1] : kernel_data_fetch(curve_keys, position_offset + ka);
++    curve[3] = (kb == k1) ? curve[2] : kernel_data_fetch(curve_keys, position_offset + kb);
+   }
+   else {
+     motion_curve_keys(kg, object, time, ka, k0, k1, kb, curve);

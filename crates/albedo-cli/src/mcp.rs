@@ -10,10 +10,10 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_PING, METHOD_RENDER,
-    METHOD_RENDER_ROI, METHOD_SCENE_APPLY_IR, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
-    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
-    METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId, RpcRequest, RpcResponse,
-    UnixRpcClient, read_ndjson, write_ndjson,
+    METHOD_RENDER_ROI, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR, METHOD_SCENE_IMPACT,
+    METHOD_SCENE_INSPECT, METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
+    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId,
+    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
 };
 use serde_json::{Value, json};
 
@@ -281,6 +281,7 @@ pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "albedo_optimize_until" => Some(METHOD_AGENT_OPTIMIZE_UNTIL),
         "albedo_render_roi" => Some(METHOD_RENDER_ROI),
         "albedo_render" => Some(METHOD_RENDER),
+        "albedo_render_turbo" => Some(METHOD_RENDER_TURBO),
         "albedo_branch_snapshot" => Some(METHOD_BRANCH_SNAPSHOT),
         "albedo_branch_checkout" => Some(METHOD_BRANCH_CHECKOUT),
         "albedo_branch_diff" => Some(METHOD_BRANCH_DIFF),
@@ -515,6 +516,26 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "albedo_render_turbo",
+            "description": "Render a frame at scaled internal resolution via persistent Cycles MetalRT and hardware-upscale/denoise on Apple Silicon via MetalFX (MTLFXTemporalDenoisedScaler or MTLFXSpatialScaler HDR).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_path"],
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name (defaults to active scene camera)." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "default": [1280, 960], "description": "Target output resolution [width, height] in pixels." },
+                    "samples": { "type": "integer", "minimum": 1, "default": 16, "description": "Cycles MetalRT path tracing samples at scaled internal resolution." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Internal render scale factor before MetalFX upscaling (default 0.5)." },
+                    "mode": { "type": "string", "enum": ["auto", "denoised", "spatial"], "default": "auto", "description": "MetalFX upscaling/denoising mode (auto selects hardware denoised scaler when available, else spatial HDR + OIDN)." },
+                    "jitter_frames": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of sub-pixel jitter frames for temporal denoised upscaling." },
+                    "output_path": { "type": "string", "description": "Destination output image path." },
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." },
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." }
+                }
+            }
+        }),
+        json!({
             "name": "albedo_branch_snapshot",
             "description": "Capture an in-memory scene state checkpoint and record a deterministic XXH3-128 Merkle commit.",
             "inputSchema": {
@@ -710,6 +731,27 @@ mod tests {
             ),
         )
         .expect("encode tools/call skeleton");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                6,
+                "tools/call",
+                json!({
+                    "name": "albedo_render_turbo",
+                    "arguments": {
+                        "session": "s1",
+                        "output_path": "turbo.png",
+                        "res": [1280, 960],
+                        "samples": 16,
+                        "scale": 0.5,
+                        "mode": "auto",
+                        "jitter_frames": 1,
+                        "shm_out": true
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call render_turbo");
 
         let mut reader = Cursor::new(input);
         let mut output = Vec::new();
@@ -733,8 +775,11 @@ mod tests {
         let r5: RpcResponse = read_ndjson(&mut resp_cursor)
             .expect("read r5")
             .expect("tools/call skeleton response");
-        let r6: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
-        assert!(r6.is_none(), "notification must not emit a response");
+        let r6: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r6")
+            .expect("tools/call render_turbo response");
+        let r7: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
+        assert!(r7.is_none(), "notification must not emit a response");
 
         // Validate initialize response.
         assert_eq!(r1.id, RpcId::Number(1));
@@ -742,11 +787,11 @@ mod tests {
         assert_eq!(init_res["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
         assert_eq!(init_res["serverInfo"]["name"], json!("albedo"));
 
-        // Validate tools/list exposes all 21 Albedo tools with JSON schemas.
+        // Validate tools/list exposes all 22 Albedo tools with JSON schemas.
         assert_eq!(r2.id, RpcId::Number(2));
         let tools_res = r2.into_result().expect("tools/list ok");
         let tools = tools_res["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         let mut tool_names = std::collections::BTreeSet::new();
         for tool in tools {
             let name = tool["name"].as_str().expect("tool name");
@@ -767,14 +812,15 @@ mod tests {
             "albedo_skeleton",
             "albedo_impact",
             "albedo_optimize_until",
+            "albedo_render_turbo",
         ] {
             assert!(
                 tool_names.contains(required_new),
-                "missing Milestone 2 tool: {required_new}"
+                "missing expected MCP tool: {required_new}"
             );
         }
 
-        // Validate tools/call forwarded cleanly to `verify`, `lease.acquire`, and `scene.skeleton`.
+        // Validate tools/call forwarded cleanly to `verify`, `lease.acquire`, `scene.skeleton`, and `render.turbo`.
         assert_eq!(r3.id, RpcId::Number(3));
         assert_eq!(
             r3.into_result().expect("verify ok")["isError"],
@@ -787,13 +833,22 @@ mod tests {
             r5.into_result().expect("skeleton ok")["isError"],
             json!(false)
         );
-        assert_eq!(exec.calls.len(), 3);
+        assert_eq!(r6.id, RpcId::Number(6));
+        assert_eq!(
+            r6.into_result().expect("render_turbo ok")["isError"],
+            json!(false)
+        );
+        assert_eq!(exec.calls.len(), 4);
         assert_eq!(exec.calls[0].0, METHOD_VERIFY);
         assert_eq!(exec.calls[0].1["session"], json!("s1"));
         assert_eq!(exec.calls[1].0, METHOD_LEASE_ACQUIRE);
         assert_eq!(exec.calls[1].1["agent_id"], json!("agent_a"));
         assert_eq!(exec.calls[2].0, METHOD_SCENE_SKELETON);
         assert_eq!(exec.calls[2].1["max_objects"], json!(16));
+        assert_eq!(exec.calls[3].0, METHOD_RENDER_TURBO);
+        assert_eq!(exec.calls[3].1["output_path"], json!("turbo.png"));
+        assert_eq!(exec.calls[3].1["scale"], json!(0.5));
+        assert_eq!(exec.calls[3].1["shm_out"], json!(true));
     }
 
     #[test]

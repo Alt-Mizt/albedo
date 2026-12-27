@@ -23,6 +23,7 @@ from .oracles import verify_scene
 from .render_engine import export_scene, render_roi, render_scene
 from .scene_ir import apply_ir, inspect_scene
 from .skeleton import analyze_scene_impact, build_scene_skeleton
+from .turbo_render import render_turbo
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
@@ -419,6 +420,22 @@ class AlbedoWorkerServer:
             shm_out=bool(params.get("shm_out", False)),
         )
 
+    def _handle_render_turbo(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        raw_jitter = params.get("jitter_frames")
+        return render_turbo(
+            sc,
+            camera=params.get("camera"),
+            res=params.get("res") or (1280, 960),
+            samples=int(params.get("samples", 16)),
+            scale=float(params.get("scale", 0.5)),
+            mode=str(params.get("mode") or "auto"),
+            jitter_frames=int(raw_jitter) if raw_jitter is not None else None,
+            output_path=str(params.get("output_path") or ""),
+            shm_out=bool(params.get("shm_out", False)),
+            curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+        )
+
     def _handle_branch_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
         return sess.branch_store.snapshot(sc, label=str(params.get("label") or ""))
@@ -491,6 +508,7 @@ class AlbedoWorkerServer:
             "solve_constraints": self._handle_solve_constraints,
             "render": self._handle_render,
             "render_roi": self._handle_render_roi,
+            "render.turbo": self._handle_render_turbo,
             "branch.snapshot": self._handle_branch_snapshot,
             "branch.checkout": self._handle_branch_checkout,
             "branch.diff": self._handle_branch_diff,

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::ArbiterError;
 
 const MACOS_DEFAULT_BLENDER: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
+const METALFX_REL_PATH: &str = "native/albedo-metalfx/bin/albedo-metalfx";
 
 /// Candidate worker entrypoint filenames searched inside a worker directory.
 const WORKER_ENTRY_CANDIDATES: &[&str] = &[
@@ -86,6 +87,56 @@ pub fn discover_worker_dir() -> Option<PathBuf> {
     None
 }
 
+/// Discover the native Apple Silicon MetalFX upscaler binary (`albedo-metalfx`).
+///
+/// Checks `ALBEDO_METALFX_BIN` first, then searches ancestors of the current working
+/// directory and current executable for `native/albedo-metalfx/bin/albedo-metalfx`.
+pub fn discover_metalfx_bin() -> Option<PathBuf> {
+    let env_path = std::env::var("ALBEDO_METALFX_BIN").ok();
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    resolve_metalfx_bin(env_path.as_deref(), cwd.as_deref(), exe.as_deref())
+}
+
+pub(crate) fn discover_metalfx_bin_in_ancestors(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
+        let candidate = ancestor.join(METALFX_REL_PATH);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_metalfx_bin(
+    env_path: Option<&str>,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_path
+        && !raw.trim().is_empty()
+    {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Some(dir) = cwd
+        && let Some(found) = discover_metalfx_bin_in_ancestors(dir)
+    {
+        return Some(found);
+    }
+
+    if let Some(exe_path) = exe
+        && let Some(found) = discover_metalfx_bin_in_ancestors(exe_path)
+    {
+        return Some(found);
+    }
+
+    None
+}
+
 /// Resolve the Python entrypoint file inside `worker_path` (which may be a `.py` file or directory).
 pub fn resolve_worker_entry(worker_path: &Path) -> Result<PathBuf, ArbiterError> {
     if worker_path.is_file() {
@@ -151,5 +202,46 @@ mod tests {
         assert_eq!(resolved, dir.join("run_worker.py"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_metalfx_bin_from_env_and_ancestors() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("albedo-mfx-disc-test-{}-{id}", std::process::id()));
+        let bin_path = root.join(METALFX_REL_PATH);
+        let nested_cwd = root.join("crates").join("albedo-arbiter");
+        let nested_exe = root.join("target").join("release").join("albedo");
+        let env_override = root.join("custom-albedo-metalfx");
+
+        fs::create_dir_all(bin_path.parent().expect("parent")).expect("mkdir bin");
+        fs::create_dir_all(&nested_cwd).expect("mkdir cwd");
+        fs::create_dir_all(nested_exe.parent().expect("exe parent")).expect("mkdir exe");
+        fs::write(&bin_path, b"#!/bin/sh\n").expect("write bin");
+        fs::write(&env_override, b"#!/bin/sh\n").expect("write env override");
+
+        // 1) Env var wins when it points to an existing file.
+        let via_env = resolve_metalfx_bin(
+            Some(env_override.to_str().expect("utf8")),
+            Some(&nested_cwd),
+            Some(&nested_exe),
+        );
+        assert_eq!(via_env, Some(env_override.clone()));
+
+        // 2) Missing env var file falls back to cwd ancestors.
+        let via_cwd =
+            resolve_metalfx_bin(Some("/nonexistent/albedo-metalfx"), Some(&nested_cwd), None);
+        assert_eq!(via_cwd, Some(bin_path.clone()));
+
+        // 3) Unrelated cwd falls back to current_exe ancestors.
+        let other_dir = root.parent().expect("tmp");
+        let via_exe = resolve_metalfx_bin(None, Some(other_dir), Some(&nested_exe));
+        assert_eq!(via_exe, Some(bin_path));
+
+        // 4) Returns None when absent from env, cwd, and exe ancestors.
+        let none_found = resolve_metalfx_bin(None, Some(other_dir), Some(other_dir));
+        assert!(none_found.is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

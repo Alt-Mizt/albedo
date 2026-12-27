@@ -1,0 +1,128 @@
+Subject: [PATCH] Cycles: Coalesce uniform Metal SIMD queue counter updates
+
+Vote on the first active lane's kernel ID. For a unanimous vote the
+active-lane sum of +1 or -1 is the signed population count. Elect the
+first active lane after reduction, never assume that lane zero runs.
+Adding a negative delta to Metal's atomic_uint is subtraction modulo
+2^32. Mixed IDs fall back to the original per-lane updates.
+
+E0: only the final count matters. Leave shadow slot reservations, sort
+keys, cache retries and per-state writes alone. A uniform group of 32
+active lanes issues one counter atomic instead of 32.
+
+diff --git a/intern/cycles/kernel/integrator/state_flow.h b/intern/cycles/kernel/integrator/state_flow.h
+index e43477ea3673..9a4d2b48f58d 100644
+--- a/intern/cycles/kernel/integrator/state_flow.h
++++ b/intern/cycles/kernel/integrator/state_flow.h
+@@ -68,10 +68,37 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
+ 
+ #ifdef __KERNEL_GPU__
+ 
++/* Only aggregate counts whose previous value is unused. Shadow slot allocation and
++ * shader sort keys have different requirements. */
++ccl_device_forceinline void integrator_queue_update(const DeviceKernel kernel_id, const int delta)
++{
++#  ifdef __KERNEL_METAL__
++  /* All collectives use the active lanes at this call site, even inside divergent paths. */
++  const int first = simd_broadcast_first(int(kernel_id));
++  if (simd_all(int(kernel_id) == first)) {
++    const int total = simd_sum(delta);
++    if (simd_is_first()) {
++      atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[first], total);
++    }
++    return;
++  }
++#  endif
++
++  /* Mixed targets and other GPU backends retain the per-lane operation. */
++  if (delta > 0) {
++    atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[kernel_id],
++                                delta);
++  }
++  else {
++    atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[kernel_id],
++                                -delta);
++  }
++}
++
+ ccl_device_forceinline void integrator_path_init(IntegratorState state,
+                                                  const DeviceKernel next_kernel)
+ {
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+ }
+ 
+@@ -79,9 +106,8 @@ ccl_device_forceinline void integrator_path_next(IntegratorState state,
+                                                  const DeviceKernel current_kernel,
+                                                  const DeviceKernel next_kernel)
+ {
+-  atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
+-                              1);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(current_kernel, -1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+ }
+ 
+@@ -92,8 +118,7 @@ ccl_device_forceinline void integrator_path_terminate(KernelGlobals kg,
+ {
+   write_optical_depth(kg, state, render_buffer);
+ 
+-  atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
+-                              1);
++  integrator_queue_update(current_kernel, -1);
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+ }
+ 
+@@ -121,7 +146,7 @@ ccl_device_forceinline IntegratorShadowState integrator_shadow_path_init(
+ {
+   IntegratorShadowState shadow_state = atomic_fetch_and_add_uint32(
+       &kernel_integrator_state.next_shadow_path_index[0], 1);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, queued_kernel) = next_kernel;
+ #  if defined(__PATH_GUIDING__)
+   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+@@ -135,17 +160,15 @@ ccl_device_forceinline void integrator_shadow_path_next(IntegratorShadowState st
+                                                         const DeviceKernel current_kernel,
+                                                         const DeviceKernel next_kernel)
+ {
+-  atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
+-                              1);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(current_kernel, -1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = next_kernel;
+ }
+ 
+ ccl_device_forceinline void integrator_shadow_path_terminate(IntegratorShadowState state,
+                                                              const DeviceKernel current_kernel)
+ {
+-  atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
+-                              1);
++  integrator_queue_update(current_kernel, -1);
+   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+ }
+ 
+@@ -166,7 +189,7 @@ ccl_device_forceinline void integrator_path_init_sorted(KernelGlobals kg,
+                                                         const uint32_t key)
+ {
+   const int key_ = INTEGRATOR_SORT_KEY(key, state);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+   INTEGRATOR_STATE_WRITE(state, path, shader_sort_key) = key_;
+ 
+@@ -186,9 +209,8 @@ ccl_device_forceinline void integrator_path_next_sorted(KernelGlobals kg,
+                                                         const uint32_t key)
+ {
+   const int key_ = INTEGRATOR_SORT_KEY(key, state);
+-  atomic_fetch_and_sub_uint32(&kernel_integrator_state.queue_counter->num_queued[current_kernel],
+-                              1);
+-  atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
++  integrator_queue_update(current_kernel, -1);
++  integrator_queue_update(next_kernel, 1);
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+   INTEGRATOR_STATE_WRITE(state, path, shader_sort_key) = key_;
+ 

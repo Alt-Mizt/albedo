@@ -24,6 +24,7 @@ use albedo_store::{AlbedoStore, BlobHash};
 use serde_json::{Value, json};
 
 use crate::ArbiterError;
+use crate::discovery::{discover_metalfx_bin, discover_metalfx_bin_in_ancestors};
 use crate::lease::{
     LeaseManager, extract_caller_agent_id, extract_mutation_targets, format_lease_conflict_error,
 };
@@ -1059,6 +1060,13 @@ impl WorkerSupervisor {
                 if let Ok(joined) = std::env::join_paths(python_paths) {
                     c.env("PYTHONPATH", joined);
                 }
+                if let Some(metalfx_bin) = discover_metalfx_bin().or_else(|| {
+                    worker_dir
+                        .as_deref()
+                        .and_then(discover_metalfx_bin_in_ancestors)
+                }) {
+                    c.env("ALBEDO_METALFX_BIN", metalfx_bin);
+                }
                 c
             }
             WorkerCommand::Custom { program, args } => {
@@ -1324,6 +1332,9 @@ def dispatch(method, params):
         if method == "render":
             time.sleep(0.01)
             return {"output_path": params.get("output_path", "out.png"), "elapsed_ms": 10.0, "worker_pid": os.getpid(), "tag": params.get("tag")}
+        if method == "render.turbo":
+            time.sleep(0.01)
+            return {"output_path": params.get("output_path", "turbo.png"), "elapsed_ms": 5.0, "mode": params.get("mode", "auto"), "backend": "metalfx_denoised"}
         if method == "solve_lighting":
             return {"lights": params.get("lights") or ["Key", "Rim"], "solved_weights": [1.4, 0.4], "solve_ms": 1.0}
         if method == "scene.apply_ir":
@@ -1559,6 +1570,17 @@ if os.path.exists(args.socket):
             ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
         ));
 
+        let turbo_err = client
+            .call(
+                "render.turbo",
+                json!({"output_path": "turbo.png", "res": [1280, 960], "scale": 0.5}),
+            )
+            .expect_err("render.turbo must be rejected under hard budget");
+        assert!(matches!(
+            turbo_err,
+            ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
+        ));
+
         // Lightweight / cleanup calls must still succeed so agents can release memory.
         let pong = client.call("ping", json!({})).expect("ping allowed");
         assert_eq!(pong["ok"], json!(true));
@@ -1570,7 +1592,7 @@ if os.path.exists(args.socket):
         let status: ArbiterStatus = client
             .call_typed("arbiter.status", &json!({}))
             .expect("status");
-        assert_eq!(status.rejected_memory_requests, 2);
+        assert_eq!(status.rejected_memory_requests, 3);
         hard_handle.shutdown();
 
         // Case 2: Soft watermark triggers automatic eviction while still admitting the job.

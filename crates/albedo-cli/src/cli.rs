@@ -54,6 +54,8 @@ pub enum Commands {
     Roi(RoiArgs),
     /// Render a frame using persistent Cycles MetalRT or EEVEE.
     Render(RenderArgs),
+    /// Render a frame via half-res Cycles MetalRT + Apple Silicon MetalFX upscaling (`render.turbo`).
+    Turbo(RenderTurboArgs),
     /// Scene branch snapshot, checkout, diff, bisect, and store listing commands.
     Branch(BranchArgs),
     /// Export the active session scene to GLB, USDZ, or .blend.
@@ -373,6 +375,26 @@ impl CurveShape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TurboMode {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "denoised")]
+    Denoised,
+    #[value(name = "spatial")]
+    Spatial,
+}
+
+impl TurboMode {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Denoised => "denoised",
+            Self::Spatial => "spatial",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RenderArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
@@ -395,6 +417,46 @@ pub struct RenderArgs {
 
     #[arg(long, value_enum)]
     pub engine: Option<RenderEngine>,
+
+    #[arg(long, value_enum)]
+    pub curve_shape: Option<CurveShape>,
+
+    /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
+    #[arg(long)]
+    pub shm_out: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderTurboArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Output image path.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Target output resolution (`WxH`, default `1280x960`).
+    #[arg(long, default_value = "1280x960", value_parser = parse_resolution)]
+    pub res: [u32; 2],
+
+    /// Path tracing samples at scaled internal resolution.
+    #[arg(long, default_value_t = 16)]
+    pub samples: u32,
+
+    /// Internal render scale factor before MetalFX upscaling (default `0.5`).
+    #[arg(long, default_value_t = 0.5, value_parser = parse_finite_f64)]
+    pub scale: f64,
+
+    /// MetalFX upscaling/denoising mode (`auto`, `denoised`, or `spatial`).
+    #[arg(long, value_enum, default_value = "auto")]
+    pub mode: TurboMode,
+
+    /// Number of sub-pixel jitter frames for temporal denoised upscaling.
+    #[arg(long, default_value_t = 1)]
+    pub jitter_frames: u32,
+
+    #[arg(long)]
+    pub camera: Option<String>,
 
     #[arg(long, value_enum)]
     pub curve_shape: Option<CurveShape>,
@@ -876,6 +938,85 @@ mod tests {
         .expect("parse roi shm-out");
         match roi_shm.command {
             Commands::Roi(args) => assert!(args.shm_out),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_render_turbo_defaults_and_flags() {
+        let turbo_def = Cli::try_parse_from(["albedo", "turbo", "--out", "turbo.png"])
+            .expect("parse turbo defaults");
+        match turbo_def.command {
+            Commands::Turbo(args) => {
+                assert_eq!(args.session, DEFAULT_SESSION);
+                assert_eq!(args.out, PathBuf::from("turbo.png"));
+                assert_eq!(args.res, [1280, 960]);
+                assert_eq!(args.samples, 16);
+                assert_eq!(args.scale, 0.5);
+                assert_eq!(args.mode, TurboMode::Auto);
+                assert_eq!(args.jitter_frames, 1);
+                assert!(args.camera.is_none());
+                assert!(args.curve_shape.is_none());
+                assert!(!args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let turbo_full = Cli::try_parse_from([
+            "albedo",
+            "turbo",
+            "--session",
+            "hero",
+            "--out",
+            "out.exr",
+            "--res",
+            "1920x1080",
+            "--samples",
+            "24",
+            "--scale",
+            "0.67",
+            "--mode",
+            "denoised",
+            "--jitter-frames",
+            "4",
+            "--camera",
+            "MainCam",
+            "--curve-shape",
+            "THICK",
+            "--shm-out",
+        ])
+        .expect("parse turbo full");
+        match turbo_full.command {
+            Commands::Turbo(args) => {
+                assert_eq!(args.session, "hero");
+                assert_eq!(args.out, PathBuf::from("out.exr"));
+                assert_eq!(args.res, [1920, 1080]);
+                assert_eq!(args.samples, 24);
+                assert_eq!(args.scale, 0.67);
+                assert_eq!(args.mode, TurboMode::Denoised);
+                assert_eq!(args.mode.as_protocol_str(), "denoised");
+                assert_eq!(args.jitter_frames, 4);
+                assert_eq!(args.camera.as_deref(), Some("MainCam"));
+                assert_eq!(args.curve_shape, Some(CurveShape::Thick));
+                assert!(args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let turbo_spatial = Cli::try_parse_from([
+            "albedo",
+            "turbo",
+            "--out",
+            "spatial.png",
+            "--mode",
+            "spatial",
+        ])
+        .expect("parse turbo spatial");
+        match turbo_spatial.command {
+            Commands::Turbo(args) => {
+                assert_eq!(args.mode, TurboMode::Spatial);
+                assert_eq!(args.mode.as_protocol_str(), "spatial");
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

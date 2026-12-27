@@ -38,7 +38,7 @@ jobs:
           src="$RUNNER_TEMP/blender"
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
           patches=("$PWD"/patches/blender-5.2/*.patch)
-          test "${#patches[@]}" -eq 8
+          test "${#patches[@]}" -eq 13
           for patch in "${patches[@]}"; do
             git -C "$src" apply --check "$patch"
           done
@@ -83,6 +83,8 @@ jobs:
             /Users/runner/Library/Android \
             /usr/local/share/dotnet 2>/dev/null || true
           df -h "$RUNNER_TEMP"
+      - name: Compile native Apple Silicon MetalFX engine
+        run: ./native/albedo-metalfx/build.sh
       - name: Fetch Blender and Apple Silicon libraries
         run: |
           src="$RUNNER_TEMP/blender"

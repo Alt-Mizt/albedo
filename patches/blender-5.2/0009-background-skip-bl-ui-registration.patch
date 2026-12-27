@@ -1,0 +1,338 @@
+Subject: [PATCH] Startup: Omit UI modules for opt-in background workers
+
+Only skip UI setup when background and BLENDER_ALBEDO_HEADLESS=1
+are both set at startup. bl_operators.presets needs bl_ui.utils, so
+filter the package's eager imports, not just the startup directory scan.
+Keep operator registration, Cycles RNA, rendering and import/export
+available. Pair the bundled add-ons' menu and panel hooks with their
+shutdown guards. Third-party add-ons can still import panels explicitly.
+
+diff --git a/intern/cycles/blender/addon/__init__.py b/intern/cycles/blender/addon/__init__.py
+index 42a1e2ef9c30..22c877dbbefc 100644
+--- a/intern/cycles/blender/addon/__init__.py
++++ b/intern/cycles/blender/addon/__init__.py
+@@ -137,7 +137,8 @@ cli_commands = []
+ 
+ def register():
+     from bpy.utils import register_class
+-    from . import ui
++    if not bpy.utils._skip_startup_ui:
++        from . import ui
+     from . import operators
+     from . import properties
+     from . import presets
+@@ -151,7 +152,8 @@ def register():
+     engine.init()
+ 
+     properties.register()
+-    ui.register()
++    if not bpy.utils._skip_startup_ui:
++        ui.register()
+     operators.register()
+     presets.register()
+ 
+@@ -165,7 +167,8 @@ def register():
+ 
+ def unregister():
+     from bpy.utils import unregister_class
+-    from . import ui
++    if not bpy.utils._skip_startup_ui:
++        from . import ui
+     from . import operators
+     from . import properties
+     from . import presets
+@@ -176,7 +179,8 @@ def unregister():
+         bpy.utils.unregister_cli_command(cmd)
+     cli_commands.clear()
+ 
+-    ui.unregister()
++    if not bpy.utils._skip_startup_ui:
++        ui.unregister()
+     operators.unregister()
+     properties.unregister()
+     presets.unregister()
+diff --git a/scripts/addons_core/bl_pkg/__init__.py b/scripts/addons_core/bl_pkg/__init__.py
+index c5637306bd34..9375e673d717 100644
+--- a/scripts/addons_core/bl_pkg/__init__.py
++++ b/scripts/addons_core/bl_pkg/__init__.py
+@@ -60,13 +60,14 @@ def _local_module_reload():
+         bl_extension_cli,
+         bl_extension_notify,
+         bl_extension_ops,
+-        bl_extension_ui,
+         bl_extension_utils,
+     )
+     importlib.reload(bl_extension_cli)
+     importlib.reload(bl_extension_notify)
+     importlib.reload(bl_extension_ops)
+-    importlib.reload(bl_extension_ui)
++    if not bpy.utils._skip_startup_ui:
++        from . import bl_extension_ui
++        importlib.reload(bl_extension_ui)
+     importlib.reload(bl_extension_utils)
+ 
+ 
+@@ -889,7 +890,6 @@ def register():
+     from bpy.types import WindowManager
+     from . import (
+         bl_extension_ops,
+-        bl_extension_ui,
+         bl_extension_utils,
+     )
+ 
+@@ -907,7 +907,9 @@ def register():
+         bpy.utils.register_class(cls)
+ 
+     bl_extension_ops.register()
+-    bl_extension_ui.register()
++    if not bpy.utils._skip_startup_ui:
++        from . import bl_extension_ui
++        bl_extension_ui.register()
+ 
+     WindowManager.addon_tags = CollectionProperty(
+         name="Addon Tags",
+@@ -965,8 +967,9 @@ def register():
+         ],
+     )
+ 
+-    from bl_ui.space_userpref import USERPREF_MT_interface_theme_presets
+-    USERPREF_MT_interface_theme_presets.append(theme_preset_draw)
++    if not bpy.utils._skip_startup_ui:
++        from bl_ui.space_userpref import USERPREF_MT_interface_theme_presets
++        USERPREF_MT_interface_theme_presets.append(theme_preset_draw)
+ 
+     # pylint: disable-next=protected-access
+     handlers = bpy.app.handlers._extension_repos_sync
+@@ -994,13 +997,12 @@ def register():
+ 
+ def unregister():
+     from bpy.types import WindowManager
+-    from . import (
+-        bl_extension_ops,
+-        bl_extension_ui,
+-    )
++    from . import bl_extension_ops
+ 
+     bl_extension_ops.unregister()
+-    bl_extension_ui.unregister()
++    if not bpy.utils._skip_startup_ui:
++        from . import bl_extension_ui
++        bl_extension_ui.unregister()
+ 
+     del WindowManager.extension_tags
+     del WindowManager.extension_search
+@@ -1015,8 +1017,9 @@ def unregister():
+ 
+     repo_cache_store_clear()
+ 
+-    from bl_ui.space_userpref import USERPREF_MT_interface_theme_presets
+-    USERPREF_MT_interface_theme_presets.remove(theme_preset_draw)
++    if not bpy.utils._skip_startup_ui:
++        from bl_ui.space_userpref import USERPREF_MT_interface_theme_presets
++        USERPREF_MT_interface_theme_presets.remove(theme_preset_draw)
+ 
+     # pylint: disable-next=protected-access
+     handlers = bpy.app.handlers._extension_repos_sync
+diff --git a/scripts/addons_core/io_anim_bvh/__init__.py b/scripts/addons_core/io_anim_bvh/__init__.py
+index e63492e9e7c4..253722e466a3 100644
+--- a/scripts/addons_core/io_anim_bvh/__init__.py
++++ b/scripts/addons_core/io_anim_bvh/__init__.py
+@@ -387,16 +387,18 @@ def register():
+     for cls in classes:
+         bpy.utils.register_class(cls)
+ 
+-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+-    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
++        bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+ 
+ 
+ def unregister():
+     for cls in classes:
+         bpy.utils.unregister_class(cls)
+ 
+-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+-    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
++        bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/addons_core/io_curve_svg/__init__.py b/scripts/addons_core/io_curve_svg/__init__.py
+index f7c0c7961e0f..1d14ed175689 100644
+--- a/scripts/addons_core/io_curve_svg/__init__.py
++++ b/scripts/addons_core/io_curve_svg/__init__.py
+@@ -97,14 +97,16 @@ def register():
+     for cls in classes:
+         bpy.utils.register_class(cls)
+ 
+-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+ 
+ 
+ def unregister():
+     for cls in classes:
+         bpy.utils.unregister_class(cls)
+ 
+-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+ 
+ # NOTES
+ # - blender version is hardcoded
+diff --git a/scripts/addons_core/io_mesh_uv_layout/__init__.py b/scripts/addons_core/io_mesh_uv_layout/__init__.py
+index d8bdb378409e..d41b432946c0 100644
+--- a/scripts/addons_core/io_mesh_uv_layout/__init__.py
++++ b/scripts/addons_core/io_mesh_uv_layout/__init__.py
+@@ -290,12 +290,14 @@ def menu_func(self, context):
+ 
+ def register():
+     bpy.utils.register_class(ExportUVLayout)
+-    bpy.types.IMAGE_MT_uvs.append(menu_func)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.IMAGE_MT_uvs.append(menu_func)
+ 
+ 
+ def unregister():
+     bpy.utils.unregister_class(ExportUVLayout)
+-    bpy.types.IMAGE_MT_uvs.remove(menu_func)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.IMAGE_MT_uvs.remove(menu_func)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/addons_core/io_scene_fbx/__init__.py b/scripts/addons_core/io_scene_fbx/__init__.py
+index 72c5a94e31ff..1acb5533ee51 100644
+--- a/scripts/addons_core/io_scene_fbx/__init__.py
++++ b/scripts/addons_core/io_scene_fbx/__init__.py
+@@ -730,13 +730,15 @@ def register():
+     for cls in classes:
+         bpy.utils.register_class(cls)
+ 
+-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+-    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
++        bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+ 
+ 
+ def unregister():
+-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+-    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
++        bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+ 
+     for cls in classes:
+         bpy.utils.unregister_class(cls)
+diff --git a/scripts/addons_core/io_scene_gltf2/__init__.py b/scripts/addons_core/io_scene_gltf2/__init__.py
+index c9ce59c70fce..21e5d2c02118 100755
+--- a/scripts/addons_core/io_scene_gltf2/__init__.py
++++ b/scripts/addons_core/io_scene_gltf2/__init__.py
+@@ -2291,8 +2291,9 @@ def register():
+         blender_ui.anim_ui_register()
+ 
+     # add to the export / import menu
+-    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
++        bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+ 
+ 
+ def unregister():
+@@ -2309,5 +2310,6 @@ def unregister():
+     # bpy.utils.unregister_module(__name__)
+ 
+     # remove from the export / import menu
+-    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
++        bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+diff --git a/scripts/addons_core/io_scene_gltf2/blender/com/gltf2_blender_ui.py b/scripts/addons_core/io_scene_gltf2/blender/com/gltf2_blender_ui.py
+index 7c3eeaee3593..c51200a8e674 100644
+--- a/scripts/addons_core/io_scene_gltf2/blender/com/gltf2_blender_ui.py
++++ b/scripts/addons_core/io_scene_gltf2/blender/com/gltf2_blender_ui.py
+@@ -766,7 +766,8 @@ def export_panel_animation_action_filter(layout, operator):
+ 
+ def register():
+     bpy.utils.register_class(NODE_OT_GLTF_SETTINGS)
+-    bpy.types.NODE_MT_category_shader_output.append(add_gltf_settings_to_menu)
++    if not bpy.utils._skip_startup_ui:
++        bpy.types.NODE_MT_category_shader_output.append(add_gltf_settings_to_menu)
+     action_filter_register()
+ 
+ 
+diff --git a/scripts/addons_core/pose_library/__init__.py b/scripts/addons_core/pose_library/__init__.py
+index 462e453250ab..67e0c43666d3 100644
+--- a/scripts/addons_core/pose_library/__init__.py
++++ b/scripts/addons_core/pose_library/__init__.py
+@@ -42,11 +42,13 @@ def register() -> None:
+ 
+     operators.register()
+     keymaps.register()
+-    gui.register()
++    if not bpy.utils._skip_startup_ui:
++        gui.register()
+ 
+ 
+ def unregister() -> None:
+-    gui.unregister()
++    if not bpy.utils._skip_startup_ui:
++        gui.unregister()
+     keymaps.unregister()
+     operators.unregister()
+ 
+diff --git a/scripts/modules/bpy/utils/__init__.py b/scripts/modules/bpy/utils/__init__.py
+index 119f982b3a61..1bd851e2c529 100644
+--- a/scripts/modules/bpy/utils/__init__.py
++++ b/scripts/modules/bpy/utils/__init__.py
+@@ -73,6 +73,8 @@ import addon_utils as _addon_utils
+ 
+ _preferences = _bpy.context.preferences
+ _is_factory_startup = _bpy.app.factory_startup
++# Keep startup, add-on registration and shutdown on the same policy.
++_skip_startup_ui = _bpy.app.background and _os.environ.get("BLENDER_ALBEDO_HEADLESS") == "1"
+ 
+ # Directories added to the start of `sys.path` for all of Blender's "scripts" directories.
+ _script_module_dirs = "startup", "modules"
+diff --git a/scripts/startup/bl_ui/__init__.py b/scripts/startup/bl_ui/__init__.py
+index 0ca45072f535..72bfa83f1b73 100644
+--- a/scripts/startup/bl_ui/__init__.py
++++ b/scripts/startup/bl_ui/__init__.py
+@@ -98,7 +98,10 @@ _modules = [
+ 
+ import bpy
+ 
+-if bpy.app.build_options.freestyle:
++# bl_operators.presets imports bl_ui.utils even before startup registers this package.
++if bpy.utils._skip_startup_ui:
++    _modules.clear()
++elif bpy.app.build_options.freestyle:
+     _modules.append("properties_freestyle")
+ 
+ __import__(name=__name__, fromlist=_modules)
+@@ -115,6 +118,9 @@ def translation_update(_):
+ 
+ 
+ def register():
++    if bpy.utils._skip_startup_ui:
++        return
++
+     from bpy.utils import register_class
+     for cls in classes:
+         register_class(cls)
+@@ -185,6 +191,9 @@ def register():
+ 
+ 
+ def unregister():
++    if bpy.utils._skip_startup_ui:
++        return
++
+     from bpy.utils import unregister_class
+ 
+     properties_paint_common.unregister()

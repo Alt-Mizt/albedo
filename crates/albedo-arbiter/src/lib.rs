@@ -14,7 +14,8 @@ pub use daemon::{
     ArbiterDaemon, DaemonConfig, DaemonHandle, WorkerCommand, install_signal_handlers,
 };
 pub use discovery::{
-    default_store_dir, discover_blender_bin, discover_worker_dir, resolve_worker_entry,
+    default_store_dir, discover_blender_bin, discover_metalfx_bin, discover_worker_dir,
+    resolve_worker_entry,
 };
 pub use lease::{
     ANONYMOUS_AGENT_ID, LeaseManager, MAX_LEASE_TTL_SECS, extract_caller_agent_id,

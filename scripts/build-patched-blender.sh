@@ -78,7 +78,7 @@ if repo show-ref --verify --quiet "refs/heads/$branch"; then
 fi
 
 queue=("$root"/patches/blender-5.2/*.patch)
-(( ${#queue[@]} == 8 )) || die "Expected exactly eight Blender patches"
+(( ${#queue[@]} == 13 )) || die "Expected exactly thirteen Blender patches"
 pending=()
 applied=()
 for i in "${!queue[@]}"; do

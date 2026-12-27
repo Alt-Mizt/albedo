@@ -1,0 +1,40 @@
+Subject: [PATCH] Cycles: Opt persistent background renders into dynamic BVHs
+
+Use the RenderData bit backing use_persistent_data in this branch.
+Select a dynamic BVH only for persistent offline sessions with
+CYCLES_ALBEDO_DYNAMIC_BVH=1. Leave viewport debug settings alone.
+
+E0: reuse existing refit eligibility and device checks. With 0007
+unchanged strand topology can refit on supported MetalRT devices.
+A first build or a topology change still requires construction.
+
+diff --git a/intern/cycles/blender/sync.cpp b/intern/cycles/blender/sync.cpp
+index 423a09e5451a..2b9a4a28ee44 100644
+--- a/intern/cycles/blender/sync.cpp
++++ b/intern/cycles/blender/sync.cpp
+@@ -2,6 +2,9 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdlib>
++#include <cstring>
++
+ #include "BKE_appdir.hh"
+ #include "BKE_geometry_set.hh"
+ #include "BKE_object_types.hh"
+@@ -976,7 +979,14 @@ SceneParams BlenderSync::get_scene_params(blender::UserDef &b_preferences,
+     params.shadingsystem = SHADINGSYSTEM_OSL;
+   }
+ 
+-  if (background || (use_developer_ui && get_enum(cscene, "debug_bvh_type"))) {
++  if (background) {
++    /* Only resident renders can reuse a dynamic BVH on the next sync. */
++    const bool persistent = (b_scene.r.mode & blender::R_PERSISTENT_DATA) != 0;
++    const char *opt_in = persistent ? std::getenv("CYCLES_ALBEDO_DYNAMIC_BVH") : nullptr;
++    const bool dynamic_bvh = opt_in && std::strcmp(opt_in, "1") == 0;
++    params.bvh_type = dynamic_bvh ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
++  }
++  else if (use_developer_ui && get_enum(cscene, "debug_bvh_type")) {
+     params.bvh_type = BVH_TYPE_STATIC;
+   }
+   else {

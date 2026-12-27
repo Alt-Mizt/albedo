@@ -1,4 +1,5 @@
 /target/
+/native/albedo-metalfx/bin/
 **/__pycache__/
 *.pyc
 *.pyo

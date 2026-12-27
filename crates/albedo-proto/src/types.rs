@@ -15,6 +15,7 @@ pub const METHOD_SOLVE_LIGHTING: &str = "solve_lighting";
 pub const METHOD_SOLVE_CONSTRAINTS: &str = "solve_constraints";
 pub const METHOD_RENDER: &str = "render";
 pub const METHOD_RENDER_ROI: &str = "render_roi";
+pub const METHOD_RENDER_TURBO: &str = "render.turbo";
 pub const METHOD_BRANCH_SNAPSHOT: &str = "branch.snapshot";
 pub const METHOD_BRANCH_CHECKOUT: &str = "branch.checkout";
 pub const METHOD_BRANCH_DIFF: &str = "branch.diff";
@@ -267,6 +268,30 @@ pub struct RenderRoiParams {
     pub shm_out: bool,
 }
 
+/// Parameters for `render.turbo` (half-res Cycles MetalRT + Apple Silicon MetalFX upscaling).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderTurboParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_frames: Option<u32>,
+    pub output_path: String,
+    #[serde(default)]
+    pub shm_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_shape: Option<String>,
+}
+
 /// Parameters for `branch.snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchSnapshotParams {
@@ -478,6 +503,41 @@ mod tests {
             serde_json::from_str(r#"{"output_path":"out.png","shm_out":true}"#)
                 .expect("render shm_out");
         assert!(render_shm.shm_out);
+    }
+
+    #[test]
+    fn render_turbo_params_round_trip() {
+        assert_eq!(METHOD_RENDER_TURBO, "render.turbo");
+
+        let minimal: RenderTurboParams =
+            serde_json::from_str(r#"{"output_path":"turbo.png"}"#).expect("turbo defaults");
+        assert_eq!(minimal.session, DEFAULT_SESSION);
+        assert_eq!(minimal.output_path, "turbo.png");
+        assert!(!minimal.shm_out);
+        assert!(minimal.camera.is_none());
+        assert!(minimal.res.is_none());
+        assert!(minimal.samples.is_none());
+        assert!(minimal.scale.is_none());
+        assert!(minimal.mode.is_none());
+        assert!(minimal.jitter_frames.is_none());
+        assert!(minimal.curve_shape.is_none());
+
+        let full = RenderTurboParams {
+            session: "studio".into(),
+            camera: Some("HeroCam".into()),
+            res: Some([1280, 960]),
+            samples: Some(16),
+            scale: Some(0.5),
+            mode: Some("denoised".into()),
+            jitter_frames: Some(2),
+            output_path: "/tmp/turbo_out.png".into(),
+            shm_out: true,
+            curve_shape: Some("RIBBONS".into()),
+        };
+        let encoded = serde_json::to_string(&full).expect("serialize render turbo");
+        let decoded: RenderTurboParams =
+            serde_json::from_str(&encoded).expect("deserialize render turbo");
+        assert_eq!(decoded, full);
     }
 
     #[test]

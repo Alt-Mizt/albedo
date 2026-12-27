@@ -2,8 +2,8 @@
 
 use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI,
-    METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, MemoryPressure,
-    MemoryStatus,
+    METHOD_RENDER_TURBO, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING,
+    MemoryPressure, MemoryStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -231,6 +231,7 @@ pub fn is_heavy_method(method: &str) -> bool {
         method,
         METHOD_RENDER
             | METHOD_RENDER_ROI
+            | METHOD_RENDER_TURBO
             | METHOD_SOLVE_LIGHTING
             | METHOD_SOLVE_CONSTRAINTS
             | METHOD_AGENT_OPTIMIZE_UNTIL
@@ -253,6 +254,30 @@ pub fn estimate_request_extra_bytes(method: &str, params: &Value) -> u64 {
         METHOD_RENDER_ROI => {
             let pixels = res_pixels.unwrap_or(1024 * 768);
             pixels.saturating_mul(24).max(16 * MIB)
+        }
+        METHOD_RENDER_TURBO => {
+            // Half-res (default scale=0.5) Cycles MetalRT AOVs + MetalFX FP16 input/output textures.
+            let out_pixels = res_pixels.unwrap_or(1280 * 960);
+            let scale = params
+                .get("scale")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(0.5)
+                .clamp(0.25, 1.0);
+            let in_pixels = ((out_pixels as f64) * scale * scale).ceil() as u64;
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            // Denoised/auto allocates color + diffuse/specular albedo + normal + depth/motion (~40 B/in_px);
+            // spatial allocates color + working buffer (~24 B/in_px). Full-res MetalFX output +
+            // readback staging takes ~16 B/out_px.
+            let in_bytes_per_px: u64 = if mode.eq_ignore_ascii_case("spatial") {
+                24
+            } else {
+                40
+            };
+            let est = in_pixels
+                .saturating_mul(in_bytes_per_px)
+                .saturating_add(out_pixels.saturating_mul(16));
+            est.max(20 * MIB)
         }
         METHOD_SOLVE_LIGHTING => {
             // Dual-basis light-group passes (A + B) across lights, minimum 64 MiB.
@@ -461,5 +486,29 @@ mod tests {
             &json!({"res": [512, 384], "lights": ["A", "B", "C", "D", "E"]}),
         );
         assert!(light_est >= 64 * 1024 * 1024);
+
+        assert!(is_heavy_method(METHOD_RENDER_TURBO));
+        let turbo_1080 = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": [1920, 1080], "scale": 0.5, "mode": "denoised"}),
+        );
+        let turbo_1080_spatial = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": [1920, 1080], "scale": 0.5, "mode": "spatial"}),
+        );
+        assert!(turbo_1080 > 20 * 1024 * 1024);
+        assert!(
+            turbo_1080 < render_est,
+            "half-res turbo ({turbo_1080}) should budget less than full-res render ({render_est})"
+        );
+        assert!(
+            turbo_1080_spatial < turbo_1080,
+            "spatial mode ({turbo_1080_spatial}) should budget less than denoised ({turbo_1080})"
+        );
+
+        let full_1280 = estimate_request_extra_bytes(METHOD_RENDER, &json!({"res": [1280, 960]}));
+        let turbo_1280 =
+            estimate_request_extra_bytes(METHOD_RENDER_TURBO, &json!({"res": [1280, 960]}));
+        assert!(turbo_1280 < full_1280);
     }
 }

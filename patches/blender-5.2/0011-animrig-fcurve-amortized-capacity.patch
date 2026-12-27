@@ -1,0 +1,79 @@
+Subject: [PATCH] Animrig: Amortize BezTriple storage growth on key insertion
+
+Both Blender allocators report the block size through MEM_allocN_len.
+Use whole slots only, including spare slots after deletions. On growth
+use the checked zeroed array allocator and copy each live key once.
+Keep the original matching, replacement and cyclic behavior.
+
+E0: no DNA change. The blend writer uses totvert, not capacity. Sorted
+appends benefit from the existing last-key shortcut and take O(N) total
+storage work. Interior inserts still move their suffix. Handle updates
+and explicit BKE_fcurve_bezt_resize calls retain their own costs.
+
+diff --git a/source/blender/animrig/intern/fcurve.cc b/source/blender/animrig/intern/fcurve.cc
+index bfe54ba2abef..1b4bcc9e3aa6 100644
+--- a/source/blender/animrig/intern/fcurve.cc
++++ b/source/blender/animrig/intern/fcurve.cc
+@@ -6,7 +6,9 @@
+  * \ingroup animrig
+  */
+ 
++#include <algorithm>
+ #include <cfloat>
++#include <climits>
+ #include <cmath>
+ #include <cstring>
+ 
+@@ -195,27 +197,33 @@ int insert_bezt_fcurve(FCurve *fcu, const BezTriple *bezt, eInsertKeyFlags flag)
+     }
+     /* Keyframing modes allow not replacing the keyframe. */
+     else if ((flag & INSERTKEY_REPLACE) == 0) {
+-      /* Insert new - if we're not restricted to replacing keyframes only. */
+-      BezTriple *newb = MEM_new_array_zeroed<BezTriple>(fcu->totvert + 1, "beztriple");
+-
+-      /* Add the beztriples that should occur before the beztriple to be pasted
+-       * (originally in fcu). */
+-      if (i > 0) {
+-        memcpy(newb, fcu->bezt, i * sizeof(BezTriple));
++      /* The search and key indices use int. Keep spare capacity outside DNA. */
++      const size_t count = fcu->totvert;
++      if (count >= INT_MAX) {
++        return -1;
+       }
+-
+-      /* Add beztriple to paste at index i. */
+-      *(newb + i) = *bezt;
+-
+-      /* Add the beztriples that occur after the beztriple to be pasted (originally in fcu). */
+-      if (i < fcu->totvert) {
+-        memcpy(newb + i + 1, fcu->bezt + i, (fcu->totvert - i) * sizeof(BezTriple));
++      const size_t capacity = MEM_allocN_len(fcu->bezt) / sizeof(BezTriple);
++      const size_t tail = count - i;
++      if (count < capacity) {
++        /* Save the input before shifting a possibly overlapping range. */
++        const BezTriple key = *bezt;
++        if (tail != 0) {
++          memmove(fcu->bezt + i + 1, fcu->bezt + i, tail * sizeof(BezTriple));
++        }
++        fcu->bezt[i] = key;
++      }
++      else {
++        /* Grow geometrically even after reading or resizing to an arbitrary exact length. */
++        const size_t new_capacity = std::clamp(count * 2, size_t(1), size_t(INT_MAX));
++        BezTriple *keys = MEM_new_array_zeroed<BezTriple>(new_capacity, "beztriple");
++        memcpy(keys, fcu->bezt, i * sizeof(BezTriple));
++        keys[i] = *bezt;
++        if (tail != 0) {
++          memcpy(keys + i + 1, fcu->bezt + i, tail * sizeof(BezTriple));
++        }
++        MEM_delete(fcu->bezt);
++        fcu->bezt = keys;
+       }
+-
+-      /* Replace (+ free) old with new, only if necessary to do so. */
+-      MEM_delete(fcu->bezt);
+-      fcu->bezt = newb;
+-
+       fcu->totvert++;
+     }
+     else {
