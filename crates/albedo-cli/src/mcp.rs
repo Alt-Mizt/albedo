@@ -10,10 +10,11 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_PING, METHOD_RENDER,
-    METHOD_RENDER_ROI, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR, METHOD_SCENE_IMPACT,
-    METHOD_SCENE_INSPECT, METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
-    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId,
-    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
+    METHOD_RENDER_LOOKDEV, METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO,
+    METHOD_SCENE_APPLY_IR, METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
+    METHOD_SCENE_MEMORY_AUDIT, METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
+    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, METHOD_VERIFY,
+    ProtoError, RpcError, RpcId, RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
 };
 use serde_json::{Value, json};
 
@@ -282,6 +283,11 @@ pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "albedo_render_roi" => Some(METHOD_RENDER_ROI),
         "albedo_render" => Some(METHOD_RENDER),
         "albedo_render_turbo" => Some(METHOD_RENDER_TURBO),
+        "albedo_render_sequence" => Some(METHOD_RENDER_SEQUENCE),
+        "albedo_render_lookdev" => Some(METHOD_RENDER_LOOKDEV),
+        "albedo_memory_audit" => Some(METHOD_SCENE_MEMORY_AUDIT),
+        "albedo_scene_compress" => Some(METHOD_SCENE_COMPRESS),
+        "albedo_solve_differentiable" => Some(METHOD_SOLVE_DIFFERENTIABLE),
         "albedo_branch_snapshot" => Some(METHOD_BRANCH_SNAPSHOT),
         "albedo_branch_checkout" => Some(METHOD_BRANCH_CHECKOUT),
         "albedo_branch_diff" => Some(METHOD_BRANCH_DIFF),
@@ -531,7 +537,101 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "jitter_frames": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of sub-pixel jitter frames for temporal denoised upscaling." },
                     "output_path": { "type": "string", "description": "Destination output image path." },
                     "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." },
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." },
+                    "color_pipeline": { "type": "string", "enum": ["blender_exact", "fast_agx"], "description": "Color management pipeline (blender_exact uses full Blender OCIO AgX; fast_agx uses native GPU AgX tonemapping)." },
+                    "session_history": { "type": "boolean", "description": "Retain persistent MetalFX temporal denoiser history across consecutive turbo frames in the session." },
+                    "reset_history": { "type": "boolean", "description": "Reset persistent MetalFX temporal denoiser history before rendering this frame." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_render_sequence",
+            "description": "Render a multi-frame camera orbit sequence using persistent MetalFX temporal history accumulation on Apple Silicon.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_dir"],
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name (defaults to active scene camera)." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "default": [1280, 960], "description": "Target output resolution [width, height] in pixels." },
+                    "frames": { "type": "integer", "minimum": 1, "default": 8, "description": "Number of sequence frames to render." },
+                    "orbit_deg": { "type": "number", "default": 45.0, "description": "Total camera orbit angle in degrees across the sequence." },
+                    "warmup_samples": { "type": "integer", "minimum": 1, "default": 16, "description": "Cycles path tracing samples for the initial warmup frame." },
+                    "samples": { "type": "integer", "minimum": 1, "default": 4, "description": "Cycles path tracing samples per subsequent temporally accumulated frame." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Internal render scale factor before MetalFX upscaling." },
+                    "mode": { "type": "string", "enum": ["auto", "denoised", "spatial"], "default": "denoised", "description": "MetalFX upscaling/denoising mode." },
+                    "output_dir": { "type": "string", "description": "Destination directory for rendered sequence frames." },
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write ALBEDO01 zero-copy binary shared-memory frames alongside output images." },
+                    "color_pipeline": { "type": "string", "enum": ["blender_exact", "fast_agx"], "default": "fast_agx", "description": "Color management pipeline." },
                     "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_render_lookdev",
+            "description": "Render a fast EEVEE Next Metal lookdev preview frame or multi-angle turntable for rapid material and silhouette inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name (defaults to active scene camera)." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "default": [1280, 960], "description": "Target output resolution [width, height] in pixels." },
+                    "samples": { "type": "integer", "minimum": 1, "default": 8, "description": "EEVEE Next render samples." },
+                    "angles": { "type": ["array", "null"], "items": { "type": "number" }, "description": "Optional list of turntable yaw angles in degrees (writes multiple frames into output_dir)." },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "default": 1.0, "description": "Internal render scale factor." },
+                    "output_path": { "type": ["string", "null"], "description": "Destination output image path for a single lookdev frame." },
+                    "output_dir": { "type": ["string", "null"], "description": "Destination directory for multi-angle lookdev turntable renders." },
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write ALBEDO01 zero-copy binary shared-memory frames alongside output images." },
+                    "raytracing": { "type": "boolean", "default": true, "description": "Enable EEVEE Next screen-space raytracing." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_memory_audit",
+            "description": "Audit per-datablock memory consumption (meshes, images, curves, materials, orphans) in a session without triggering memory watermark rejection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier to audit." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_scene_compress",
+            "description": "Reclaim Unified Memory in a session via identical mesh deduplication, texture resolution clamping, curve shape tuning, and orphan datablock purging (never blocked by hard memory watermark).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier to compress." },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for exclusive-session lease validation." },
+                    "dedup_meshes": { "type": "boolean", "default": true, "description": "Deduplicate identical mesh datablocks across objects." },
+                    "max_tex_res": { "type": ["integer", "null"], "minimum": 64, "description": "Optional maximum texture dimension in pixels; larger images are downscaled in place." },
+                    "purge_orphans": { "type": "boolean", "default": true, "description": "Purge unreferenced orphan datablocks after compression." },
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_solve_differentiable",
+            "description": "Optimize scene lighting, material, or transform parameters against a target reference image via differentiable visual inverse rendering.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_image", "parameters"],
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "agent_id": { "type": "string", "description": "Caller agent identity for collaborative object lease validation when apply is enabled." },
+                    "target_image": { "type": "string", "description": "Path to the target reference image to match." },
+                    "parameters": {
+                        "type": "array",
+                        "description": "List of tunable parameter specs (each identifying target object/material/light, kind, and bounds).",
+                        "items": { "type": "object" }
+                    },
+                    "max_steps": { "type": "integer", "minimum": 1, "default": 24, "description": "Maximum optimization iterations." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "default": [160, 120], "description": "Internal optimization render resolution [width, height]." },
+                    "mode": { "type": "string", "enum": ["eevee", "cycles", "hybrid"], "default": "eevee", "description": "Renderer backend mode for gradient evaluation." },
+                    "apply": { "type": "boolean", "default": true, "description": "Apply solved parameter values to the live scene (when false, restores initial state after solving)." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name." },
+                    "seed": { "type": ["integer", "null"], "minimum": 0, "description": "Optional deterministic RNG seed." }
                 }
             }
         }),
@@ -746,12 +846,100 @@ mod tests {
                         "scale": 0.5,
                         "mode": "auto",
                         "jitter_frames": 1,
+                        "color_pipeline": "fast_agx",
+                        "session_history": true,
+                        "reset_history": false,
                         "shm_out": true
                     }
                 }),
             ),
         )
         .expect("encode tools/call render_turbo");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                7,
+                "tools/call",
+                json!({
+                    "name": "albedo_render_sequence",
+                    "arguments": {
+                        "session": "s1",
+                        "output_dir": "/tmp/seq",
+                        "frames": 8,
+                        "orbit_deg": 45.0,
+                        "color_pipeline": "fast_agx"
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call render_sequence");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                8,
+                "tools/call",
+                json!({
+                    "name": "albedo_render_lookdev",
+                    "arguments": {
+                        "session": "s1",
+                        "output_dir": "/tmp/look",
+                        "angles": [0.0, 120.0, 240.0],
+                        "raytracing": false
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call render_lookdev");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                9,
+                "tools/call",
+                json!({
+                    "name": "albedo_memory_audit",
+                    "arguments": { "session": "s1" }
+                }),
+            ),
+        )
+        .expect("encode tools/call memory_audit");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                10,
+                "tools/call",
+                json!({
+                    "name": "albedo_scene_compress",
+                    "arguments": {
+                        "session": "s1",
+                        "agent_id": "agent_a",
+                        "max_tex_res": 2048,
+                        "dedup_meshes": true,
+                        "purge_orphans": true
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call scene_compress");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                11,
+                "tools/call",
+                json!({
+                    "name": "albedo_solve_differentiable",
+                    "arguments": {
+                        "session": "s1",
+                        "agent_id": "agent_a",
+                        "target_image": "/tmp/ref.png",
+                        "parameters": [{"kind": "light_energy", "target": "Key", "min": 10, "max": 500}],
+                        "max_steps": 24,
+                        "mode": "eevee",
+                        "apply": true
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call solve_differentiable");
 
         let mut reader = Cursor::new(input);
         let mut output = Vec::new();
@@ -778,8 +966,23 @@ mod tests {
         let r6: RpcResponse = read_ndjson(&mut resp_cursor)
             .expect("read r6")
             .expect("tools/call render_turbo response");
-        let r7: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
-        assert!(r7.is_none(), "notification must not emit a response");
+        let r7: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r7")
+            .expect("tools/call render_sequence response");
+        let r8: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r8")
+            .expect("tools/call render_lookdev response");
+        let r9: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r9")
+            .expect("tools/call memory_audit response");
+        let r10: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r10")
+            .expect("tools/call scene_compress response");
+        let r11: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r11")
+            .expect("tools/call solve_differentiable response");
+        let r12: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
+        assert!(r12.is_none(), "notification must not emit a response");
 
         // Validate initialize response.
         assert_eq!(r1.id, RpcId::Number(1));
@@ -787,11 +990,11 @@ mod tests {
         assert_eq!(init_res["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
         assert_eq!(init_res["serverInfo"]["name"], json!("albedo"));
 
-        // Validate tools/list exposes all 22 Albedo tools with JSON schemas.
+        // Validate tools/list exposes all 27 Albedo tools with JSON schemas.
         assert_eq!(r2.id, RpcId::Number(2));
         let tools_res = r2.into_result().expect("tools/list ok");
         let tools = tools_res["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 27);
         let mut tool_names = std::collections::BTreeSet::new();
         for tool in tools {
             let name = tool["name"].as_str().expect("tool name");
@@ -804,6 +1007,14 @@ mod tests {
                 "tool {name} missing RPC mapping"
             );
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            if name == "albedo_render_turbo" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("turbo props");
+                assert!(props.contains_key("color_pipeline"));
+                assert!(props.contains_key("session_history"));
+                assert!(props.contains_key("reset_history"));
+            }
         }
         for required_new in [
             "albedo_lease_acquire",
@@ -813,6 +1024,11 @@ mod tests {
             "albedo_impact",
             "albedo_optimize_until",
             "albedo_render_turbo",
+            "albedo_render_sequence",
+            "albedo_render_lookdev",
+            "albedo_memory_audit",
+            "albedo_scene_compress",
+            "albedo_solve_differentiable",
         ] {
             assert!(
                 tool_names.contains(required_new),
@@ -820,25 +1036,18 @@ mod tests {
             );
         }
 
-        // Validate tools/call forwarded cleanly to `verify`, `lease.acquire`, `scene.skeleton`, and `render.turbo`.
-        assert_eq!(r3.id, RpcId::Number(3));
-        assert_eq!(
-            r3.into_result().expect("verify ok")["isError"],
-            json!(false)
-        );
-        assert_eq!(r4.id, RpcId::Number(4));
-        assert_eq!(r4.into_result().expect("lease ok")["isError"], json!(false));
-        assert_eq!(r5.id, RpcId::Number(5));
-        assert_eq!(
-            r5.into_result().expect("skeleton ok")["isError"],
-            json!(false)
-        );
-        assert_eq!(r6.id, RpcId::Number(6));
-        assert_eq!(
-            r6.into_result().expect("render_turbo ok")["isError"],
-            json!(false)
-        );
-        assert_eq!(exec.calls.len(), 4);
+        // Validate tools/call forwarded cleanly for existing and all 5 new M4 tools.
+        for (idx, resp) in [r3, r4, r5, r6, r7, r8, r9, r10, r11]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(resp.id, RpcId::Number((idx + 3) as i64));
+            assert_eq!(
+                resp.into_result().expect("call ok")["isError"],
+                json!(false)
+            );
+        }
+        assert_eq!(exec.calls.len(), 9);
         assert_eq!(exec.calls[0].0, METHOD_VERIFY);
         assert_eq!(exec.calls[0].1["session"], json!("s1"));
         assert_eq!(exec.calls[1].0, METHOD_LEASE_ACQUIRE);
@@ -848,7 +1057,24 @@ mod tests {
         assert_eq!(exec.calls[3].0, METHOD_RENDER_TURBO);
         assert_eq!(exec.calls[3].1["output_path"], json!("turbo.png"));
         assert_eq!(exec.calls[3].1["scale"], json!(0.5));
+        assert_eq!(exec.calls[3].1["color_pipeline"], json!("fast_agx"));
+        assert_eq!(exec.calls[3].1["session_history"], json!(true));
+        assert_eq!(exec.calls[3].1["reset_history"], json!(false));
         assert_eq!(exec.calls[3].1["shm_out"], json!(true));
+        assert_eq!(exec.calls[4].0, METHOD_RENDER_SEQUENCE);
+        assert_eq!(exec.calls[4].1["output_dir"], json!("/tmp/seq"));
+        assert_eq!(exec.calls[4].1["frames"], json!(8));
+        assert_eq!(exec.calls[5].0, METHOD_RENDER_LOOKDEV);
+        assert_eq!(exec.calls[5].1["angles"], json!([0.0, 120.0, 240.0]));
+        assert_eq!(exec.calls[5].1["raytracing"], json!(false));
+        assert_eq!(exec.calls[6].0, METHOD_SCENE_MEMORY_AUDIT);
+        assert_eq!(exec.calls[6].1["session"], json!("s1"));
+        assert_eq!(exec.calls[7].0, METHOD_SCENE_COMPRESS);
+        assert_eq!(exec.calls[7].1["max_tex_res"], json!(2048));
+        assert_eq!(exec.calls[8].0, METHOD_SOLVE_DIFFERENTIABLE);
+        assert_eq!(exec.calls[8].1["target_image"], json!("/tmp/ref.png"));
+        assert_eq!(exec.calls[8].1["mode"], json!("eevee"));
+        assert_eq!(exec.calls[8].1["apply"], json!(true));
     }
 
     #[test]

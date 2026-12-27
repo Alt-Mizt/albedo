@@ -1,0 +1,178 @@
+Subject: [PATCH] Cycles: Pack scene-linear float textures at half precision
+
+E0 by default, lossy E1 storage with CYCLES_ALBEDO_HALF_FLOAT_TEXTURES=1.
+Only ordinary full-image Blender and OIIO sources opt in. Exclude data,
+channel-packed, tiled/mipmapped and procedural sources. The cache uses
+the half allocation and stride, but both loaders see the original float
+metadata and a float destination. Convert conformed scalars with the
+existing finite-range clamp to [-65504, 65504]. This halves resident
+texel bytes, not the transient decoding budget. Mark numerical maps
+Non-Color, since shared images do not identify downstream socket use.
+
+diff --git a/intern/cycles/blender/image.h b/intern/cycles/blender/image.h
+index 8edf2349dee0..7c99d88dacf6 100644
+--- a/intern/cycles/blender/image.h
++++ b/intern/cycles/blender/image.h
+@@ -28,6 +28,11 @@ class BlenderImageLoader : public ImageLoader {
+                      const ImageLoaderParams &params,
+                      Progress &progress) override;
+   bool load_pixels(const ImageMetaData &metadata, void *pixels) override;
++  bool supports_half_storage() const override
++  {
++    return true;
++  }
++
+   string name() const override;
+   bool equals(const ImageLoader &other) const override;
+ 
+diff --git a/intern/cycles/scene/image.cpp b/intern/cycles/scene/image.cpp
+index 6eb79204713c..d2baa2eb0a6b 100644
+--- a/intern/cycles/scene/image.cpp
++++ b/intern/cycles/scene/image.cpp
+@@ -2,6 +2,9 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdlib>
++#include <cstring>
++
+ #include "device/device.h"
+ #include "device/queue.h"
+ 
+@@ -246,6 +249,27 @@ bool ImageManager::set_animation_frame_update(const int frame)
+   return false;
+ }
+ 
++static void choose_half_storage(ImageMetaData &metadata, const ImageLoader &loader)
++{
++  const char *flag = std::getenv("CYCLES_ALBEDO_HALF_FLOAT_TEXTURES");
++  if (!flag || std::strcmp(flag, "1") != 0 || !loader.supports_half_storage() ||
++      metadata.has_tiles_and_mipmaps || metadata.use_transform_3d || metadata.is_channel_packed ||
++      metadata.colorspace != u_colorspace_scene_linear || metadata.channels < 1 ||
++      metadata.channels > 4)
++  {
++    return;
++  }
++
++  if (metadata.type == IMAGE_DATA_TYPE_FLOAT4) {
++    metadata.type = IMAGE_DATA_TYPE_HALF4;
++    metadata.load_float_as_half = true;
++  }
++  else if (metadata.type == IMAGE_DATA_TYPE_FLOAT) {
++    metadata.type = IMAGE_DATA_TYPE_HALF;
++    metadata.load_float_as_half = true;
++  }
++}
++
+ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
+ {
+   if (!img->need_metadata) {
+@@ -284,6 +308,7 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
+     }
+ 
+     metadata.finalize(img->params.alpha_type);
++    choose_half_storage(metadata, *img->loader);
+ 
+     /* Load again next update if cancelled, tx generation might be incomplete. */
+     if (!metadata_incomplete) {
+diff --git a/intern/cycles/scene/image_cache.cpp b/intern/cycles/scene/image_cache.cpp
+index 48b92e312d03..7c797600e255 100644
+--- a/intern/cycles/scene/image_cache.cpp
++++ b/intern/cycles/scene/image_cache.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "util/atomic.h"
+ #include "util/debug.h"
++#include "util/half.h"
+ #include "util/image.h"
+ #include "util/image_impl.h"
+ #include "util/image_metadata.h"
+@@ -188,6 +189,25 @@ void ImageCache::free_tiled_image(DeviceScene &dscene, const KernelImageTexture
+   const size_t begin = size_t(tex.tile_descriptor_offset) + size_t(tex.tile_levels);
+   stats.clear_range(begin, begin + size_t(tex.tile_num));
+ }
++
++/* Blender's half loader reads byte pixels. Decode the original float source instead,
++ * including channel expansion, alpha association and non-finite cleanup. */
++static bool load_float_as_half(ImageLoader &loader, const ImageMetaData &metadata, half *pixels)
++{
++  ImageMetaData source = metadata;
++  source.load_float_as_half = false;
++  source.make_float();
++  const size_t count = size_t(source.width) * source.height * (source.is_rgba() ? 4 : 1);
++  vector<float> decoded(count);
++  if (!loader.load_pixels(source, decoded.data())) {
++    return false;
++  }
++  for (size_t i = 0; i < count; ++i) {
++    pixels[i] = float_to_half_image(decoded[i]);
++  }
++  return true;
++}
++
+ template<TypeDesc::BASETYPE FileFormat, typename StorageType>
+ device_image *ImageCache::load_full(Device &device,
+                                     ImageLoader &loader,
+@@ -234,7 +254,15 @@ device_image *ImageCache::load_full(Device &device,
+     pixels = mem->data<StorageType>();
+   }
+ 
+-  if (pixels == nullptr || !loader.load_pixels(metadata, pixels)) {
++  const auto read_pixels = [&]() {
++    if constexpr (FileFormat == TypeDesc::HALF) {
++      if (metadata.load_float_as_half) {
++        return load_float_as_half(loader, metadata, pixels);
++      }
++    }
++    return loader.load_pixels(metadata, pixels);
++  };
++  if (pixels == nullptr || !read_pixels()) {
+     /* Out of memory or failed to load image. */
+     if (mem) {
+       free_full(image_info_id);
+diff --git a/intern/cycles/scene/image_loader.h b/intern/cycles/scene/image_loader.h
+index df03cfcf6010..5f3935bee93b 100644
+--- a/intern/cycles/scene/image_loader.h
++++ b/intern/cycles/scene/image_loader.h
+@@ -77,6 +77,12 @@ class ImageLoader {
+   virtual bool equals(const ImageLoader &other) const = 0;
+   static bool equals(const ImageLoader *a, const ImageLoader *b);
+ 
++  /* Ordinary color images can opt into reduced storage after float decoding. */
++  virtual bool supports_half_storage() const
++  {
++    return false;
++  }
++
+   /* Test if this loader will load NanoVDB. */
+   virtual bool is_vdb_loader() const;
+ };
+diff --git a/intern/cycles/scene/image_oiio.h b/intern/cycles/scene/image_oiio.h
+index ae15536f705b..92375a7ebf38 100644
+--- a/intern/cycles/scene/image_oiio.h
++++ b/intern/cycles/scene/image_oiio.h
+@@ -36,6 +36,11 @@ class OIIOImageLoader : public ImageLoader {
+                         ExtensionType extension,
+                         uint8_t *pixels) override;
+ 
++  bool supports_half_storage() const override
++  {
++    return true;
++  }
++
+   string name() const override;
+ 
+   bool equals(const ImageLoader &other) const override;
+diff --git a/intern/cycles/util/image_metadata.h b/intern/cycles/util/image_metadata.h
+index 08d17193cbec..e9451ba890a5 100644
+--- a/intern/cycles/util/image_metadata.h
++++ b/intern/cycles/util/image_metadata.h
+@@ -53,6 +53,8 @@ class ImageMetaData {
+   bool is_unassociated_alpha = false;
+   bool ignore_alpha = false;
+   bool is_channel_packed = false;
++  /* Decode and conform in full precision before packing the device image. */
++  bool load_float_as_half = false;
+ 
+   /* Constructor */
+   ImageMetaData();

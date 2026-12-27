@@ -17,6 +17,8 @@ xcrun clang++ \
     -framework Metal \
     -framework MetalFX \
     -framework Foundation \
+    -framework CoreGraphics \
+    -framework ImageIO \
     "${SRC}" \
     -o "${OUT_BIN}"
 

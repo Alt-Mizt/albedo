@@ -25,8 +25,13 @@ All numbers below were measured directly on an Apple M3 (10-core MetalRT GPU, 8 
 | Zero-copy binary frame bus (`shm_out`) | PNG/EXR disk decode overhead | Direct `mmap` 32-byte `ALBEDO01` float32/u8 RGBA frames (`137×137` ROI = `300 KB` payload) | Zero-copy Rust/Python handoff |
 | **Perceptual Turbo Render (`render.turbo`) — Studio `1280×960`** | `15.26 s` (`64 spp` Cycles MetalRT + OIDN) | **`1.41 s`** (`metalfx_spatial_oidn`, `0.5×`, `16 spp`) · **`39.04 dB`** PSNR (`640×480`: **`43.99 dB`** spatial / **`41.55 dB`** denoised) | **`10.83×`** faster single-frame render |
 | **Perceptual Turbo Render (`render.turbo`) — 489,531-Hair Tiger `1280×960`** | `12.02 s` (`64 spp` Cycles MetalRT + OIDN) | **`1.75 s`** (`metalfx_spatial_oidn`, `0.5×`, `16 spp`, **`31.19 dB`** PSNR) · **`2.54 s`** (`metalfx_denoised` 6-G-buffer neural RR, **`29.28 dB`** PSNR) | **`6.89×`** (`spatial`) / **`4.73×`** (`denoised`) faster |
-| **Perceptual Turbo Render (`render.turbo`) — 489,531-Hair Tiger `1920×1440` (2K)** | `20.53 s` (`64 spp` Cycles MetalRT + OIDN) | **`2.46 s`** (`metalfx_spatial_oidn`, `0.5×`, `8 spp`, **`30.13 dB`** PSNR) · **`3.62 s`** (`metalfx_denoised`, `16 spp`, **`29.58 dB`** PSNR) | **`8.35×`** (`spatial`) / **`5.67×`** (`denoised`) faster |
-| Native Apple M3 MetalFX GPU stage (`albedo-metalfx serve`) | Cold subprocess `1.12–3.84 s` | Persistent NDJSON scaler cache: **`14.3 ms`** warm (`3.38 ms` GPU) for `640×480 → 1280×960` HDR, `0` `MTL_DEBUG_LAYER=1` warnings | **`78×`** faster MetalFX stage |
+| **Perceptual Turbo Render (`render.turbo`) — 489,531-Hair Tiger `1920×1440` (2K)** | `20.97 s` (`64 spp` Cycles MetalRT + OIDN) | **`1.91 s`** (`metalfx_denoised` + `fast_agx` 33³ OCIO LUT, **`28.40 dB`** vs `28.38 dB` `blender_exact`) · **`2.46 s`** (`spatial`, `8 spp`, **`30.13 dB`**) | **`11.00×`** (`denoised`) / **`8.35×`** (`spatial`) faster |
+| **Temporal Path-Traced Turntable (`render.sequence`) — 8× 2K Tiger / Studio** | `167.8 s` (`8 × 20.97 s` stock 2K) | **489k-hair Tiger `1920×1440`:** **`14.80 s`** total (`1.50 s` steady, `1.02 s` min, GPU analytical motion + OCIO LUT) · **Studio `640×480`:** **`125.4 ms/frame` (`7.98 FPS`)** · **`1280×960`:** **`278.8 ms/frame` (`3.59 FPS`)** | **`11.33×`–`14.0×`** 2K tiger sequence (`20×` peak) |
+| **Interactive EEVEE-Next Metal Lookdev (`render.lookdev`)** | `15.26–20.97 s` Cycles per angle | **Studio `1280×960` 6-angle burst:** **`30.6 ms/frame` (`32.7 FPS`)** (`1 spp`) / **`49.3 ms/frame` (`20.3 FPS`)** (`2 spp` raytraced) · **489k-hair Tiger `1920×1440`:** **`836 ms/frame`** | **`25×`** (2K tiger) – **`310×–500×`** (studio) |
+| **8 GB RAM Capacity Optimizer (`scene.memory_audit` / `scene.compress`)** | Uncompressed float maps & dup meshes | Lossless Blake2b mesh instancing + smart texture compression: **`92.3 MiB → 10.5 MiB`** (`153 ms`, **`8.79×`**); **`71.72 dB`** Cycles render parity on 5.63× compression | **`5.6×–8.8×`** scene RAM reduction |
+| **Differentiable Blind Inverse Solver (`solve.differentiable`)** | Manual VLM trial-and-error | $O(1)$-step SPSA + Adam recovers 4 scrambled PBR/light params from blind PNG: **`17.41 → 35.73 dB` PSNR (`+18.32 dB`)** in **`2.26 s`** (`42` evals), native editable `.blend` | Automated gradient-guided lookdev |
+| **Native Metal Compute + GPU Gram (`albedo-metalfx serve`)** | CPU PNG `568 ms` / CPU NumPy Gram `228 ms` | ARM64 NEON + hardware 33³ OCIO LUT + ImageIO PNG: **`27.7 ms`** 2K spatial (`1.94 ms` GPU, `51.87 dB` OCIO parity); Knuth double-float GPU `solve_gram` **`11.6 ms`** (`max_err 6.3e-6`) | **`24×`** encode · **`19.6×`** GPU Gram |
+| **Elastic `XXH3-128` FastCDC Delta Sync (`albedo-sync`)** | Re-upload full `51.1 MiB` `.blend` | Chunks real 48.7 MiB tiger `.blend` at **`912 MB/s` (`56 ms`)**; incremental TCP delta sends **`35.3 KiB`** (`163 ms`, bit-exact `XXH3-128`) | **`99.93%`** (`1,449×`) smaller upload |
 
 ---
 
@@ -47,6 +52,7 @@ Albedo strictly separates its permissive control plane from the resident Blender
  │                     macOS `proc_pid_rusage` (`ri_phys_footprint`)  │
  │                     OOM shield (55% soft evict / 72% hard reject)  │
  │  • `albedo-store`   Content-addressed `XXH3-128` Merkle branch DAG │
+ │  • `albedo-sync`    FastCDC + `XXH3-128` TCP delta remote burst    │
  │  • `albedo-cli`     Unified `albedo` binary (`serve`, `mcp`, CLI)  │
  └────────────────────────────────────────────────────────────────────┘
                                   │
@@ -58,17 +64,17 @@ Albedo strictly separates its permissive control plane from the resident Blender
  │  • Declarative context-free `SceneIR` + `foreach_set` bulk ops     │
  │  • Sub-10ms X-Ray Oracles + `agent.optimize_until` inner loop      │
  │  • `<400`-token `scene.skeleton` + depsgraph `scene.impact`        │
- │  • Exact Unbiased Inverse Lighting (2-basis & 3-way cyclic smooth  │
- │    glint-rejected U-statistic with `B_0` fixed-emission split)     │
- │  • Inverse Geometry Nodes / transform Gauss-Newton solver          │
- │  • In-memory `branch` snapshot/checkout/diff/bisect + `render_roi` │
- │  • Perceptual `P0` Turbo Render (`render.turbo`): half-res Cycles  │
- │    MetalRT + 6 G-buffers -> native `albedo-metalfx serve` daemon   │
- │    (`MTLFXTemporalDenoisedScaler` + `MTLFXSpatialScaler` HDR)      │
+ │  • 8 GB RAM Optimizer (`scene.memory_audit`, `scene.compress`)     │
+ │  • Exact Unbiased Inverse Lighting + `solve.differentiable` (SPSA) │
+ │  • Persistent Metal `GPUOffScreen` EEVEE Lookdev (`render.lookdev`)│
+ │  • Perceptual `P0` Turbo & Temporal Orbits (`render.turbo`,        │
+ │    `render.sequence`): half-res Cycles MetalRT + 6 G-buffers ->    │
+ │    native `albedo-metalfx serve` (ARM64 NEON + Analytical Motion + │
+ │    33³ OCIO 3D LUT + ImageIO PNG + Metal `solve_gram`)             │
  └────────────────────────────────────────────────────────────────────┘
                                   │
          Surgical C++/Metal Patch Queue (`patches/blender-5.2/`)
-         13 independently verified patches cleanly applying to 5.2
+         18 independently verified patches cleanly applying to 5.2
 ```
 
 ---
@@ -100,14 +106,14 @@ Instead of rendering hundreds of trial lighting rigs:
 - `branch bisect` binary-searches any commit range against any `verify` oracle code (`BURIED_OBJECT`, `MESH_OVERLAP`, `FLOATING_OBJECT`, etc.) to pinpoint the exact regressing edit.
 - `render_roi` projects an object's evaluated vertices into camera NDC and renders only the padded `R_BORDER | R_CROP` pixel window at full optical resolution.
 
-### 5. Native Apple Silicon MetalFX Turbo Render Engine (`native/albedo-metalfx/` + `render.turbo`)
-For fast photoreal previews and single-frame `P0` renders on Apple Silicon:
-- Native compiled Objective-C++ (`C++20`, `-fobjc-arc`, zero external dependencies) binary `albedo-metalfx` exposes both **`MTLFXTemporalDenoisedScaler`** (macOS 26+ hardware neural ray reconstruction consuming Cycles' `Image`, `Denoising Albedo`, `Denoising Specular Albedo`, `Denoising Normal` transformed to world space, `Denoising Roughness`, NDC `Depth`, and `worldToView`/`viewToClip` camera matrices) and **`MTLFXSpatialScaler`** (HDR upscaling paired with Cycles GPU OIDN).
-- Runs in a persistent NDJSON **`albedo-metalfx serve`** mode inside the worker with bounded scaler/texture caching, collapsing MetalFX turnaround from `1.12–3.84 s` cold down to **`14.3 ms`** warm (`3.38 ms` GPU) over our zero-copy `ALBEDO01` `mmap` SHM bus, then encodes final PNG/EXR/JPEG through Blender's exact active View Transform (AgX).
-- Falls back cleanly to standard Cycles MetalRT on non-macOS or unsupported hosts.
+### 5. Native Apple Silicon MetalFX, Temporal Orbits, EEVEE Lookdev & Differentiable Optimization
+- **Native Metal Compute & MetalFX (`native/albedo-metalfx/`):** Zero-dependency Objective-C++ (`C++20`, `-fobjc-arc`, ARM64 NEON SIMD + zero-copy `mmap` output) exposing `MTLFXTemporalDenoisedScaler` (persistent `session_id` history + GPU analytical camera motion vectors from depth), `MTLFXSpatialScaler` HDR, hardware-sampled `33×33×33` `PyOpenColorIO` 3D LUT tonemapping (`51.87 dB` exact Blender OCIO parity for any view transform/look/exposure) + native Apple `ImageIO` PNG/JPEG (`23.9 ms` at 2K vs `568 ms` CPU), and Knuth double-float GPU `solve_gram` (`19.6×` GPU speedup).
+- **Temporal Orbits & Sub-50ms EEVEE Lookdev (`render.sequence`, `render.lookdev`):** `render.sequence` runs warm-history `16 → 4 spp` temporal MetalFX orbits (`14.8 s` for 8× 2K 489k-hair tiger frames; `125 ms/frame` studio); `render.lookdev` keeps a persistent Metal `GPUOffScreen` EEVEE-Next context warm for `30–49 ms/frame` (`20–33 FPS`) multi-angle studio bursts and `25×` faster 2K tiger turnarounds.
+- **8 GB RAM Capacity & Differentiable Inverse Solving (`scene.compress`, `solve.differentiable`):** Lossless Blake2b mesh deduplication + smart texture downscaling/compaction (`5.6×–8.8×` scene RAM reduction) and $O(1)$-step SPSA + Adam inverse solving of native editable `.blend` PBR/light/pose/GN parameters directly from blind target images (`17.4 → 35.7 dB` PSNR in `2.26 s`).
+- **Elastic `XXH3-128` Delta Remote-GPU Sync (`crates/albedo-sync/`):** FastCDC rolling content-defined chunking + verified `XXH3-128` TCP burst client/server cutting `.blend` re-uploads by **`99.93%`** (`35.3 KiB` for a 48.7 MiB edited tiger scene).
 
 ### 6. Surgical Blender 5.2 C++/Metal Patch Queue (`patches/blender-5.2/`)
-Thirteen minimal, upstream-ready patches verified individually, combined, sequentially, and in reverse via `git apply --check` against `blender-v5.2-release` (`7ff2de0b`):
+Eighteen minimal, upstream-ready patches verified individually, combined, sequentially, and in reverse via `git apply --check` against `blender-v5.2-release` (`7ff2de0b`):
 
 | Patch | Target in Blender 5.2 | Summary | Class |
 |---|---|---|---|
@@ -124,6 +130,11 @@ Thirteen minimal, upstream-ready patches verified individually, combined, sequen
 | `0011` | `animrig/intern/fcurve.cc` | Geometric capacity growth (`MEM_allocN_len`) for `FCurve::bezt` keyframe edits ($O(N^2) \to O(N)$) with unchanged `.blend` DNA layout | `E0` anim speedup |
 | `0012` | `cycles/blender/sync.cpp` | Opt-in `CYCLES_ALBEDO_DYNAMIC_BVH=1` enables `BVH_TYPE_DYNAMIC` for persistent offline renders, unlocking Patch `0007` MetalRT hair refits in background workers | `E0` refit unlock |
 | `0013` | `integrator/state_flow.h` | Metal SIMD-group (`simd_ballot`/`simd_sum`) aggregated `queue_counter` atomics across main/shadow/sorted paths (up to `32×` fewer global atomics) | `E0` GPU speedup |
+| `0014` | `device/metal/device_impl.mm`, `device/memory.h` | Opt-in Apple Silicon Unified Memory zero-copy (`newBufferWithBytesNoCopy`) with page-aligned mappings and shared GPU lifetime ownership | `E0` zero-copy RAM |
+| `0015` | `device/metal/queue.mm` | Direct Metal event waits eliminating semaphore relay and redundant mid-batch sync bubbles while preserving readback fences | `E0` GPU dispatch |
+| `0016` | `blender/session.cpp`, `integrator/pass_accessor.cpp` | Opt-in `CYCLES_ALBEDO_SHM_OUT` atomic `mmap` `ALBEDO01` Combined pass export directly from Cycles C++ (zero EXR/Python roundtrip) | `E0` zero-copy I/O |
+| `0017` | `scene/image.cpp`, `scene/image_oiio.cpp`, `scene/image_blender.cpp` | Opt-in `CYCLES_ALBEDO_HALF_FLOAT_TEXTURES=1` FP16 color/HDR texture storage halving eligible float texture VRAM on 8 GB Macs | `E0/E1` 8 GB VRAM |
+| `0018` | `cycles/blender/sync.cpp` | Opt-in `CYCLES_ALBEDO_FAST_SYNC=1` persistent camera/light incremental sync skipping full geometry/shader re-walks on camera/light edits | `E0` sync speedup |
 
 See [patches/blender-5.2/README.md](patches/blender-5.2/README.md) for per-patch math proofs, build, and validation notes.
 
@@ -179,9 +190,21 @@ This produces `target/release/albedo` and (on macOS `arm64`) `native/albedo-meta
 # Render a tightly cropped ROI around a single object (optionally emitting zero-copy SHM frame)
 ./target/release/albedo roi --session hero --object Eye_L --pad 1.8 --samples 48 --shm-out --out eye_roi.png
 
-# Perceptual P0 Turbo render (half-res Cycles MetalRT + Apple Silicon MetalFX upscaling/ray reconstruction)
-./target/release/albedo turbo --session hero --res 1920x1440 --samples 16 --scale 0.5 --mode spatial --out hero_turbo.png
-./target/release/albedo turbo --session hero --res 1920x1440 --samples 16 --scale 0.5 --mode denoised --out hero_denoised.png
+# Perceptual P0 Turbo render (half-res Cycles MetalRT + Apple Silicon MetalFX + 33³ OCIO LUT)
+./target/release/albedo turbo --session hero --res 1920x1440 --samples 16 --scale 0.5 --mode denoised --color-pipeline fast_agx --out hero_turbo.png
+
+# Temporal MetalFX path-traced orbit sequence (16 spp warmup -> 4 spp analytical motion)
+./target/release/albedo sequence --session hero --res 1920x1440 --frames 8 --orbit-deg 45 --out-dir ./orbit_2k
+
+# Sub-50ms EEVEE-Next Metal multi-angle lookdev burst
+./target/release/albedo lookdev --session hero --res 1280x960 --samples 4 --angles 0,60,120,180,240,300 --out-dir ./lookdev
+
+# 8 GB RAM audit & lossless mesh dedup / texture compression
+./target/release/albedo memory audit --session hero
+./target/release/albedo memory compress --session hero --max-tex-res 1024
+
+# Differentiable blind-target inverse PBR/light/pose/GN optimization
+./target/release/albedo solve-diff --session hero --target-image target.png --params-json @params.json --apply
 
 # Snapshot, diff, checkout, or bisect scene history
 ./target/release/albedo branch snapshot --session hero --label "before-tweaks"
@@ -192,7 +215,7 @@ This produces `target/release/albedo` and (on macOS `arm64`) `native/albedo-meta
 ```
 
 ### Connect via MCP (`2024-11-05` stdio)
-Albedo exposes all **22** typed tools (`albedo_status`, `albedo_session_open`, `albedo_session_close`, `albedo_inspect`, `albedo_skeleton`, `albedo_impact`, `albedo_apply_ir`, `albedo_verify`, `albedo_optimize_until`, `albedo_solve_lighting`, `albedo_solve_constraints`, `albedo_render_roi`, `albedo_render`, `albedo_render_turbo`, `albedo_branch_snapshot`, `albedo_branch_checkout`, `albedo_branch_diff`, `albedo_branch_bisect`, `albedo_lease_acquire`, `albedo_lease_release`, `albedo_lease_list`, `albedo_export`) over standard MCP stdio, with optional `--auto-start`:
+Albedo exposes all **27** typed tools (`albedo_status`, `albedo_session_open`, `albedo_session_close`, `albedo_inspect`, `albedo_skeleton`, `albedo_impact`, `albedo_memory_audit`, `albedo_scene_compress`, `albedo_apply_ir`, `albedo_verify`, `albedo_optimize_until`, `albedo_solve_lighting`, `albedo_solve_constraints`, `albedo_solve_differentiable`, `albedo_render_roi`, `albedo_render`, `albedo_render_turbo`, `albedo_render_sequence`, `albedo_render_lookdev`, `albedo_branch_snapshot`, `albedo_branch_checkout`, `albedo_branch_diff`, `albedo_branch_bisect`, `albedo_lease_acquire`, `albedo_lease_release`, `albedo_lease_list`, `albedo_export`) over standard MCP stdio, with optional `--auto-start`:
 
 ```json
 {
@@ -213,11 +236,11 @@ Run all static, Rust unit/integration, Python bytecode, and Blender 5.2 patch-ap
 
 ```sh
 ./scripts/check.sh
-# With a local Blender 5.2 checkout to dry-run all 13 C++/Metal patches:
+# With a local Blender 5.2 checkout to dry-run all 18 C++/Metal patches:
 BLENDER_SRC=/path/to/blender-5.2 ./scripts/check.sh
 ```
 
-Run the live adversarial, multi-agent M3, inverse-lighting, and MetalFX Turbo suites against a disposable daemon (see [tests/README.md](tests/README.md)):
+Run the live adversarial, multi-agent M3, inverse-lighting, MetalFX Turbo, and M4 Roofline suites against a disposable daemon (see [tests/README.md](tests/README.md)):
 
 ```sh
 ./target/release/albedo serve --socket /tmp/albedo-check.sock
@@ -226,9 +249,10 @@ python3 tests/test_m2_features.py --socket /tmp/albedo-check.sock --tiger /path/
 python3 tests/bench_multi_agent_m3.py --socket /tmp/albedo-check.sock
 python3 tests/test_inverse_light_live.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend
 python3 tests/test_m3_turbo_render.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend --res 1920x1440
+python3 tests/test_m4_roofline.py --socket /tmp/albedo-check.sock --tiger /path/to/panthera_tigris.blend --res 1920x1440
 ```
 
-### Building Patched Blender 5.2 (`0001`–`0013`)
+### Building Patched Blender 5.2 (`0001`–`0018`)
 Compile patched Blender 5.2 locally (macOS Apple Silicon or Linux) or via GitHub Actions (`.github/workflows/build-patched-blender.yml` on `macos-15`), then run the stock-vs-patched A/B fidelity & speedup benchmark:
 
 ```sh
@@ -251,12 +275,13 @@ python3 scripts/bench-ab-blender.py \
 
 - `crates/albedo-proto` — NDJSON JSON-RPC 2.0 wire types, framing, and Unix socket client
 - `crates/albedo-store` — Content-addressed `XXH3-128` blob & Merkle commit DAG store
+- `crates/albedo-sync` — FastCDC + `XXH3-128` delta chunking & async TCP remote-GPU burst engine
 - `crates/albedo-arbiter` — Multi-tenant daemon supervisor and macOS Unified Memory OOM shield
-- `crates/albedo-cli` — Unified CLI + MCP `2024-11-05` stdio server (`albedo`)
-- `native/albedo-metalfx` — Native Apple Silicon MetalFX engine (`MTLFXTemporalDenoisedScaler` + `MTLFXSpatialScaler` HDR + persistent `serve` mode)
-- `worker/albedo_worker` — Resident Blender 5.2 MetalRT worker (oracles, inverse lighting, inverse GN, SceneIR, branching, ROI/export, `render.turbo`)
-- `patches/blender-5.2` — Thirteen verified surgical C++/Metal patches (`0001`–`0013`) for `blender-v5.2-release`
-- `tests` — Live adversarial oracle suite, 4-agent M3 concurrency benchmark, inverse-lighting validation, and MetalFX Turbo render benchmark
+- `crates/albedo-cli` — Unified CLI + MCP `2024-11-05` stdio server (`albedo`, 27 typed tools)
+- `native/albedo-metalfx` — Native Apple Silicon Metal Compute & MetalFX engine (ARM64 NEON, GPU analytical motion, 33³ OCIO LUT + ImageIO PNG, persistent `serve` cache, Knuth double-float GPU `solve_gram`)
+- `worker/albedo_worker` — Resident Blender 5.2 MetalRT worker (oracles, inverse lighting, inverse GN, differentiable SPSA solver, 8 GB RAM optimizer, EEVEE lookdev, temporal MetalFX orbits, SceneIR, branching, ROI/export)
+- `patches/blender-5.2` — Eighteen verified surgical C++/Metal patches (`0001`–`0018`) for `blender-v5.2-release`
+- `tests` — Live adversarial oracle suite, 4-agent M3 concurrency benchmark, inverse-lighting, MetalFX Turbo, and M4 Roofline benchmark suites
 - `SPEC.md` / `PROTOCOL.md` / `LEDGER.md` — Architecture spec, wire protocol reference, and engineering ledger
 
 ---

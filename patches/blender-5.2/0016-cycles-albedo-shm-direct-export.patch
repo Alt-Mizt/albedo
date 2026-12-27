@@ -1,0 +1,149 @@
+Subject: [PATCH] Cycles: Read final Combined directly into an ALBEDO01 mapping
+
+E0. On little-endian macOS and Linux, a nonempty CYCLES_ALBEDO_SHM_OUT
+names a file. For a full, successful RGBA Combined pass the normal pass
+accessor writes at offset 32 in a private temporary file. Copy to the
+RenderResult as usual and publish with same-directory rename. No extra
+frame vector, encoder or Python round trip. Reassembled tiled renders
+qualify, individual tiles, previews and bake passes do not. On setup or
+publication failure discard the temporary file and run the stock path.
+
+diff --git a/intern/cycles/blender/output_driver.cpp b/intern/cycles/blender/output_driver.cpp
+index e86deddebb05..3f1b1f0d3412 100644
+--- a/intern/cycles/blender/output_driver.cpp
++++ b/intern/cycles/blender/output_driver.cpp
+@@ -4,6 +4,22 @@
+ 
+ #include "blender/output_driver.h"
+ 
++#if defined(__APPLE__) || defined(__linux__)
++#  include <bit>
++#  include <cstdint>
++#  include <cstdio>
++#  include <cstdlib>
++#  include <cstring>
++#  include <fcntl.h>
++#  include <limits>
++#  include <string>
++#  include <sys/mman.h>
++#  include <unistd.h>
++
++#  include "util/log.h"
++#  include "util/scoped_defer.h"
++#endif
++
+ #include "BLI_listbase.h"
+ #include "IMB_imbuf_types.hh"
+ #include "RE_engine.h"
+@@ -74,6 +90,77 @@ bool BlenderOutputDriver::update_render_tile(const Tile &tile)
+   return false;
+ }
+ 
++#if defined(__APPLE__) || defined(__linux__)
++/* Use the file payload itself as the pass accessor destination. The only full-frame
++ * copy here is the existing one into Blender's RenderResult. */
++static bool write_albedo_frame(const char *path, const OutputDriver::Tile &tile, float *rect)
++{
++  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
++  const int w = tile.size.x;
++  const int h = tile.size.y;
++  if (std::endian::native != std::endian::little || w <= 0 || h <= 0 || w > 65536 || h > 65536) {
++    return false;
++  }
++
++  const uint64_t bytes = uint64_t(w) * h * 4 * sizeof(float);
++  if (bytes > (uint64_t(2) << 30)) {
++    return false;
++  }
++  constexpr size_t header_size = 32;
++  const size_t length = header_size + bytes;
++  std::string tmp = std::string(path) + ".XXXXXX";
++  int fd = mkstemp(tmp.data());
++  if (fd == -1) {
++    return false;
++  }
++  bool published = false;
++  SCOPED_DEFER({
++    if (fd != -1) {
++      close(fd);
++    }
++    if (!published) {
++      unlink(tmp.c_str());
++    }
++  });
++
++  /* Reserve space before dirtying mapped pages, including on a nearly full volume. */
++#  ifdef __APPLE__
++  fstore_t store{};
++  store.fst_flags = F_ALLOCATEALL;
++  store.fst_posmode = F_PEOFPOSMODE;
++  store.fst_length = length;
++  if (fcntl(fd, F_PREALLOCATE, &store) == -1 || ftruncate(fd, length) != 0) {
++    return false;
++  }
++#  else
++  if (posix_fallocate(fd, 0, length) != 0) {
++    return false;
++  }
++#  endif
++
++  void *mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (mapping == MAP_FAILED) {
++    return false;
++  }
++  auto *header = static_cast<unsigned char *>(mapping);
++  const uint32_t fields[] = {uint32_t(w), uint32_t(h), 4, 1};
++  std::memcpy(header, "ALBEDO01", 8);
++  std::memcpy(header + 8, fields, sizeof(fields));
++  std::memcpy(header + 24, &bytes, sizeof(bytes));
++
++  float *rgba = reinterpret_cast<float *>(header + header_size);
++  const bool valid = tile.get_pass_pixels("Combined", 4, rgba);
++  if (valid && rect) {
++    std::memcpy(rect, rgba, bytes);
++  }
++  const bool unmapped = munmap(mapping, length) == 0;
++  const bool closed = close(fd) == 0;
++  fd = -1;
++  published = valid && unmapped && closed && std::rename(tmp.c_str(), path) == 0;
++  return published;
++}
++#endif
++
+ void BlenderOutputDriver::write_render_tile(const Tile &tile)
+ {
+   RE_engine_tile_highlight_clear_all(&b_engine_);
+@@ -99,10 +186,32 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
+ 
+   blender::RenderLayer *b_rlay = static_cast<blender::RenderLayer *>(b_rr->layers.first);
+ 
+-  vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
++  vector<float> pixels;
++#if defined(__APPLE__) || defined(__linux__)
++  const char *out = std::getenv("CYCLES_ALBEDO_SHM_OUT");
++  const bool export_frame = out && *out && !b_engine_.bake.targets &&
++                            !(b_engine_.flag & blender::RE_ENGINE_PREVIEW) &&
++                            tile.offset.x == 0 && tile.offset.y == 0 && tile.size == tile.full_size;
++#endif
+ 
+   /* Copy each pass. */
+   for (blender::RenderPass &b_pass : b_rlay->passes) {
++#if defined(__APPLE__) || defined(__linux__)
++    if (export_frame && b_pass.channels == 4 && std::strcmp(b_pass.name, "Combined") == 0 &&
++        b_pass.rectx == tile.size.x && b_pass.recty == tile.size.y)
++    {
++      float *rect = (b_pass.ibuf && b_pass.ibuf->float_data()) ?
++                        b_pass.ibuf->float_data_for_write() :
++                        nullptr;
++      if (write_albedo_frame(out, tile, rect)) {
++        continue;
++      }
++      LOG_WARNING << "Could not publish Combined pass to " << out;
++    }
++#endif
++    if (pixels.empty()) {
++      pixels.resize(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
++    }
+     if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
+       memset(pixels.data(), 0, pixels.size() * sizeof(float));
+     }

@@ -50,12 +50,21 @@ pub enum Commands {
     /// Run the unbiased two-basis linear light-group inverse lighting solver.
     #[command(name = "solve-light")]
     SolveLight(SolveLightArgs),
+    /// Solve visual parameters against a target image via differentiable rendering (`solve.differentiable`).
+    #[command(name = "solve-diff")]
+    SolveDiff(SolveDiffArgs),
     /// Render a tightly cropped region-of-interest around a target object.
     Roi(RoiArgs),
     /// Render a frame using persistent Cycles MetalRT or EEVEE.
     Render(RenderArgs),
     /// Render a frame via half-res Cycles MetalRT + Apple Silicon MetalFX upscaling (`render.turbo`).
     Turbo(RenderTurboArgs),
+    /// Render a multi-frame temporal MetalFX orbit sequence (`render.sequence`).
+    Sequence(RenderSequenceArgs),
+    /// Render a fast EEVEE Next Metal lookdev frame or multi-angle turntable (`render.lookdev`).
+    Lookdev(RenderLookdevArgs),
+    /// Audit scene datablock memory or reclaim memory via compression (`scene.memory_audit`, `scene.compress`).
+    Memory(MemoryArgs),
     /// Scene branch snapshot, checkout, diff, bisect, and store listing commands.
     Branch(BranchArgs),
     /// Export the active session scene to GLB, USDZ, or .blend.
@@ -395,6 +404,43 @@ impl TurboMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorPipeline {
+    #[value(name = "blender_exact", alias = "blender-exact")]
+    BlenderExact,
+    #[value(name = "fast_agx", alias = "fast-agx")]
+    FastAgx,
+}
+
+impl ColorPipeline {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::BlenderExact => "blender_exact",
+            Self::FastAgx => "fast_agx",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SolveDiffMode {
+    #[value(name = "eevee")]
+    Eevee,
+    #[value(name = "cycles")]
+    Cycles,
+    #[value(name = "hybrid")]
+    Hybrid,
+}
+
+impl SolveDiffMode {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Eevee => "eevee",
+            Self::Cycles => "cycles",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RenderArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
@@ -461,9 +507,206 @@ pub struct RenderTurboArgs {
     #[arg(long, value_enum)]
     pub curve_shape: Option<CurveShape>,
 
+    /// Color management pipeline (`blender_exact` or `fast_agx`).
+    #[arg(long, value_enum)]
+    pub color_pipeline: Option<ColorPipeline>,
+
+    /// Retain persistent MetalFX temporal denoiser history across consecutive `turbo` frames (`session_history=true, reset_history=false`).
+    #[arg(long)]
+    pub keep_history: bool,
+
+    /// Reset persistent MetalFX temporal denoiser history before rendering this frame.
+    #[arg(long)]
+    pub reset_history: bool,
+
     /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
     #[arg(long)]
     pub shm_out: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderSequenceArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Destination directory for rendered sequence frames.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: PathBuf,
+
+    /// Target output resolution (`WxH`, default `1280x960`).
+    #[arg(long, default_value = "1280x960", value_parser = parse_resolution)]
+    pub res: [u32; 2],
+
+    /// Number of frames in the orbit sequence (default `8`).
+    #[arg(long, default_value_t = 8)]
+    pub frames: u32,
+
+    /// Total camera orbit angle in degrees across the sequence (default `45.0`).
+    #[arg(
+        long,
+        default_value_t = 45.0,
+        value_parser = parse_finite_f64,
+        allow_hyphen_values = true
+    )]
+    pub orbit_deg: f64,
+
+    /// Path tracing samples for the initial temporal warmup frame (default `16`).
+    #[arg(long, default_value_t = 16)]
+    pub warmup_samples: u32,
+
+    /// Path tracing samples per subsequent temporally accumulated frame (default `4`).
+    #[arg(long, default_value_t = 4)]
+    pub samples: u32,
+
+    /// Internal render scale factor before MetalFX upscaling (default `0.5`).
+    #[arg(long, default_value_t = 0.5, value_parser = parse_finite_f64)]
+    pub scale: f64,
+
+    /// MetalFX upscaling/denoising mode (`auto`, `denoised`, or `spatial`; default `denoised`).
+    #[arg(long, value_enum, default_value = "denoised")]
+    pub mode: TurboMode,
+
+    /// Color management pipeline (`blender_exact` or `fast_agx`; default `fast_agx`).
+    #[arg(long, value_enum, default_value = "fast_agx")]
+    pub color_pipeline: ColorPipeline,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub curve_shape: Option<CurveShape>,
+
+    /// Also emit zero-copy `ALBEDO01` binary shared-memory frames alongside image files.
+    #[arg(long)]
+    pub shm_out: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("lookdev_output")
+        .required(true)
+        .multiple(false)
+        .args(["out", "out_dir"])
+))]
+pub struct RenderLookdevArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Output image path for a single lookdev frame.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Output directory for multi-angle lookdev turntable renders.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Target output resolution (`WxH`, default `1280x960`).
+    #[arg(long, default_value = "1280x960", value_parser = parse_resolution)]
+    pub res: [u32; 2],
+
+    /// EEVEE Next temporal/MSAA samples (default `8`).
+    #[arg(long, default_value_t = 8)]
+    pub samples: u32,
+
+    /// Comma-separated turntable yaw angles in degrees (e.g. `0,60,120,180,240,300`).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_parser = parse_finite_f64,
+        allow_hyphen_values = true
+    )]
+    pub angles: Option<Vec<f64>>,
+
+    /// Internal render scale factor (default `1.0`).
+    #[arg(long, default_value_t = 1.0, value_parser = parse_finite_f64)]
+    pub scale: f64,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Also emit zero-copy `ALBEDO01` binary shared-memory frames alongside image files.
+    #[arg(long)]
+    pub shm_out: bool,
+
+    /// Disable EEVEE Next screen-space raytracing for maximum lookdev speed.
+    #[arg(long)]
+    pub no_raytracing: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryArgs {
+    #[command(subcommand)]
+    pub action: MemoryCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    /// Inspect detailed scene datablock memory breakdown (`scene.memory_audit`).
+    Audit {
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+    },
+    /// Reclaim scene memory via mesh deduplication, texture downscaling, and orphan purging (`scene.compress`).
+    Compress {
+        #[arg(long, default_value = DEFAULT_SESSION)]
+        session: String,
+        /// Optional agent identifier for exclusive-session collaborative lease enforcement.
+        #[arg(long, alias = "agent")]
+        agent_id: Option<String>,
+        /// Maximum texture resolution in pixels (larger images are downscaled in place).
+        #[arg(long)]
+        max_tex_res: Option<u32>,
+        /// Disable mesh datablock deduplication.
+        #[arg(long)]
+        no_dedup_meshes: bool,
+        /// Disable purging unreferenced orphan datablocks.
+        #[arg(long)]
+        no_purge_orphans: bool,
+        /// Optional Cycles curve/hair primitive shape override (`RIBBONS` or `THICK`).
+        #[arg(long, value_enum)]
+        curve_shape: Option<CurveShape>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SolveDiffArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Optional agent identifier for collaborative lease enforcement when `--apply` is enabled.
+    #[arg(long, alias = "agent")]
+    pub agent_id: Option<String>,
+
+    /// Target reference image path to optimize against.
+    #[arg(long, value_name = "PATH")]
+    pub target_image: PathBuf,
+
+    /// JSON array/spec of tunable scene parameters or `@path/to/params.json` file.
+    #[arg(long, value_name = "JSON_OR_@FILE")]
+    pub params_json: String,
+
+    /// Maximum optimization steps (default `24`).
+    #[arg(long, default_value_t = 24)]
+    pub max_steps: u32,
+
+    /// Optimization render resolution (`WxH`, default `160x120`).
+    #[arg(long, default_value = "160x120", value_parser = parse_resolution)]
+    pub res: [u32; 2],
+
+    /// Differentiable solver render backend (`eevee`, `cycles`, or `hybrid`; default `eevee`).
+    #[arg(long, value_enum, default_value = "eevee")]
+    pub mode: SolveDiffMode,
+
+    /// Apply the solved parameter values directly to the live scene.
+    #[arg(long)]
+    pub apply: bool,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Optional deterministic RNG seed for gradient estimation.
+    #[arg(long)]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -957,6 +1200,9 @@ mod tests {
                 assert_eq!(args.jitter_frames, 1);
                 assert!(args.camera.is_none());
                 assert!(args.curve_shape.is_none());
+                assert!(args.color_pipeline.is_none());
+                assert!(!args.keep_history);
+                assert!(!args.reset_history);
                 assert!(!args.shm_out);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -983,6 +1229,9 @@ mod tests {
             "MainCam",
             "--curve-shape",
             "THICK",
+            "--color-pipeline",
+            "fast_agx",
+            "--keep-history",
             "--shm-out",
         ])
         .expect("parse turbo full");
@@ -998,24 +1247,276 @@ mod tests {
                 assert_eq!(args.jitter_frames, 4);
                 assert_eq!(args.camera.as_deref(), Some("MainCam"));
                 assert_eq!(args.curve_shape, Some(CurveShape::Thick));
+                assert_eq!(args.color_pipeline, Some(ColorPipeline::FastAgx));
+                assert!(args.keep_history);
+                assert!(!args.reset_history);
                 assert!(args.shm_out);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let turbo_spatial = Cli::try_parse_from([
+        let turbo_reset = Cli::try_parse_from([
             "albedo",
             "turbo",
             "--out",
             "spatial.png",
             "--mode",
             "spatial",
+            "--color-pipeline",
+            "blender_exact",
+            "--reset-history",
         ])
-        .expect("parse turbo spatial");
-        match turbo_spatial.command {
+        .expect("parse turbo spatial + reset history");
+        match turbo_reset.command {
             Commands::Turbo(args) => {
                 assert_eq!(args.mode, TurboMode::Spatial);
                 assert_eq!(args.mode.as_protocol_str(), "spatial");
+                assert_eq!(args.color_pipeline, Some(ColorPipeline::BlenderExact));
+                assert!(!args.keep_history);
+                assert!(args.reset_history);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_milestone4_subcommands() {
+        // 1) albedo sequence (defaults and full flags)
+        let seq_def = Cli::try_parse_from(["albedo", "sequence", "--out-dir", "seq_out"])
+            .expect("parse sequence defaults");
+        match seq_def.command {
+            Commands::Sequence(args) => {
+                assert_eq!(args.session, DEFAULT_SESSION);
+                assert_eq!(args.out_dir, PathBuf::from("seq_out"));
+                assert_eq!(args.res, [1280, 960]);
+                assert_eq!(args.frames, 8);
+                assert_eq!(args.orbit_deg, 45.0);
+                assert_eq!(args.warmup_samples, 16);
+                assert_eq!(args.samples, 4);
+                assert_eq!(args.scale, 0.5);
+                assert_eq!(args.mode, TurboMode::Denoised);
+                assert_eq!(args.color_pipeline, ColorPipeline::FastAgx);
+                assert!(args.camera.is_none());
+                assert!(!args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let seq_full = Cli::try_parse_from([
+            "albedo",
+            "sequence",
+            "--session",
+            "orbit",
+            "--out-dir",
+            "/tmp/seq",
+            "--res",
+            "1920x1080",
+            "--frames",
+            "16",
+            "--orbit-deg",
+            "-90.0",
+            "--warmup-samples",
+            "32",
+            "--samples",
+            "6",
+            "--scale",
+            "0.67",
+            "--mode",
+            "auto",
+            "--color-pipeline",
+            "blender_exact",
+            "--camera",
+            "HeroCam",
+            "--shm-out",
+        ])
+        .expect("parse sequence full");
+        match seq_full.command {
+            Commands::Sequence(args) => {
+                assert_eq!(args.session, "orbit");
+                assert_eq!(args.res, [1920, 1080]);
+                assert_eq!(args.frames, 16);
+                assert_eq!(args.orbit_deg, -90.0);
+                assert_eq!(args.warmup_samples, 32);
+                assert_eq!(args.samples, 6);
+                assert_eq!(args.scale, 0.67);
+                assert_eq!(args.mode, TurboMode::Auto);
+                assert_eq!(args.color_pipeline, ColorPipeline::BlenderExact);
+                assert_eq!(args.camera.as_deref(), Some("HeroCam"));
+                assert!(args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 2) albedo lookdev (single frame, multi-angle turntable, and output-group validation)
+        let look_single = Cli::try_parse_from(["albedo", "lookdev", "--out", "look.png"])
+            .expect("parse lookdev single");
+        match look_single.command {
+            Commands::Lookdev(args) => {
+                assert_eq!(args.session, DEFAULT_SESSION);
+                assert_eq!(args.out, Some(PathBuf::from("look.png")));
+                assert!(args.out_dir.is_none());
+                assert_eq!(args.res, [1280, 960]);
+                assert_eq!(args.samples, 8);
+                assert_eq!(args.scale, 1.0);
+                assert!(args.angles.is_none());
+                assert!(!args.no_raytracing);
+                assert!(!args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let look_turn = Cli::try_parse_from([
+            "albedo",
+            "lookdev",
+            "--session",
+            "turntable",
+            "--out-dir",
+            "turns",
+            "--angles",
+            "0,60,120,180,240,300",
+            "--samples",
+            "12",
+            "--scale",
+            "0.75",
+            "--camera",
+            "MainCam",
+            "--no-raytracing",
+            "--shm-out",
+        ])
+        .expect("parse lookdev turntable");
+        match look_turn.command {
+            Commands::Lookdev(args) => {
+                assert_eq!(args.session, "turntable");
+                assert!(args.out.is_none());
+                assert_eq!(args.out_dir, Some(PathBuf::from("turns")));
+                assert_eq!(
+                    args.angles,
+                    Some(vec![0.0, 60.0, 120.0, 180.0, 240.0, 300.0])
+                );
+                assert_eq!(args.samples, 12);
+                assert_eq!(args.scale, 0.75);
+                assert_eq!(args.camera.as_deref(), Some("MainCam"));
+                assert!(args.no_raytracing);
+                assert!(args.shm_out);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["albedo", "lookdev"]).is_err());
+        assert!(
+            Cli::try_parse_from(["albedo", "lookdev", "--out", "a.png", "--out-dir", "dir"])
+                .is_err()
+        );
+
+        // 3) albedo memory audit & compress
+        let audit = Cli::try_parse_from(["albedo", "memory", "audit", "--session", "heavy"])
+            .expect("parse memory audit");
+        match audit.command {
+            Commands::Memory(MemoryArgs {
+                action: MemoryCommand::Audit { session },
+            }) => assert_eq!(session, "heavy"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let compress = Cli::try_parse_from([
+            "albedo",
+            "memory",
+            "compress",
+            "--session",
+            "heavy",
+            "--agent-id",
+            "agent_mem",
+            "--max-tex-res",
+            "2048",
+            "--no-dedup-meshes",
+            "--no-purge-orphans",
+            "--curve-shape",
+            "RIBBONS",
+        ])
+        .expect("parse memory compress");
+        match compress.command {
+            Commands::Memory(MemoryArgs {
+                action:
+                    MemoryCommand::Compress {
+                        session,
+                        agent_id,
+                        max_tex_res,
+                        no_dedup_meshes,
+                        no_purge_orphans,
+                        curve_shape,
+                    },
+            }) => {
+                assert_eq!(session, "heavy");
+                assert_eq!(agent_id.as_deref(), Some("agent_mem"));
+                assert_eq!(max_tex_res, Some(2048));
+                assert!(no_dedup_meshes);
+                assert!(no_purge_orphans);
+                assert_eq!(curve_shape, Some(CurveShape::Ribbons));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 4) albedo solve-diff
+        let sdiff_def = Cli::try_parse_from([
+            "albedo",
+            "solve-diff",
+            "--target-image",
+            "target.png",
+            "--params-json",
+            "@params.json",
+        ])
+        .expect("parse solve-diff defaults");
+        match sdiff_def.command {
+            Commands::SolveDiff(args) => {
+                assert_eq!(args.session, DEFAULT_SESSION);
+                assert_eq!(args.target_image, PathBuf::from("target.png"));
+                assert_eq!(args.params_json, "@params.json");
+                assert_eq!(args.max_steps, 24);
+                assert_eq!(args.res, [160, 120]);
+                assert_eq!(args.mode, SolveDiffMode::Eevee);
+                assert!(!args.apply);
+                assert!(args.camera.is_none());
+                assert!(args.seed.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sdiff_full = Cli::try_parse_from([
+            "albedo",
+            "solve-diff",
+            "--session",
+            "inv",
+            "--agent-id",
+            "agent_inv",
+            "--target-image",
+            "ref.exr",
+            "--params-json",
+            r#"[{"kind":"light_energy","target":"Key"}]"#,
+            "--max-steps",
+            "40",
+            "--res",
+            "320x240",
+            "--mode",
+            "hybrid",
+            "--apply",
+            "--camera",
+            "HeroCam",
+            "--seed",
+            "7",
+        ])
+        .expect("parse solve-diff full");
+        match sdiff_full.command {
+            Commands::SolveDiff(args) => {
+                assert_eq!(args.session, "inv");
+                assert_eq!(args.agent_id.as_deref(), Some("agent_inv"));
+                assert_eq!(args.target_image, PathBuf::from("ref.exr"));
+                assert_eq!(args.max_steps, 40);
+                assert_eq!(args.res, [320, 240]);
+                assert_eq!(args.mode, SolveDiffMode::Hybrid);
+                assert_eq!(args.mode.as_protocol_str(), "hybrid");
+                assert!(args.apply);
+                assert_eq!(args.camera.as_deref(), Some("HeroCam"));
+                assert_eq!(args.seed, Some(7));
             }
             other => panic!("unexpected command: {other:?}"),
         }

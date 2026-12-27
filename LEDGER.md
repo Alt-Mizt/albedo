@@ -1,9 +1,9 @@
 # Albedo — Engineering Ledger
 
 ## Current Status
-**Milestone 3: COMPLETE (Verified live on Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS + macOS 27.0.1 MetalFX).**
+**Milestone 4: COMPLETE (Verified live on Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS + macOS 27.0.1 MetalFX + PyOpenColorIO 2.5.0).**
 
-Delivered native Apple Silicon MetalFX Turbo Render Engine (`native/albedo-metalfx/albedo_metalfx.mm` with `MTLFXTemporalDenoisedScaler` 6-G-buffer neural ray reconstruction, `MTLFXSpatialScaler` HDR, and persistent `serve` pipeline cache), `render.turbo` worker + Rust control plane + `albedo turbo` CLI + **22** typed MCP tools (`albedo_render_turbo`), and Wave-2 deep C++/Metal Blender 5.2 patches (`0009`–`0013`) bringing the verified upstream patch queue to **13/13** clean patches (`0001`–`0013`).
+Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU analytical motion + hardware `33×33×33` `PyOpenColorIO` 3D LUT + ImageIO PNG + Knuth double-float GPU `solve_gram` in `albedo-metalfx`, temporal path-traced orbits (`render.sequence`), persistent Metal `GPUOffScreen` EEVEE-Next lookdev (`render.lookdev`), 8 GB RAM capacity optimizer (`scene.memory_audit` / `scene.compress`), $O(1)$-step differentiable blind-target inverse solver (`solve.differentiable`), FastCDC + `XXH3-128` TCP remote-GPU delta sync (`crates/albedo-sync`), **27** typed MCP tools (`55/55` Rust tests across 5 crates), and Wave-3 deep C++/Metal Blender 5.2 core patches (`0014`–`0018`) bringing the verified upstream patch queue to **18/18** (`0001`–`0018`). All 10 adversarial P1 review findings triaged and fixed prior to final verification.
 
 ## Standing Rules
 - Every number reported must come from a live measured run on real hardware.
@@ -24,6 +24,14 @@ Delivered native Apple Silicon MetalFX Turbo Render Engine (`native/albedo-metal
 | **M3-B: Worker `render.turbo` (6 G-Buffers + AgX)** | `worker/albedo_worker/{turbo_render.py,server.py}` | `done` | Verified world-space normal transform (`1.23e-7` med err), Metal `[0,1]` NDC depth, Halton jitter, persistent `albedo-metalfx serve`, exact AgX encode, 0 leaks |
 | **M3-C: Rust `render.turbo` & MCP Tool #22** | `crates/*` (`METHOD_RENDER_TURBO`, `albedo turbo`, `discover_metalfx_bin`, `albedo_render_turbo`), `PROTOCOL.md` | `done` | **`42/42`** Rust tests pass, `0` clippy warnings, `target/release/albedo` (`2.35 MiB`), live 22-tool MCP stdio verified |
 | **M3-D: Wave-2 C++/Metal Patches (`0009`–`0013`) & Live M3 QA** | `patches/blender-5.2/0009..0013*.patch`, `patches/blender-5.2/README.md`, `tests/test_m3_turbo_render.py` | `done` | All **`13/13`** patches pass independent, combined, sequential, and reverse checks; `0010` 200k bit-identical checks, `0011` 100k appends in 18 allocs, `0013` all `2^32` lane masks verified |
+| **M4-1: Native Metal Compute, NEON, OCIO LUT & GPU Gram** | `native/albedo-metalfx/{albedo_metalfx.mm,build.sh}` | `done` | `0` warnings, `0` `MTL_DEBUG_LAYER=1` errors; `27.7 ms` 2K spatial PNG (`1.94 ms` GPU), `51.87 dB` 33³ OCIO LUT parity, `19.6×` GPU `solve_gram` (`max_err 6.3e-6`) |
+| **M4-2: Temporal Turntable & Fast Turbo Pipeline** | `worker/albedo_worker/{turbo_render,sequence_render}.py` | `done` | Live 2K 489k-hair tiger **`1.91 s` (`11.00×`, `28.40 dB`)** single frame; 8-frame 2K orbit **`14.80 s`** (`1.50 s` steady = **`14.0×`**); studio `125 ms/frame` (`7.98 FPS`) |
+| **M4-3: Sub-50ms EEVEE-Next Metal Lookdev** | `worker/albedo_worker/lookdev_render.py` | `done` | Persistent Metal `GPUOffScreen`: `1280×960` studio **`30.6 ms/frame` (`32.7 FPS`)** / **`49.3 ms/frame` (`20.3 FPS` RT)**; 2K tiger 6-angle **`836 ms/frame` (`25.05×`)** |
+| **M4-4: 8 GB RAM Capacity & Mesh/Texture Optimizer** | `worker/albedo_worker/memory_optimizer.py` | `done` | Live **`8.79×`** (`92.3 → 10.5 MiB` in `153 ms`) & **`5.63×`** compression at **`71.72 dB`** Cycles render parity; audited 489k-hair tiger (`104.4 MiB` scene / `569.6 MiB` `ri_phys_footprint`) |
+| **M4-5: Differentiable $O(1)$-Step SPSA Inverse Solver** | `worker/albedo_worker/diff_solver.py` | `done` | Live blind-target 4-param PBR/light recovery: **`17.41 → 35.73 dB` PSNR (`+18.32 dB`)** in **`2.26 s`** (`42` evals), native editable `.blend` |
+| **M4-6: Elastic FastCDC + `XXH3-128` Delta Sync** | `crates/albedo-sync/` | `done` | `8/8` tests green, `0` warnings; chunks 48.7 MiB tiger `.blend` at **`912 MB/s` (`56 ms`)**, TCP delta **`35.3 KiB`** (**`99.93%`** savings, `163 ms`) |
+| **M4-7: Rust Control Plane, CLI & 27-Tool MCP** | `crates/albedo-{proto,arbiter,cli}/`, `PROTOCOL.md` | `done` | **`55/55`** Rust tests green across 5 crates, `0` warnings, `target/release/albedo` (`2.5 MiB`), live **27**-tool MCP verified |
+| **M4-8: Wave-3 C++/Metal Patches (`0014`–`0018`) & Roofline QA** | `patches/blender-5.2/0014..0018*.patch`, `tests/test_m4_roofline.py` | `done` | All **`18/18`** patches clean (independent, combined, sequential, reverse), C++20 syntax-checked across 12 TUs; `test_m4_roofline.py --tiger --res 1920x1440` 100% green |
 
 ## Milestone 1 Live Measured Benchmarks (Apple M3, 8 GB RAM, Blender 5.2.1 LTS)
 - **Idle daemon + resident MetalRT worker:** `1.61 MiB` Rust daemon + `122.3 MiB` Blender 5.2.1 MetalRT worker = **`123.9 MiB` (`1.51%` of 8 GB RAM)**, `p50` status RTT `0.056 ms`.
@@ -66,7 +74,29 @@ Delivered native Apple Silicon MetalFX Turbo Render Engine (`native/albedo-metal
   - All `13/13` patches pass independent, combined, sequential, and reverse `git apply --check` against `blender-v5.2-release` (`7ff2de0b`) + `./scripts/check.sh` + `./scripts/build-patched-blender.sh --dry-run`.
   - Standalone differential proofs: `0010` (`200,000` bit-identical ribbon comparisons), `0011` (`4,096` differential FCurve edits + `100,000` appends in `18` allocations across both Blender allocators), `0013` (exhaustive verification over all `4,294,967,296` 32-lane masks + `250,000` mixed/uniform groups).
 
-## Next Milestone Candidates (Milestone 4)
-1. Trigger `.github/workflows/build-patched-blender.yml` (`compile_blender=true` on `macos-15`) to compile the full 13-patch Apple Silicon Blender 5.2 binary and run `scripts/bench-ab-blender.py --strict`.
-2. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`) to `projects.blender.org`.
-3. Direct Metal/MPS GPU Gram reduction for `solve_lighting` + elastic remote GPU overflow (`XXH3-128` Merkle delta sync).
+## Milestone 4 Live Measured Results (Apple M3, 8 GB RAM, Blender 5.2.1 LTS + MetalFX + PyOpenColorIO 2.5.0)
+- **Full Roofline Suite (`tests/test_m4_roofline.py --tiger panthera_tigris.blend --res 1920x1440`, `ok = true`):**
+  - **489,531-Hair Tiger `1920×1440` (2K, `AgX - Punchy`, `exposure = -0.22`):**
+    - Stock 64-spp Cycles MetalRT + OIDN: `20.97 s`.
+    - `render.turbo` (`fast_agx` + 33³ OCIO 3D LUT, `16 spp`, `0.5×`): **`1.91 s` (`11.00×` speedup)**, **`28.40 dB`** PSNR (`MAE = 0.01584` vs `blender_exact` `28.38 dB` / `0.01587` — exact OCIO parity!).
+    - `render.sequence` (8-frame `45°` temporal MetalFX orbit, `16 → 4 spp`, GPU analytical motion + 33³ OCIO LUT): **`14.80 s` total** (`1,497.9 ms` steady = **`14.0×` steady**, `1,850.4 ms` avg = **`11.33×` full-sequence**; CLI 4-frame orbit steady min **`1.02 s` / `0.86 s` = `20×–24×`**).
+    - `render.lookdev` (6-angle `1920×1440` EEVEE-Next Metal burst): **`836.4 ms/frame`** (`5.02 s` total = **`25.05×`** speedup).
+  - **Studio Roofline (`640×480` & `1280×960`):**
+    - `render.turbo` (`640×480` `fast_agx` + 33³ OCIO LUT): **`456.6 ms` (`4.84×` speedup, `metalfx_ms = 5.94 ms`, `41.53 dB` PSNR vs `41.55 dB` `blender_exact`)**.
+    - `render.sequence` (`640×480` 8-frame path-traced orbit): **`125.4 ms/frame` (`7.98 FPS`)**; (`1280×960` 8-frame orbit): **`278.8 ms/frame` (`3.59 FPS`)**.
+    - `render.lookdev` (`1280×960` 6-angle persistent Metal `GPUOffScreen`): **`30.6 ms/frame` (`32.7 FPS`)** (`1 spp`), **`49.3 ms/frame` (`20.3 FPS`)** (`2 spp` raytraced).
+  - **Differentiable Blind-Target Inverse Solver (`solve.differentiable`):** 4 scrambled PBR/light parameters recovered from a single blind PNG (`17.41 → 35.73 dB` PSNR, `+18.32 dB`, loss `0.0524 → 0.0074`) in **`2.26 s`** (`42` evals).
+  - **8 GB RAM Capacity Optimizer (`scene.memory_audit` / `scene.compress`):** **`8.79×`** reduction (`92.3 → 10.5 MiB`, `81.8 MiB` saved in `153 ms`); **`5.63×`** reduction at **`71.72 dB`** Cycles MetalRT parity; 489k-hair tiger audited at `104.39 MiB` scene / `569.56 MiB` `ri_phys_footprint`.
+- **Native Metal Compute (`albedo-metalfx`, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`, 0 errors):**
+  - `1920×1440` spatial HDR + GPU AgX PNG: **`27.74 ms` total** (`1.94 ms` GPU, `23.85 ms` ImageIO PNG vs `568 ms` CPU); JPEG **`13.62 ms`**.
+  - Hardware `33×33×33` `PyOpenColorIO` 3D LUT parity against Blender `AgX - Punchy` (`exp = -0.22`): **`51.87 dB` (`MAE = 0.00150`)**.
+  - Knuth double-float GPU `solve_gram` (`1280×960`, `K=8`): **`11.63 ms` GPU** vs `227.7 ms` NumPy (**`19.6×` GPU** / `4.7×` total, `max_abs_err = 6.35e-6`).
+- **Elastic `XXH3-128` Delta Sync (`crates/albedo-sync`, `8/8` tests green):**
+  - Real `51.1 MiB` (`48.74 MiB`) `panthera_tigris.blend`: FastCDC + `XXH3-128` at **`912 MB/s` (`56 ms`)**; incremental TCP delta sync (+4 KiB edit) transferred **`35.26 KiB`** (`1/1,631` chunks, **`99.931%`** savings) in **`163 ms`**, bit-exact verified.
+- **Adversarial Review & Hardening:** All 10 P1 findings from read-only adversarial audit fixed and verified green (edge-topology mesh dedup hash, 3-axis `scale_uniform` rollback, disjoint one-off/persistent MetalFX session keys, `use_exr_interleave=False`, exact `1.0`/`0.0` NDC depth sentinel, display-managed `u8` lookdev SHM + bounded async futures & OOM admission, partial G-buffer SHM leak cleanup, FastCDC frame-header cap, and `None`-safe RPC defaults).
+- **Wave-3 Blender 5.2 Patch Queue (`0014`–`0018`, `18/18` total):** All 18 patches pass independent, combined, sequential, and reverse checks + C++20 syntax checks across 12 TUs + 5 standalone harnesses.
+
+## Next Milestone Candidates (Milestone 5)
+1. Trigger `.github/workflows/build-patched-blender.yml` (`compile_blender=true` on `macos-15`) to compile the full 18-patch Apple Silicon Blender 5.2 binary and run `scripts/bench-ab-blender.py --strict`.
+2. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`) to `projects.blender.org`.
+3. Wire `albedo sync` CLI subcommand + remote Colab/cloud GPU burst runner onto `crates/albedo-sync`.

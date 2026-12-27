@@ -15,7 +15,7 @@ All communication between the Rust control plane (`albedo` daemon / CLI / MCP se
 - `-32013`: Resident worker unavailable or disconnected mid-request (`ERR_WORKER_UNAVAILABLE`)
 
 ## Required Worker & Control-Plane Methods (`albedo-arbiter` + `albedo_worker`)
-Every scene-mutating or querying method accepts an optional `"session": "<session_id>"` (default `"default"`). Each session maps to an isolated `bpy.data.scenes["albedo_sess_<id>"]` inside the single persistent Blender MetalRT process, keeping GPU context, OIDN weights, and compiled kernels resident with zero cold boots. Mutating methods (`scene.apply_ir`, `solve_constraints`, `solve_lighting`, `agent.optimize_until`, `branch.checkout`) also accept an optional `"agent_id": "<id>"` (default `"anonymous"`) checked by the Rust arbiter against active collaborative object leases before forwarding to the worker.
+Every scene-mutating or querying method accepts an optional `"session": "<session_id>"` (default `"default"`). Each session maps to an isolated `bpy.data.scenes["albedo_sess_<id>"]` inside the single persistent Blender MetalRT process, keeping GPU context, OIDN weights, and compiled kernels resident with zero cold boots. Mutating methods (`scene.apply_ir`, `solve_constraints`, `solve_lighting`, `solve.differentiable` when `apply` is `true`/omitted, `agent.optimize_until`, `branch.checkout`, `scene.compress`) also accept an optional `"agent_id": "<id>"` (default `"anonymous"`) checked by the Rust arbiter against active collaborative object leases before forwarding to the worker.
 
 1. **`ping`** -> `{"ok": true, "blender_version": [5, 2, 1], "metalrt": true, "pid": 12345, "sessions": ["default"]}`
 2. **`health`** -> `{"pid": 12345, "blender_mem_bytes": ..., "blender_peak_bytes": ..., "sessions": [...], "active_session": "...", "loaded_blend": "..."}`
@@ -77,16 +77,34 @@ Every scene-mutating or querying method accepts an optional `"session": "<sessio
     - Computes the static dependency and blast-radius graph for a target object or material (parent/child hierarchy, modifier/constraint references, shared meshes/materials, and affected renderables) before mutation.
 22. **`agent.optimize_until`** (`{"session": "s1", "agent_id": "agent_a", "object": "...", "camera": null, "ground_z": 0.0, "checks": [...], "targets": [...], "params": [...], "max_iters": 12, "rollback_on_fail": true}`)
     - Executes a bounded autonomous optimization loop inside the resident worker combining constraint/parameter updates with sub-10ms `verify` checks until targets and verification gates pass, rolling back automatically on regression. Guarded by arbiter lease checks across `object` and every `p["object"]` in `params`.
-23. **`render.turbo`** (`{"session": "s1", "camera": null, "res": [1280, 960], "samples": 16, "scale": 0.5, "mode": "auto"|"denoised"|"spatial", "jitter_frames": 1, "output_path": "...", "shm_out": false, "curve_shape": "RIBBONS"|"THICK"|null}`)
+23. **`render.turbo`** (`{"session": "s1", "camera": null, "res": [1280, 960], "samples": 16, "scale": 0.5, "mode": "auto"|"denoised"|"spatial", "jitter_frames": 1, "output_path": "...", "shm_out": false, "curve_shape": "RIBBONS"|"THICK"|null, "color_pipeline": "blender_exact"|"fast_agx"|null, "session_history": false|true|null, "reset_history": false|true|null}`)
     - Apple Silicon hardware-accelerated turbo rendering pipeline: renders Cycles MetalRT at scaled internal resolution (`round(res * scale)`) and upscales/denoises to full target `res` via the native `albedo-metalfx` helper (auto-discovered by the Rust arbiter from `ALBEDO_METALFX_BIN` or `native/albedo-metalfx/bin/albedo-metalfx` and passed into the worker environment).
     - **Hardware MetalFX modes:**
       - `metalfx_denoised` (`mode: "denoised"` or `"auto"` when supported on macOS / Apple Silicon): Apple `MTLFXTemporalDenoisedScaler` fed with Cycles linear radiance + diffuse/specular albedo + world normals + depth/motion AOVs and optional sub-pixel Halton `jitter_frames` for simultaneous hardware denoising and upscaling.
       - `metalfx_spatial_oidn` (`mode: "spatial"` or `"auto"` fallback): Cycles OIDN denoising at internal resolution followed by Apple `MTLFXSpatialScaler` HDR upscaling to target `res`.
+    - **Color pipeline & temporal session history:**
+      - `color_pipeline`: `"blender_exact"` runs full Blender OCIO AgX; `"fast_agx"` uses native Metal GPU AgX tonemapping for minimal post-process latency.
+      - `session_history` / `reset_history`: retains persistent MetalFX temporal denoiser history across consecutive `render.turbo` calls in the same session (`session_history: true, reset_history: false`) or resets the history buffer before rendering (`reset_history: true`).
     - Returns `{output_path, res, render_res, scale, samples, mode, backend, jitter_frames, cycles_ms, metalfx_ms, elapsed_ms, metalrt}` (plus optional `shm_path` when `shm_out: true`).
+24. **`render.sequence`** (`{"session": "s1", "camera": null, "res": [1280, 960], "frames": 8, "orbit_deg": 45.0, "warmup_samples": 16, "samples": 4, "scale": 0.5, "mode": "denoised"|"auto"|"spatial", "output_dir": "...", "shm_out": false, "color_pipeline": "fast_agx"|"blender_exact", "curve_shape": "RIBBONS"|"THICK"|null}`)
+    - Multi-frame temporal camera-orbit rendering pipeline on Apple Silicon: renders frame 0 at `warmup_samples` to prime persistent MetalFX temporal history and subsequent frames at `samples` along the `orbit_deg` sweep with motion vectors, writing frame outputs into `output_dir` (and optional `ALBEDO01` SHM frames when `shm_out: true`).
+    - Subject to arbiter Unified Memory admission control (budgeted for internal AOVs + persistent full-res FP16 temporal history).
+25. **`render.lookdev`** (`{"session": "s1", "camera": null, "res": [1280, 960], "samples": 8, "angles": [0, 60, 120, 180, 240, 300]|null, "scale": 1.0, "output_path": "..."|null, "output_dir": "..."|null, "shm_out": false, "raytracing": true}`)
+    - Lightweight EEVEE Next Metal lookdev renderer for rapid single-frame (`output_path`) or multi-angle turntable (`angles` + `output_dir`) inspection with optional screen-space raytracing (`raytracing: true|false`).
+    - Subject to arbiter Unified Memory admission control with a lightweight EEVEE framebuffer budget (`< render.turbo`).
+26. **`scene.memory_audit`** (`{"session": "s1"}`)
+    - Returns a structured breakdown of scene datablock memory usage (meshes, packed/unpacked images, curves, materials, and orphan datablocks) to guide optimization and compression decisions.
+    - Exempt from hard memory watermark admission so agents can always diagnose memory pressure.
+27. **`scene.compress`** (`{"session": "s1", "agent_id": "agent_a", "dedup_meshes": true, "max_tex_res": 2048|null, "purge_orphans": true, "curve_shape": "RIBBONS"|"THICK"|null}`)
+    - Active memory-reclamation pass: deduplicates identical mesh datablocks, clamps oversized texture images to `max_tex_res`, optionally sets Cycles `curve_shape`, and purges unreferenced orphan datablocks.
+    - **Never blocked by the hard memory watermark** (always admissible as a memory-reclamation control), and guarded by exclusive-session collaborative lease checks so it cannot mutate datablocks locked by another agent.
+28. **`solve.differentiable`** (`{"session": "s1", "agent_id": "agent_a", "target_image": "...", "parameters": [...], "max_steps": 24, "res": [160, 120], "mode": "eevee"|"cycles"|"hybrid", "apply": true, "camera": null, "seed": null}`)
+    - Differentiable visual inverse rendering solver optimizing continuous scene parameters (`parameters` array specifying `target` object/material/light, kind, and bounds) against `target_image` across `max_steps` at internal resolution `res`.
+    - Subject to arbiter Unified Memory admission control (mode-aware budget for `eevee`, `cycles`, or `hybrid`). When `apply` is `true` or omitted, guarded by collaborative object leases across every `"target"` in `parameters`; dry-run evaluations (`"apply": false`) are not lease-blocked.
 
 ## Binary Shared-Memory (`shm_out`) Frame Format (`ALBEDO01`)
 
-When `render`, `render_roi`, or `render.turbo` is invoked with `"shm_out": true`, bulk pixel buffers are written atomically (write temp file + `rename`) under `/tmp/albedo-shm-<uid>/` (or `ALBEDO_SHM_DIR`) using the fixed **32-byte little-endian `ALBEDO01`** binary frame header followed by contiguous row-major pixel data, enabling zero-copy `mmap` readback in Rust (`albedo_proto::shm::ShmFrame`):
+When `render`, `render_roi`, `render.turbo`, `render.sequence`, or `render.lookdev` is invoked with `"shm_out": true`, bulk pixel buffers are written atomically (write temp file + `rename`) under `/tmp/albedo-shm-<uid>/` (or `ALBEDO_SHM_DIR`) using the fixed **32-byte little-endian `ALBEDO01`** binary frame header followed by contiguous row-major pixel data, enabling zero-copy `mmap` readback in Rust (`albedo_proto::shm::ShmFrame`):
 
 | Byte Offset | Size | Field | Encoding / Validation |
 |---:|---:|---|---|

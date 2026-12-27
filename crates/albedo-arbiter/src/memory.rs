@@ -1,9 +1,10 @@
 //! Unified Memory telemetry (`proc_pid_rusage` on macOS) and hard OOM admission guard.
 
 use albedo_proto::{
-    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_ROI,
-    METHOD_RENDER_TURBO, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING,
-    MemoryPressure, MemoryStatus,
+    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_LOOKDEV,
+    METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SESSION_OPEN,
+    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, MemoryPressure,
+    MemoryStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -226,14 +227,20 @@ impl MemoryGuard {
 }
 
 /// Return whether a method allocates substantial GPU/scene memory and must pass admission control.
+///
+/// Note: `scene.memory_audit` and `scene.compress` are intentionally excluded so memory diagnostics
+/// and reclamation can always run even above the hard watermark.
 pub fn is_heavy_method(method: &str) -> bool {
     matches!(
         method,
         METHOD_RENDER
             | METHOD_RENDER_ROI
             | METHOD_RENDER_TURBO
+            | METHOD_RENDER_SEQUENCE
+            | METHOD_RENDER_LOOKDEV
             | METHOD_SOLVE_LIGHTING
             | METHOD_SOLVE_CONSTRAINTS
+            | METHOD_SOLVE_DIFFERENTIABLE
             | METHOD_AGENT_OPTIMIZE_UNTIL
             | METHOD_SESSION_OPEN
             | METHOD_EXPORT
@@ -278,6 +285,88 @@ pub fn estimate_request_extra_bytes(method: &str, params: &Value) -> u64 {
                 .saturating_mul(in_bytes_per_px)
                 .saturating_add(out_pixels.saturating_mul(16));
             est.max(20 * MIB)
+        }
+        METHOD_RENDER_SEQUENCE => {
+            // Scaled Cycles MetalRT AOVs + persistent full-res MetalFX temporal history + motion buffers.
+            let out_pixels = res_pixels.unwrap_or(1280 * 960);
+            let scale = params
+                .get("scale")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(0.5)
+                .clamp(0.25, 1.0);
+            let in_pixels = ((out_pixels as f64) * scale * scale).ceil() as u64;
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("denoised");
+            let frames = params
+                .get("frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+                .clamp(1, 64);
+            let in_bytes_per_px: u64 = if mode.eq_ignore_ascii_case("spatial") {
+                32
+            } else {
+                56
+            };
+            let frame_queue_bytes = frames.min(16).saturating_mul(256 * 1024);
+            let est = in_pixels
+                .saturating_mul(in_bytes_per_px)
+                .saturating_add(out_pixels.saturating_mul(32))
+                .saturating_add(frame_queue_bytes);
+            est.max(32 * MIB)
+        }
+        METHOD_RENDER_LOOKDEV => {
+            // EEVEE Next Metal framebuffer + bounded host readback/in-flight copies (up to 2).
+            let out_pixels = res_pixels.unwrap_or(1280 * 960);
+            let scale = params
+                .get("scale")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0)
+                .clamp(0.25, 1.0);
+            let eff_pixels = ((out_pixels as f64) * scale * scale).ceil() as u64;
+            let raytracing = params
+                .get("raytracing")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let multi_angle = params
+                .get("angles")
+                .and_then(Value::as_array)
+                .map(|a| a.len() > 1)
+                .unwrap_or(false);
+            let shm_out = params
+                .get("shm_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let uses_float = scale < 0.999;
+            let host_per_frame_bpx: u64 = if uses_float { 16 } else { 4 };
+            let in_flight: u64 = if multi_angle { 2 } else { 1 };
+            let fb_bpx: u64 = if raytracing { 12 } else { 8 };
+            let shm_extra: u64 = if shm_out {
+                out_pixels.saturating_mul(if uses_float { 16 } else { 4 })
+            } else {
+                0
+            };
+            let min_bytes = if raytracing { 16 * MIB } else { 12 * MIB };
+            eff_pixels
+                .saturating_mul(fb_bpx.saturating_add(host_per_frame_bpx.saturating_mul(in_flight)))
+                .saturating_add(shm_extra)
+                .max(min_bytes)
+        }
+        METHOD_SOLVE_DIFFERENTIABLE => {
+            // Low-res differentiable visual optimization loop: target + perturbation buffers + renderer.
+            let pixels = res_pixels.unwrap_or(160 * 120);
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("eevee");
+            if mode.eq_ignore_ascii_case("eevee") {
+                pixels.saturating_mul(24).max(16 * MIB)
+            } else {
+                pixels.saturating_mul(48).max(32 * MIB)
+            }
         }
         METHOD_SOLVE_LIGHTING => {
             // Dual-basis light-group passes (A + B) across lights, minimum 64 MiB.
@@ -510,5 +599,82 @@ mod tests {
         let turbo_1280 =
             estimate_request_extra_bytes(METHOD_RENDER_TURBO, &json!({"res": [1280, 960]}));
         assert!(turbo_1280 < full_1280);
+    }
+
+    #[test]
+    fn milestone4_memory_budgets_and_reclamation_exemptions() {
+        use albedo_proto::{METHOD_SCENE_COMPRESS, METHOD_SCENE_MEMORY_AUDIT};
+
+        // Heavy M4 roofline methods must be gated by memory admission.
+        assert!(is_heavy_method(METHOD_RENDER_SEQUENCE));
+        assert!(is_heavy_method(METHOD_RENDER_LOOKDEV));
+        assert!(is_heavy_method(METHOD_SOLVE_DIFFERENTIABLE));
+
+        // Memory audit and compression must NEVER be blocked by the hard watermark.
+        assert!(!is_heavy_method(METHOD_SCENE_MEMORY_AUDIT));
+        assert!(!is_heavy_method(METHOD_SCENE_COMPRESS));
+        assert_eq!(
+            estimate_request_extra_bytes(METHOD_SCENE_MEMORY_AUDIT, &json!({"session": "s1"})),
+            0
+        );
+        assert_eq!(
+            estimate_request_extra_bytes(
+                METHOD_SCENE_COMPRESS,
+                &json!({"session": "s1", "max_tex_res": 2048})
+            ),
+            0
+        );
+
+        // Verify Apple Silicon buffer ordering: lookdev < turbo < sequence <= full render.
+        for res in [[1280, 960], [1920, 1080]] {
+            let lookdev_no_rt = estimate_request_extra_bytes(
+                METHOD_RENDER_LOOKDEV,
+                &json!({"res": res, "raytracing": false}),
+            );
+            let lookdev_rt = estimate_request_extra_bytes(
+                METHOD_RENDER_LOOKDEV,
+                &json!({"res": res, "raytracing": true}),
+            );
+            let turbo = estimate_request_extra_bytes(
+                METHOD_RENDER_TURBO,
+                &json!({"res": res, "scale": 0.5, "mode": "denoised"}),
+            );
+            let sequence = estimate_request_extra_bytes(
+                METHOD_RENDER_SEQUENCE,
+                &json!({"res": res, "scale": 0.5, "mode": "denoised", "frames": 8}),
+            );
+            let full_render = estimate_request_extra_bytes(METHOD_RENDER, &json!({"res": res}));
+
+            assert!(lookdev_no_rt < lookdev_rt);
+            assert!(
+                lookdev_rt < turbo,
+                "lookdev ({lookdev_rt}) should budget less than turbo ({turbo}) at {res:?}"
+            );
+            assert!(
+                turbo < sequence,
+                "turbo ({turbo}) should budget less than temporal sequence ({sequence}) at {res:?}"
+            );
+            assert!(
+                sequence <= full_render,
+                "sequence ({sequence}) should stay within full render budget ({full_render}) at {res:?}"
+            );
+        }
+
+        // Differentiable solver budgets scale with backend mode and resolution.
+        let diff_eevee = estimate_request_extra_bytes(
+            METHOD_SOLVE_DIFFERENTIABLE,
+            &json!({"res": [160, 120], "mode": "eevee"}),
+        );
+        let diff_cycles = estimate_request_extra_bytes(
+            METHOD_SOLVE_DIFFERENTIABLE,
+            &json!({"res": [160, 120], "mode": "cycles"}),
+        );
+        let diff_hybrid = estimate_request_extra_bytes(
+            METHOD_SOLVE_DIFFERENTIABLE,
+            &json!({"res": [160, 120], "mode": "hybrid"}),
+        );
+        assert!(diff_eevee >= 16 * 1024 * 1024);
+        assert!(diff_eevee < diff_cycles);
+        assert_eq!(diff_cycles, diff_hybrid);
     }
 }

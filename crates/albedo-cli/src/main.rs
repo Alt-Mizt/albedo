@@ -18,18 +18,21 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_RENDER,
-    METHOD_RENDER_ROI, METHOD_RENDER_TURBO, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
-    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_LIGHTING,
-    METHOD_STORE_COMMITS, METHOD_VERIFY, OptimizeUntilParams, RenderParams, RenderRoiParams,
-    RenderTurboParams, SceneImpactParams, SceneInspectParams, SceneSkeletonParams,
-    SessionCloseParams, SessionOpenParams, SolveLightingParams, UnixRpcClient, VerifyParams,
-    default_socket_path,
+    METHOD_RENDER_LOOKDEV, METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO,
+    METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_MEMORY_AUDIT,
+    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_DIFFERENTIABLE,
+    METHOD_SOLVE_LIGHTING, METHOD_STORE_COMMITS, METHOD_VERIFY, OptimizeUntilParams,
+    RenderLookdevParams, RenderParams, RenderRoiParams, RenderSequenceParams, RenderTurboParams,
+    SceneCompressParams, SceneImpactParams, SceneInspectParams, SceneMemoryAuditParams,
+    SceneSkeletonParams, SessionCloseParams, SessionOpenParams, SolveDifferentiableParams,
+    SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
 };
 use clap::Parser;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    BranchArgs, BranchCommand, Cli, Commands, LeaseArgs, LeaseCommand, McpArgs, ServeArgs,
+    BranchArgs, BranchCommand, Cli, Commands, LeaseArgs, LeaseCommand, McpArgs, MemoryArgs,
+    MemoryCommand, ServeArgs,
 };
 use crate::mcp::{McpDaemonBridge, SocketToolExecutor, serve_mcp_stdio};
 
@@ -136,7 +139,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Commands::Optimize(args) => {
-            let mut spec_val = load_json_or_at_file(&args.spec_json)?;
+            let mut spec_val = load_json_or_at_file(&args.spec_json, "--spec-json")?;
             let Some(map) = spec_val.as_object_mut() else {
                 return Err("--spec-json must decode to a JSON object".to_owned());
             };
@@ -183,6 +186,26 @@ fn run(cli: Cli) -> Result<(), String> {
             let result = call_daemon_typed(&socket, METHOD_SOLVE_LIGHTING, &params)?;
             print_json(&result, compact)
         }
+        Commands::SolveDiff(args) => {
+            let parameters = load_json_or_at_file(&args.params_json, "--params-json")?;
+            if !parameters.is_array() && !parameters.is_object() {
+                return Err("--params-json must decode to a JSON array or object".to_owned());
+            }
+            let params = SolveDifferentiableParams {
+                session: args.session,
+                agent_id: args.agent_id,
+                target_image: absolutize_path(&args.target_image),
+                parameters,
+                max_steps: Some(args.max_steps),
+                res: Some(args.res),
+                mode: Some(args.mode.as_protocol_str().to_owned()),
+                apply: Some(args.apply),
+                camera: args.camera,
+                seed: args.seed,
+            };
+            let result = call_daemon_typed(&socket, METHOD_SOLVE_DIFFERENTIABLE, &params)?;
+            print_json(&result, compact)
+        }
         Commands::Roi(args) => {
             let params = RenderRoiParams {
                 session: args.session,
@@ -212,6 +235,8 @@ fn run(cli: Cli) -> Result<(), String> {
             print_json(&result, compact)
         }
         Commands::Turbo(args) => {
+            let (session_history, reset_history) =
+                resolve_turbo_history_flags(args.keep_history, args.reset_history);
             let params = RenderTurboParams {
                 session: args.session,
                 camera: args.camera,
@@ -223,10 +248,74 @@ fn run(cli: Cli) -> Result<(), String> {
                 output_path: absolutize_path(&args.out),
                 shm_out: args.shm_out,
                 curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
+                color_pipeline: args.color_pipeline.map(|c| c.as_protocol_str().to_owned()),
+                session_history,
+                reset_history,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_TURBO, &params)?;
             print_json(&result, compact)
         }
+        Commands::Sequence(args) => {
+            let params = RenderSequenceParams {
+                session: args.session,
+                camera: args.camera,
+                res: Some(args.res),
+                frames: Some(args.frames),
+                orbit_deg: Some(args.orbit_deg),
+                warmup_samples: Some(args.warmup_samples),
+                samples: Some(args.samples),
+                scale: Some(args.scale),
+                mode: Some(args.mode.as_protocol_str().to_owned()),
+                output_dir: absolutize_path(&args.out_dir),
+                shm_out: args.shm_out,
+                color_pipeline: Some(args.color_pipeline.as_protocol_str().to_owned()),
+                curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
+            };
+            let result = call_daemon_typed(&socket, METHOD_RENDER_SEQUENCE, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Lookdev(args) => {
+            let params = RenderLookdevParams {
+                session: args.session,
+                camera: args.camera,
+                res: Some(args.res),
+                samples: Some(args.samples),
+                angles: args.angles,
+                scale: Some(args.scale),
+                output_path: args.out.map(|p| absolutize_path(&p)),
+                output_dir: args.out_dir.map(|p| absolutize_path(&p)),
+                shm_out: args.shm_out,
+                raytracing: Some(!args.no_raytracing),
+            };
+            let result = call_daemon_typed(&socket, METHOD_RENDER_LOOKDEV, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Memory(MemoryArgs { action }) => match action {
+            MemoryCommand::Audit { session } => {
+                let params = SceneMemoryAuditParams { session };
+                let result = call_daemon_typed(&socket, METHOD_SCENE_MEMORY_AUDIT, &params)?;
+                print_json(&result, compact)
+            }
+            MemoryCommand::Compress {
+                session,
+                agent_id,
+                max_tex_res,
+                no_dedup_meshes,
+                no_purge_orphans,
+                curve_shape,
+            } => {
+                let params = SceneCompressParams {
+                    session,
+                    agent_id,
+                    dedup_meshes: Some(!no_dedup_meshes),
+                    max_tex_res,
+                    purge_orphans: Some(!no_purge_orphans),
+                    curve_shape: curve_shape.map(|c| c.as_protocol_str().to_owned()),
+                };
+                let result = call_daemon_typed(&socket, METHOD_SCENE_COMPRESS, &params)?;
+                print_json(&result, compact)
+            }
+        },
         Commands::Branch(BranchArgs { action }) => match action {
             BranchCommand::Snapshot { session, label } => {
                 let params = BranchSnapshotParams { session, label };
@@ -405,14 +494,26 @@ fn absolutize_path(path: &Path) -> String {
     }
 }
 
-fn load_json_or_at_file(raw: &str) -> Result<Value, String> {
+fn resolve_turbo_history_flags(
+    keep_history: bool,
+    reset_history: bool,
+) -> (Option<bool>, Option<bool>) {
+    match (keep_history, reset_history) {
+        (true, false) => (Some(true), Some(false)),
+        (true, true) => (Some(true), Some(true)),
+        (false, true) => (None, Some(true)),
+        (false, false) => (None, None),
+    }
+}
+
+fn load_json_or_at_file(raw: &str, flag_name: &str) -> Result<Value, String> {
     if let Some(path) = raw.strip_prefix('@') {
         let content = std::fs::read_to_string(path)
-            .map_err(|err| format!("failed to read JSON spec file '{path}': {err}"))?;
+            .map_err(|err| format!("failed to read JSON file '{path}' for {flag_name}: {err}"))?;
         serde_json::from_str(&content)
-            .map_err(|err| format!("invalid JSON in spec file '{path}': {err}"))
+            .map_err(|err| format!("invalid JSON in file '{path}' for {flag_name}: {err}"))
     } else {
-        serde_json::from_str(raw).map_err(|err| format!("invalid JSON for --spec-json: {err}"))
+        serde_json::from_str(raw).map_err(|err| format!("invalid JSON for {flag_name}: {err}"))
     }
 }
 
@@ -422,10 +523,17 @@ mod tests {
 
     #[test]
     fn load_json_or_at_file_supports_inline_and_file_paths() {
-        let inline =
-            load_json_or_at_file(r#"{"object":"Cube","max_iters":6}"#).expect("inline json parses");
+        let inline = load_json_or_at_file(r#"{"object":"Cube","max_iters":6}"#, "--spec-json")
+            .expect("inline json parses");
         assert_eq!(inline["object"], json!("Cube"));
         assert_eq!(inline["max_iters"], json!(6));
+
+        let inline_arr = load_json_or_at_file(
+            r#"[{"kind":"light_energy","target":"Key","min":10,"max":500}]"#,
+            "--params-json",
+        )
+        .expect("inline json array parses");
+        assert_eq!(inline_arr[0]["target"], json!("Key"));
 
         let path =
             std::env::temp_dir().join(format!("albedo-opt-spec-{}.json", std::process::id()));
@@ -435,9 +543,23 @@ mod tests {
         )
         .expect("write spec file");
         let at_arg = format!("@{}", path.display());
-        let from_file = load_json_or_at_file(&at_arg).expect("@file json parses");
+        let from_file = load_json_or_at_file(&at_arg, "--spec-json").expect("@file json parses");
         let _ = std::fs::remove_file(&path);
         assert_eq!(from_file["session"], json!("s9"));
         assert_eq!(from_file["object"], json!("Sphere"));
+    }
+
+    #[test]
+    fn resolve_turbo_history_flags_maps_combinations() {
+        assert_eq!(resolve_turbo_history_flags(false, false), (None, None));
+        assert_eq!(
+            resolve_turbo_history_flags(true, false),
+            (Some(true), Some(false))
+        );
+        assert_eq!(resolve_turbo_history_flags(false, true), (None, Some(true)));
+        assert_eq!(
+            resolve_turbo_history_flags(true, true),
+            (Some(true), Some(true))
+        );
     }
 }

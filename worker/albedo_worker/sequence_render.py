@@ -1,0 +1,634 @@
+"""M4 Temporal Turntable & Sequence Turbo Renderer using persistent MetalFX history."""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import tempfile
+import time
+from typing import Any
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+from .shm import write_shm_frame
+from .turbo_render import (
+    _VALID_MODES,
+    _DenoisedGBufferPipeline,
+    _camera_shift_reference_dim,
+    _compute_camera_matrices_metal,
+    _compute_internal_res,
+    _configure_cycles_curves,
+    _enable_cycles_oidn,
+    _find_metalfx_binary,
+    _halton_jitter_pixels,
+    _infer_image_format,
+    _invoke_metalfx_denoised,
+    _invoke_metalfx_spatial,
+    _load_exr_rgba_f32_fast,
+    _matrix_to_col_major_list,
+    _query_metalfx_info,
+    _resolve_color_pipeline,
+    _resolve_turbo_mode,
+    _restore_image_settings,
+    _safe_invert_mat4,
+    _set_image_settings,
+    _snapshot_image_settings,
+    _view_to_clip_metal_col_major,
+)
+from .utils import (
+    activate_scene,
+    compute_object_world_aabb,
+    configure_cycles_metalrt,
+    is_metalrt_active,
+    load_image_rgba_f32,
+    resolve_camera,
+)
+
+_GEOM_TYPES = frozenset({"MESH", "CURVES", "CURVE", "SURFACE", "FONT", "META"})
+_TRACK_CONSTRAINT_TYPES = frozenset({"TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK"})
+
+
+def _compute_orbit_center(
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object,
+    depsgraph: bpy.types.Depsgraph,
+) -> Vector:
+    """Determine clean world-space orbit pivot for `cam` in `scene`.
+
+    Priority:
+      1. Active TrackTo / DampedTrack / LockedTrack constraint target on the camera.
+      2. Bounding-box centroid of visible scene meshes/curves (preferring 3D subjects
+         over flat oversized ground planes when 3D subjects are present).
+      3. Ray-cast hit along camera forward axis, DOF focus distance, or forward projection.
+    """
+    ev_cam = cam.evaluated_get(depsgraph)
+    cam_world = ev_cam.matrix_world
+    cam_pos = cam_world.translation.copy()
+    cam_fwd = (cam_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+
+    # 1. Explicit camera tracking constraint target.
+    for con in cam.constraints:
+        if getattr(con, "mute", False):
+            continue
+        if getattr(con, "type", "") in _TRACK_CONSTRAINT_TYPES:
+            tgt = getattr(con, "target", None)
+            if tgt is not None:
+                tgt_pos = tgt.evaluated_get(depsgraph).matrix_world.translation.copy()
+                if (tgt_pos - cam_pos).length > 1e-4:
+                    return tgt_pos
+
+    # 2. Visible meshes/curves world AABB centroid.
+    all_boxes: list[tuple[list[float], list[float], list[float]]] = []
+    for obj in scene.objects:
+        if obj.type not in _GEOM_TYPES:
+            continue
+        if obj.hide_render or obj.hide_viewport:
+            continue
+        try:
+            lo, hi = compute_object_world_aabb(obj, depsgraph)
+        except Exception:
+            continue
+        dims = [hi[i] - lo[i] for i in range(3)]
+        if max(dims) <= 1e-6:
+            continue
+        all_boxes.append((lo, hi, dims))
+
+    if all_boxes:
+        # Exclude flat oversized floor planes when genuine 3D subject geometry exists.
+        non_flat = [b for b in all_boxes if b[2][2] > 1e-3]
+        candidates = non_flat if non_flat else all_boxes
+
+        union_lo = [min(b[0][i] for b in candidates) for i in range(3)]
+        union_hi = [max(b[1][i] for b in candidates) for i in range(3)]
+        centroid = Vector(
+            (
+                0.5 * (union_lo[0] + union_hi[0]),
+                0.5 * (union_lo[1] + union_hi[1]),
+                0.5 * (union_lo[2] + union_hi[2]),
+            )
+        )
+        to_centroid = centroid - cam_pos
+        if to_centroid.length > 1e-3 and to_centroid.dot(cam_fwd) > 0.0:
+            return centroid
+
+    # 3. Ray-cast along camera forward axis, else DOF focus distance, else forward projection.
+    try:
+        hit, hit_loc, _hit_norm, _hit_idx, _hit_obj, _hit_mat = scene.ray_cast(
+            depsgraph, cam_pos, cam_fwd
+        )
+        if hit and (hit_loc - cam_pos).length > 1e-3:
+            return hit_loc.copy()
+    except Exception:
+        pass
+
+    dof_dist = float(getattr(getattr(cam.data, "dof", None), "focus_distance", 0.0) or 0.0)
+    if dof_dist > 0.05:
+        return cam_pos + cam_fwd * dof_dist
+
+    origin_proj = (-cam_pos).dot(cam_fwd)
+    fallback_dist = origin_proj if origin_proj > 0.25 else max(1.0, cam_pos.length)
+    return cam_pos + cam_fwd * fallback_dist
+
+
+def _orbit_camera_world_matrix(
+    orig_cam_world: Matrix,
+    target: Vector,
+    angle_deg: float,
+) -> Matrix:
+    """Rotate `orig_cam_world` by `angle_deg` yaw around world Z through `target`."""
+    if abs(angle_deg) < 1e-9:
+        return orig_cam_world.copy()
+    rot_z = Matrix.Rotation(math.radians(angle_deg), 4, "Z")
+    return Matrix.Translation(target) @ rot_z @ Matrix.Translation(-target) @ orig_cam_world
+
+
+def _unlink_paths(paths: list[str]) -> None:
+    for p in paths:
+        try:
+            if p and os.path.exists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def render_sequence(
+    scene: bpy.types.Scene,
+    camera: str | None = None,
+    res: list[int] | tuple[int, int] = (1280, 960),
+    frames: int = 8,
+    orbit_deg: float = 45.0,
+    warmup_samples: int = 16,
+    samples: int = 4,
+    scale: float = 0.5,
+    mode: str = "denoised",
+    output_dir: str = "",
+    shm_out: bool = False,
+    color_pipeline: str = "fast_agx",
+    curve_shape: str = "RIBBONS",
+) -> dict[str, Any]:
+    """Render an N-frame temporal turntable/static sequence with persistent MetalFX history."""
+    n_frames = int(frames)
+    if n_frames < 1:
+        raise ValueError(f"render_sequence requires frames >= 1, got {frames}")
+
+    if not output_dir or not str(output_dir).strip():
+        raise ValueError("render_sequence requires a non-empty 'output_dir'")
+
+    if not isinstance(res, (list, tuple)) or len(res) != 2:
+        raise ValueError("render_sequence 'res' must be a 2-element [W, H] list")
+    out_w, out_h = int(res[0]), int(res[1])
+    if out_w < 64 or out_h < 64:
+        raise ValueError(f"render_sequence requires res >= [64, 64], got [{out_w}, {out_h}]")
+
+    orbit_deg_f = float(orbit_deg)
+    if not math.isfinite(orbit_deg_f):
+        raise ValueError(f"render_sequence 'orbit_deg' must be finite, got {orbit_deg}")
+
+    mode_req = str(mode or "denoised").strip().lower()
+    if mode_req not in _VALID_MODES:
+        raise ValueError(
+            f"Unsupported render_sequence mode '{mode}' (expected 'auto', 'denoised', or 'spatial')"
+        )
+
+    color_pipeline_req = _resolve_color_pipeline(color_pipeline)
+    req_warmup_spp = max(1, int(warmup_samples))
+    req_steady_spp = max(1, int(samples))
+    in_w, in_h = _compute_internal_res(out_w, out_h, scale)
+
+    abs_out_dir = os.path.abspath(str(output_dir))
+    os.makedirs(abs_out_dir, exist_ok=True)
+
+    t_seq0 = time.perf_counter()
+    depsgraph = activate_scene(scene)
+    cam = resolve_camera(scene, camera)
+    if cam is None:
+        raise ValueError("render_sequence requires a camera in the scene")
+
+    metalfx_bin = _find_metalfx_binary()
+    mfx_info = _query_metalfx_info(metalfx_bin) if metalfx_bin else {}
+    selected_mode = _resolve_turbo_mode(mode_req, metalfx_bin, mfx_info)
+
+    if selected_mode == "cycles_fallback":
+        eff_in_w, eff_in_h = out_w, out_h
+    else:
+        eff_in_w, eff_in_h = in_w, in_h
+
+    vl = scene.view_layers[0]
+
+    # Snapshot ALL mutable Blender scene / view-layer / camera / compositor state for atomic restore.
+    # Deliberately keep scene.render.use_persistent_data = True warm across frames and calls.
+    orig_engine = scene.render.engine
+    orig_cam = scene.camera
+    orig_rx = scene.render.resolution_x
+    orig_ry = scene.render.resolution_y
+    orig_pct = scene.render.resolution_percentage
+    orig_border = scene.render.use_border
+    orig_crop = scene.render.use_crop_to_border
+    orig_fp = scene.render.filepath
+    orig_use_ext = bool(scene.render.use_file_extension)
+    orig_ims = _snapshot_image_settings(scene)
+    orig_use_comp = scene.render.use_compositing
+    orig_comp_ng = scene.compositing_node_group
+
+    orig_samples = scene.cycles.samples
+    orig_seed = scene.cycles.seed
+    orig_adaptive = scene.cycles.use_adaptive_sampling
+    orig_denoise = scene.cycles.use_denoising
+    orig_denoiser = getattr(scene.cycles, "denoiser", None)
+    orig_denoise_gpu = getattr(scene.cycles, "denoising_use_gpu", None)
+    orig_denoise_qual = getattr(scene.cycles, "denoising_quality", None)
+    orig_curve_shape = getattr(scene.cycles_curves, "shape", None) if hasattr(scene, "cycles_curves") else None
+
+    orig_shift_x = float(cam.data.shift_x)
+    orig_shift_y = float(cam.data.shift_y)
+    orig_cam_loc = cam.location.copy()
+    orig_cam_rot_mode = cam.rotation_mode
+    orig_cam_rot_euler = cam.rotation_euler.copy()
+    orig_cam_rot_quat = cam.rotation_quaternion.copy()
+    orig_cam_rot_axis = tuple(cam.rotation_axis_angle)
+    orig_cam_scale = cam.scale.copy()
+
+    orig_store_denoise_passes = bool(vl.cycles.denoising_store_passes)
+    orig_pass_diff_col = bool(vl.use_pass_diffuse_color)
+    orig_pass_gloss_col = bool(vl.use_pass_glossy_color)
+    orig_pass_z = bool(vl.use_pass_z)
+    orig_pass_normal = bool(vl.use_pass_normal)
+    orig_pass_vector = bool(vl.use_pass_vector)
+
+    depsgraph.update()
+    orig_cam_eval_world = cam.evaluated_get(depsgraph).matrix_world.copy()
+    orbit_center = (
+        _compute_orbit_center(scene, cam, depsgraph)
+        if (n_frames > 1 and abs(orbit_deg_f) >= 1e-9)
+        else orig_cam_eval_world.translation.copy()
+    )
+
+    tmpdir = tempfile.mkdtemp(prefix="albedo_seq_")
+    gbuf_pipe: _DenoisedGBufferPipeline | None = None
+    shared_shm_files: list[str] = []
+    frame_temp_shm: list[str] = []
+    frame_results: list[dict[str, Any]] = []
+    effective_color_pipeline = "blender_exact"
+
+    try:
+        metalrt = configure_cycles_metalrt(scene)
+        _configure_cycles_curves(scene, curve_shape)
+        scene.camera = cam
+        scene.render.resolution_percentage = 100
+        scene.render.use_border = False
+        scene.render.use_crop_to_border = False
+        scene.cycles.use_adaptive_sampling = False
+
+        base_seed = int(orig_seed)
+        clip_start = float(cam.data.clip_start)
+        clip_end = float(cam.data.clip_end)
+        is_ortho = str(getattr(cam.data, "type", "PERSP")).upper() == "ORTHO"
+        shift_ref = _camera_shift_reference_dim(cam.data, eff_in_w, eff_in_h)
+
+        # Deterministic per-scene session ID keeps the compiled MetalFX scaler warm
+        # across repeated sequence calls while frame 0 always sets reset_history=True.
+        seq_session_id = f"seq:{scene.name}"
+
+        # One-time setup outside the frame loop so Cycles MetalRT BVH stays hot.
+        motion_shm_path = ""
+        if selected_mode == "metalfx_denoised":
+            assert metalfx_bin is not None
+            scene.render.resolution_x = eff_in_w
+            scene.render.resolution_y = eff_in_h
+            scene.cycles.use_denoising = False
+
+            gbuf_pipe = _DenoisedGBufferPipeline(scene, vl, eff_in_w, eff_in_h, tmpdir)
+            gbuf_pipe.setup()
+
+            motion_zeros = np.zeros((eff_in_h, eff_in_w, 2), dtype=np.float32)
+            motion_shm_path = write_shm_frame(motion_zeros, prefix="seq_mot")["shm_path"]
+            shared_shm_files.append(motion_shm_path)
+
+        elif selected_mode == "metalfx_spatial_oidn":
+            assert metalfx_bin is not None
+            scene.render.resolution_x = eff_in_w
+            scene.render.resolution_y = eff_in_h
+            _enable_cycles_oidn(scene, metalrt)
+            scene.compositing_node_group = None
+            scene.render.use_compositing = False
+            scene.render.use_file_extension = False
+            _set_image_settings(
+                scene,
+                file_format="OPEN_EXR",
+                color_depth="32",
+                color_mode="RGBA",
+                media_type="IMAGE",
+                exr_codec="NONE",
+            )
+        else:
+            scene.render.resolution_x = out_w
+            scene.render.resolution_y = out_h
+            _enable_cycles_oidn(scene, metalrt)
+
+        prev_vp: np.ndarray | None = None
+        manifest_path = os.path.join(tmpdir, "seq_metalfx_manifest.json")
+
+        for i in range(n_frames):
+            t_f0 = time.perf_counter()
+            frame_temp_shm = []
+            frame_out_path = os.path.join(abs_out_dir, f"frame_{i:04d}.png")
+            frame_spp = req_warmup_spp if i == 0 else req_steady_spp
+            angle_deg = (
+                0.0
+                if (n_frames <= 1 or abs(orbit_deg_f) < 1e-9)
+                else orbit_deg_f * (float(i) / float(n_frames - 1))
+            )
+
+            # Position camera smoothly around orbit_center (or leave untouched if static).
+            if abs(orbit_deg_f) >= 1e-9:
+                if abs(angle_deg) >= 1e-9:
+                    cam.matrix_world = _orbit_camera_world_matrix(
+                        orig_cam_eval_world, orbit_center, angle_deg
+                    )
+                else:
+                    cam.rotation_mode = orig_cam_rot_mode
+                    cam.location = orig_cam_loc
+                    cam.rotation_euler = orig_cam_rot_euler
+                    cam.rotation_quaternion = orig_cam_rot_quat
+                    cam.rotation_axis_angle = orig_cam_rot_axis
+                    cam.scale = orig_cam_scale
+                cam.update_tag()
+
+            cam.data.shift_x = orig_shift_x
+            cam.data.shift_y = orig_shift_y
+            depsgraph.update()
+
+            scene.cycles.samples = frame_spp
+
+            f_cycles_ms = 0.0
+            f_gbuffer_ms = 0.0
+            f_metalfx_ms = 0.0
+            f_encode_ms = 0.0
+            f_out_shm_path: str | None = None
+            f_shm_bytes = 0
+
+            try:
+                if selected_mode == "cycles_fallback":
+                    file_fmt, depth, color_mode = _infer_image_format(frame_out_path)
+                    scene.render.filepath = frame_out_path
+                    scene.cycles.seed = base_seed + i * 1009
+                    _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
+
+                    t_c0 = time.perf_counter()
+                    bpy.ops.render.render(write_still=True, scene=scene.name)
+                    f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+                    effective_color_pipeline = "blender_exact"
+
+                    if shm_out:
+                        t_e0 = time.perf_counter()
+                        rgba = load_image_rgba_f32(frame_out_path)
+                        shm_info = write_shm_frame(rgba, prefix=f"seq_fb_{i:04d}")
+                        f_out_shm_path = shm_info["shm_path"]
+                        f_shm_bytes = int(shm_info["shm_bytes"])
+                        f_encode_ms = (time.perf_counter() - t_e0) * 1000.0
+
+                elif selected_mode == "metalfx_spatial_oidn":
+                    assert metalfx_bin is not None
+                    low_exr = os.path.join(tmpdir, f"sp_{i:04d}.exr")
+                    scene.render.filepath = low_exr
+                    scene.cycles.seed = base_seed + i * 1009
+
+                    t_c0 = time.perf_counter()
+                    bpy.ops.render.render(write_still=True, scene=scene.name)
+                    f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+
+                    t_g0 = time.perf_counter()
+                    try:
+                        low_rgba = _load_exr_rgba_f32_fast(low_exr)
+                    finally:
+                        try:
+                            if os.path.exists(low_exr):
+                                os.unlink(low_exr)
+                        except OSError:
+                            pass
+                    in_shm_path = write_shm_frame(low_rgba, prefix=f"seq_sp_in_{i:04d}")["shm_path"]
+                    frame_temp_shm.append(in_shm_path)
+                    f_gbuffer_ms = (time.perf_counter() - t_g0) * 1000.0
+
+                    effective_color_pipeline, f_out_shm_path, f_shm_bytes, f_metalfx_ms, f_encode_ms = (
+                        _invoke_metalfx_spatial(
+                            scene=scene,
+                            metalfx_bin=metalfx_bin,
+                            mfx_info=mfx_info,
+                            in_shm_path=in_shm_path,
+                            out_w=out_w,
+                            out_h=out_h,
+                            abs_out=frame_out_path,
+                            shm_out=shm_out,
+                            color_pipeline_req=color_pipeline_req,
+                        )
+                    )
+                    if not shm_out and f_out_shm_path is not None:
+                        frame_temp_shm.append(f_out_shm_path)
+                        f_out_shm_path = None
+
+                else:
+                    assert metalfx_bin is not None and gbuf_pipe is not None
+                    # Compute unjittered world_to_view & view_proj for analytical camera motion.
+                    w2v_mat, _v2c_unjit, curr_vp, cam_world_rot = _compute_camera_matrices_metal(
+                        cam, depsgraph, eff_in_w, eff_in_h
+                    )
+                    world_to_view_cm = _matrix_to_col_major_list(w2v_mat)
+
+                    # Apply Halton sub-pixel jitter across multi-frame sequences for temporal AA/SR.
+                    jitter_x, jitter_y = (
+                        (0.0, 0.0) if i == 0 else _halton_jitter_pixels(i % 8, max(2, n_frames))
+                    )
+                    if jitter_x != 0.0 or jitter_y != 0.0:
+                        cam.data.shift_x = orig_shift_x - (jitter_x / shift_ref)
+                        cam.data.shift_y = orig_shift_y + (jitter_y / shift_ref)
+                        depsgraph.update()
+                    view_to_clip_cm = _view_to_clip_metal_col_major(cam, depsgraph, eff_in_w, eff_in_h)
+
+                    shm_paths, f_cycles_ms, f_gbuffer_ms = gbuf_pipe.render_and_write_shm(
+                        frame_tag=f"seq_{i:04d}",
+                        seed=base_seed + i * 1009,
+                        cam_world_rot=cam_world_rot,
+                        clip_start=clip_start,
+                        clip_end=clip_end,
+                        is_ortho=is_ortho,
+                    )
+                    frame_temp_shm.extend(shm_paths.values())
+
+                    is_reset = i == 0
+                    frame_entry: dict[str, Any] = {
+                        "color": shm_paths["color"],
+                        "depth": shm_paths["depth"],
+                        "motion": motion_shm_path,
+                        "diffuse_albedo": shm_paths["diffuse_albedo"],
+                        "specular_albedo": shm_paths["specular_albedo"],
+                        "normal": shm_paths["normal"],
+                        "roughness": shm_paths["roughness"],
+                        "jitter_x": jitter_x,
+                        "jitter_y": jitter_y,
+                        "motion_vector_scale_x": 1.0,
+                        "motion_vector_scale_y": 1.0,
+                        "reset_history": is_reset,
+                        "world_to_view": world_to_view_cm,
+                        "view_to_clip": view_to_clip_cm,
+                    }
+
+                    manifest_payload: dict[str, Any] = {
+                        "out_width": out_w,
+                        "out_height": out_h,
+                        "flip_y": True,
+                        "depth_reversed": False,
+                        "motion_vector_scale_x": 1.0,
+                        "motion_vector_scale_y": 1.0,
+                        "session_id": seq_session_id,
+                        "frames": [frame_entry],
+                    }
+
+                    if (not is_reset) and (prev_vp is not None):
+                        curr_inv_vp = _safe_invert_mat4(curr_vp)
+                        if curr_inv_vp is not None:
+                            prev_vp_cm = _matrix_to_col_major_list(prev_vp)
+                            curr_inv_vp_cm = _matrix_to_col_major_list(curr_inv_vp)
+                            frame_entry["motion_mode"] = "analytical"
+                            frame_entry["prev_view_proj"] = prev_vp_cm
+                            frame_entry["curr_inv_view_proj"] = curr_inv_vp_cm
+                            manifest_payload["motion_mode"] = "analytical"
+                            manifest_payload["prev_view_proj"] = prev_vp_cm
+                            manifest_payload["curr_inv_view_proj"] = curr_inv_vp_cm
+
+                    effective_color_pipeline, f_out_shm_path, f_shm_bytes, f_metalfx_ms, f_encode_ms = (
+                        _invoke_metalfx_denoised(
+                            scene=scene,
+                            metalfx_bin=metalfx_bin,
+                            mfx_info=mfx_info,
+                            manifest_path=manifest_path,
+                            manifest_payload=manifest_payload,
+                            abs_out=frame_out_path,
+                            shm_out=shm_out,
+                            color_pipeline_req=color_pipeline_req,
+                            session_id=seq_session_id,
+                        )
+                    )
+                    if not shm_out and f_out_shm_path is not None:
+                        frame_temp_shm.append(f_out_shm_path)
+                        f_out_shm_path = None
+
+                    prev_vp = curr_vp.copy()
+            finally:
+                # Immediately unlink per-frame temporary SHM inputs to bound /tmp usage.
+                _unlink_paths(frame_temp_shm)
+                frame_temp_shm = []
+
+            f_total_ms = (time.perf_counter() - t_f0) * 1000.0
+            frame_rec: dict[str, Any] = {
+                "index": i,
+                "angle_deg": round(angle_deg, 4),
+                "output_path": frame_out_path,
+                "samples": int(frame_spp),
+                "cycles_ms": round(f_cycles_ms, 3),
+                "gbuffer_ms": round(f_gbuffer_ms, 3),
+                "metalfx_ms": round(f_metalfx_ms, 3),
+                "encode_ms": round(f_encode_ms, 3),
+                "total_ms": round(f_total_ms, 3),
+            }
+            if shm_out and f_out_shm_path is not None:
+                frame_rec["shm_path"] = f_out_shm_path
+                frame_rec["shm_bytes"] = f_shm_bytes
+            frame_results.append(frame_rec)
+
+        total_ms = (time.perf_counter() - t_seq0) * 1000.0
+        avg_frame_ms = total_ms / float(n_frames)
+        if n_frames > 1:
+            steady_frame_ms = sum(f["total_ms"] for f in frame_results[1:]) / float(n_frames - 1)
+        else:
+            steady_frame_ms = frame_results[0]["total_ms"]
+        fps = (1000.0 / steady_frame_ms) if steady_frame_ms > 0.0 else 0.0
+
+        return {
+            "frames": frame_results,
+            "frame_count": n_frames,
+            "res": [out_w, out_h],
+            "internal_res": [eff_in_w, eff_in_h],
+            "warmup_samples": int(req_warmup_spp),
+            "samples": int(req_steady_spp),
+            "mode_used": selected_mode,
+            "color_pipeline": effective_color_pipeline,
+            "total_ms": round(total_ms, 3),
+            "avg_frame_ms": round(avg_frame_ms, 3),
+            "steady_frame_ms": round(steady_frame_ms, 3),
+            "fps": round(fps, 3),
+            "metalrt": is_metalrt_active(),
+        }
+
+    finally:
+        # Atomically restore camera transform, shift, scene, view-layer, and compositor state.
+        cam.data.shift_x = orig_shift_x
+        cam.data.shift_y = orig_shift_y
+        cam.rotation_mode = orig_cam_rot_mode
+        cam.location = orig_cam_loc
+        cam.rotation_euler = orig_cam_rot_euler
+        cam.rotation_quaternion = orig_cam_rot_quat
+        cam.rotation_axis_angle = orig_cam_rot_axis
+        cam.scale = orig_cam_scale
+        cam.update_tag()
+
+        vl.cycles.denoising_store_passes = orig_store_denoise_passes
+        vl.use_pass_diffuse_color = orig_pass_diff_col
+        vl.use_pass_glossy_color = orig_pass_gloss_col
+        vl.use_pass_z = orig_pass_z
+        vl.use_pass_normal = orig_pass_normal
+        if hasattr(vl, "use_pass_vector"):
+            vl.use_pass_vector = orig_pass_vector
+
+        scene.compositing_node_group = orig_comp_ng
+        scene.render.use_compositing = orig_use_comp
+        if gbuf_pipe is not None:
+            gbuf_pipe.cleanup()
+
+        scene.render.engine = orig_engine
+        scene.camera = orig_cam
+        scene.render.resolution_x = orig_rx
+        scene.render.resolution_y = orig_ry
+        scene.render.resolution_percentage = orig_pct
+        scene.render.use_border = orig_border
+        scene.render.use_crop_to_border = orig_crop
+        scene.render.filepath = orig_fp
+        scene.render.use_file_extension = orig_use_ext
+        _restore_image_settings(scene, orig_ims)
+
+        scene.cycles.samples = orig_samples
+        scene.cycles.seed = orig_seed
+        scene.cycles.use_adaptive_sampling = orig_adaptive
+        scene.cycles.use_denoising = orig_denoise
+        if orig_denoiser is not None and hasattr(scene.cycles, "denoiser"):
+            try:
+                scene.cycles.denoiser = orig_denoiser
+            except Exception:
+                pass
+        if orig_denoise_gpu is not None and hasattr(scene.cycles, "denoising_use_gpu"):
+            try:
+                scene.cycles.denoising_use_gpu = orig_denoise_gpu
+            except Exception:
+                pass
+        if orig_denoise_qual is not None and hasattr(scene.cycles, "denoising_quality"):
+            try:
+                scene.cycles.denoising_quality = orig_denoise_qual
+            except Exception:
+                pass
+        if orig_curve_shape is not None and hasattr(scene, "cycles_curves"):
+            try:
+                scene.cycles_curves.shape = orig_curve_shape
+            except Exception:
+                pass
+
+        try:
+            depsgraph.update()
+        except Exception:
+            pass
+
+        _unlink_paths(frame_temp_shm)
+        _unlink_paths(shared_shm_files)
+        shutil.rmtree(tmpdir, ignore_errors=True)

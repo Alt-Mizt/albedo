@@ -1335,6 +1335,18 @@ def dispatch(method, params):
         if method == "render.turbo":
             time.sleep(0.01)
             return {"output_path": params.get("output_path", "turbo.png"), "elapsed_ms": 5.0, "mode": params.get("mode", "auto"), "backend": "metalfx_denoised"}
+        if method == "render.sequence":
+            time.sleep(0.01)
+            return {"output_dir": params.get("output_dir", "/tmp/seq"), "frames": params.get("frames", 8), "elapsed_ms": 12.0}
+        if method == "render.lookdev":
+            time.sleep(0.005)
+            return {"output_path": params.get("output_path"), "output_dir": params.get("output_dir"), "elapsed_ms": 3.0}
+        if method == "scene.memory_audit":
+            return {"session": params.get("session", "default"), "total_bytes": 1024, "ok": True}
+        if method == "scene.compress":
+            return {"session": params.get("session", "default"), "reclaimed_bytes": 512, "ok": True}
+        if method == "solve.differentiable":
+            return {"session": params.get("session", "default"), "applied": params.get("apply", True), "ok": True}
         if method == "solve_lighting":
             return {"lights": params.get("lights") or ["Key", "Rim"], "solved_weights": [1.4, 0.4], "solve_ms": 1.0}
         if method == "scene.apply_ir":
@@ -1581,9 +1593,50 @@ if os.path.exists(args.socket):
             ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
         ));
 
-        // Lightweight / cleanup calls must still succeed so agents can release memory.
+        let seq_err = client
+            .call(
+                "render.sequence",
+                json!({"output_dir": "/tmp/seq", "res": [1280, 960], "frames": 8}),
+            )
+            .expect_err("render.sequence must be rejected under hard budget");
+        assert!(matches!(
+            seq_err,
+            ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
+        ));
+
+        let lookdev_err = client
+            .call(
+                "render.lookdev",
+                json!({"output_path": "look.png", "res": [1280, 960]}),
+            )
+            .expect_err("render.lookdev must be rejected under hard budget");
+        assert!(matches!(
+            lookdev_err,
+            ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
+        ));
+
+        let diff_err = client
+            .call(
+                "solve.differentiable",
+                json!({"target_image": "ref.png", "parameters": [], "apply": false}),
+            )
+            .expect_err("solve.differentiable must be rejected under hard budget");
+        assert!(matches!(
+            diff_err,
+            ProtoError::Rpc(RpcError { code, .. }) if code == ERR_MEMORY_BUDGET
+        ));
+
+        // Lightweight / diagnostic / memory-reclamation calls must NEVER be blocked by the hard watermark.
         let pong = client.call("ping", json!({})).expect("ping allowed");
         assert_eq!(pong["ok"], json!(true));
+        let audit = client
+            .call("scene.memory_audit", json!({"session": "default"}))
+            .expect("scene.memory_audit allowed under hard budget");
+        assert_eq!(audit["ok"], json!(true));
+        let compress = client
+            .call("scene.compress", json!({"session": "default"}))
+            .expect("scene.compress allowed under hard budget");
+        assert_eq!(compress["ok"], json!(true));
         let close = client
             .call("session.close", json!({"session": "default"}))
             .expect("session.close allowed");
@@ -1592,7 +1645,7 @@ if os.path.exists(args.socket):
         let status: ArbiterStatus = client
             .call_typed("arbiter.status", &json!({}))
             .expect("status");
-        assert_eq!(status.rejected_memory_requests, 3);
+        assert_eq!(status.rejected_memory_requests, 6);
         hard_handle.shutdown();
 
         // Case 2: Soft watermark triggers automatic eviction while still admitting the job.
@@ -1775,6 +1828,19 @@ if os.path.exists(args.socket):
                 "branch.checkout",
                 json!({"session": "shared", "agent_id": "agent_b", "commit_id": "c-1"}),
             ),
+            (
+                "scene.compress",
+                json!({"session": "shared", "agent_id": "agent_b", "max_tex_res": 2048}),
+            ),
+            (
+                "solve.differentiable",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_b",
+                    "target_image": "ref.png",
+                    "parameters": [{"kind": "light_energy", "target": "Key"}]
+                }),
+            ),
         ] {
             let err = agent_b
                 .call(method, params)
@@ -1785,7 +1851,43 @@ if os.path.exists(args.socket):
             );
         }
 
-        // 4) Agent A (the lease owner) can mutate its leased objects and checkout cleanly.
+        // Dry-run solve.differentiable (apply=false) is allowed for agent_b even on leased targets.
+        let dry_diff = agent_b
+            .call(
+                "solve.differentiable",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_b",
+                    "target_image": "ref.png",
+                    "apply": false,
+                    "parameters": [{"kind": "light_energy", "target": "Key"}]
+                }),
+            )
+            .expect("dry-run solve.differentiable allowed");
+        assert_eq!(dry_diff["ok"], json!(true));
+
+        // 4) Agent A (the lease owner) can mutate its leased objects, compress, solve-diff, and checkout cleanly.
+        let comp_ok = agent_a
+            .call(
+                "scene.compress",
+                json!({"session": "shared", "agent_id": "agent_a", "max_tex_res": 2048}),
+            )
+            .expect("owner scene.compress allowed");
+        assert_eq!(comp_ok["ok"], json!(true));
+
+        let diff_ok = agent_a
+            .call(
+                "solve.differentiable",
+                json!({
+                    "session": "shared",
+                    "agent_id": "agent_a",
+                    "target_image": "ref.png",
+                    "apply": true,
+                    "parameters": [{"kind": "light_energy", "target": "Key"}]
+                }),
+            )
+            .expect("owner solve.differentiable allowed");
+        assert_eq!(diff_ok["ok"], json!(true));
         let applied = agent_a
             .call(
                 "scene.apply_ir",

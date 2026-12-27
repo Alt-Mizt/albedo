@@ -1,0 +1,109 @@
+Subject: [PATCH] Cycles: Wait directly on the Metal wavefront fence
+
+E0. Remove the listener queue and semaphore relay from each submitted
+batch. Both encoders still end before the same monotonic event. A
+missing event, older OS or timeout must wait for terminal command
+buffer status before release, deferred frees, profiling or CPU access.
+
+load_image_info already synchronizes before updating shared memory.
+Drop only the empty second sync in init_execution. Retain every actual
+readback, capture, per-kernel debug and image mutation boundary.
+
+diff --git a/intern/cycles/device/metal/queue.h b/intern/cycles/device/metal/queue.h
+index 1948a4d2c291..b7146aae7e68 100644
+--- a/intern/cycles/device/metal/queue.h
++++ b/intern/cycles/device/metal/queue.h
+@@ -72,13 +72,8 @@ class MetalDeviceQueue : public DeviceQueue {
+   id<MTLBlitCommandEncoder> mtlBlitEncoder_ = nil;
+   API_AVAILABLE(macos(10.14), ios(14.0))
+   id<MTLSharedEvent> shared_event_ = nil;
+-  API_AVAILABLE(macos(10.14), ios(14.0))
+-  MTLSharedEventListener *shared_event_listener_ = nil;
+   MetalDispatchPipeline active_pipelines_[DEVICE_KERNEL_NUM];
+ 
+-  dispatch_queue_t event_queue_;
+-  dispatch_semaphore_t wait_semaphore_;
+-
+   uint64_t shared_event_id_;
+   uint64_t command_buffers_submitted_ = 0;
+   uint64_t command_buffers_completed_ = 0;
+diff --git a/intern/cycles/device/metal/queue.mm b/intern/cycles/device/metal/queue.mm
+index f62b122cc540..6588178de298 100644
+--- a/intern/cycles/device/metal/queue.mm
++++ b/intern/cycles/device/metal/queue.mm
+@@ -34,12 +34,6 @@
+     shared_event_ = [mtlDevice_ newSharedEvent];
+     shared_event_id_ = 1;
+ 
+-    /* Shareable event listener */
+-    event_queue_ = dispatch_queue_create("com.cycles.metal.event_queue", nullptr);
+-    shared_event_listener_ = [[MTLSharedEventListener alloc] initWithDispatchQueue:event_queue_];
+-
+-    wait_semaphore_ = dispatch_semaphore_create(0);
+-
+     if (auto *str = getenv("CYCLES_METAL_PROFILING")) {
+       if (atoi(str) && [mtlDevice_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+       {
+@@ -204,7 +198,6 @@
+   close_compute_encoder();
+   close_blit_encoder();
+ 
+-  [shared_event_listener_ release];
+   [shared_event_ release];
+   [command_buffer_desc_ release];
+ 
+@@ -397,11 +390,13 @@ static void zero_resource(void *address_in_arg_buffer, int index = 0)
+     write_resource(blas_array, metal_device_->blas_array[slot], slot);
+   }
+ 
+-  /* Populate image bindings. */
++  /* load_image_info drains pending kernels before changing shared bindings. Its
++   * remaining allocations and CPU writes do not encode any GPU commands. */
+   load_image_info();
+-
+-  /* Synchronize memory copies. */
+-  synchronize();
++  if (LOG_IS_ON(LOG_LEVEL_TRACE)) {
++    /* Keep the original timing boundary so image setup is not charged to the next kernel. */
++    debug_synchronize();
++  }
+ }
+ 
+ void MetalDeviceQueue::load_image_info()
+@@ -703,18 +698,25 @@ static void zero_resource(void *address_in_arg_buffer, int index = 0)
+     if (mtlCommandBuffer_) {
+       scoped_timer timer;
+ 
+-      uint64_t shared_event_id_ = this->shared_event_id_++;
+-
+-      __block dispatch_semaphore_t block_sema = wait_semaphore_;
+-      [shared_event_ notifyListener:shared_event_listener_
+-                            atValue:shared_event_id_
+-                              block:^(id<MTLSharedEvent> /*sharedEvent*/, uint64_t /*value*/) {
+-                                dispatch_semaphore_signal(block_sema);
+-                              }];
+-
+-      [mtlCommandBuffer_ encodeSignalEvent:shared_event_ value:shared_event_id_];
++      /* Wait on the same end-of-buffer event directly. The listener used to wake a
++       * second CPU thread just to signal a semaphore back to this one. */
++      const uint64_t value = shared_event_id_++;
++      if (shared_event_) {
++        [mtlCommandBuffer_ encodeSignalEvent:shared_event_ value:value];
++      }
+       [mtlCommandBuffer_ commit];
+-      dispatch_semaphore_wait(wait_semaphore_, DISPATCH_TIME_FOREVER);
++
++      bool signaled = false;
++      if (@available(macos 12.0, ios 15.0, *)) {
++        signaled = shared_event_ && [shared_event_ waitUntilSignaledValue:value timeoutMS:1000];
++      }
++      if (!signaled) {
++        /* A timeout (including an aborted event signal) is never a readback fence. */
++        [mtlCommandBuffer_ waitUntilCompleted];
++        if (mtlCommandBuffer_.status == MTLCommandBufferStatusError) {
++          metal_device_->set_error("Metal command buffer failed before synchronization");
++        }
++      }
+ 
+       [mtlCommandBuffer_ release];
+ 

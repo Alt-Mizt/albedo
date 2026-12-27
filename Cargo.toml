@@ -4,6 +4,7 @@ members = [
     "crates/albedo-proto",
     "crates/albedo-arbiter",
     "crates/albedo-store",
+    "crates/albedo-sync",
     "crates/albedo-cli",
 ]
 

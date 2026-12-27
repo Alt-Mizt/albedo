@@ -1,0 +1,377 @@
+Subject: [PATCH] Cycles: Reuse a verified persistent camera and light rig
+
+E0. CYCLES_ALBEDO_FAST_SYNC=1 only admits one evaluated batch after a
+successful full offline sync on the same graph and view layer. Match
+the complete type-tag set to the actual updated IDs, then check identity,
+transform-only object flags and unchanged light classes before writing.
+Relations changes tag the scene, so addition and deletion fall back even
+when a deleted object is missing from the iterator.
+
+BlenderSession already updates the camera before sync_data. Reuse the
+normal light geometry converter for node-free lights (constant emission
+shader), and tag transformed light objects. Do not run deletion sweeps
+on partial use sets. Motion, time, culling, instancing, subdivision,
+layer attributes and ambiguous updates take the full path.
+
+diff --git a/intern/cycles/blender/geometry.cpp b/intern/cycles/blender/geometry.cpp
+index f6fd69a479d0..3188f3bf2c0d 100644
+--- a/intern/cycles/blender/geometry.cpp
++++ b/intern/cycles/blender/geometry.cpp
+@@ -199,7 +199,7 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
+ 
+     if (geom->is_light()) {
+       Light *light = static_cast<Light *>(geom);
+-      sync_light(b_ob_info, light);
++      sync_light(*b_ob_info.object_data, light);
+     }
+     else if (geom_type == Geometry::HAIR) {
+       Hair *hair = static_cast<Hair *>(geom);
+diff --git a/intern/cycles/blender/id_map.h b/intern/cycles/blender/id_map.h
+index a0b9ee9529d2..ca13e6c0020b 100644
+--- a/intern/cycles/blender/id_map.h
++++ b/intern/cycles/blender/id_map.h
+@@ -64,6 +64,17 @@ template<typename K, typename T, typename Flags = uint> class id_map {
+     return !(b_recalc.empty());
+   }
+ 
++  /* A partial update neither discovers users nor retires any scene nodes. */
++  void clear_recalc()
++  {
++    b_recalc.clear();
++  }
++
++  bool has_flags() const
++  {
++    return !flags.empty();
++  }
++
+   void pre_sync()
+   {
+     used_set.clear();
+diff --git a/intern/cycles/blender/light.cpp b/intern/cycles/blender/light.cpp
+index 24dc771019b1..79f545af6138 100644
+--- a/intern/cycles/blender/light.cpp
++++ b/intern/cycles/blender/light.cpp
+@@ -13,9 +13,9 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+-void BlenderSync::sync_light(BObjectInfo &b_ob_info, Light *light)
++void BlenderSync::sync_light(blender::ID &b_id, Light *light)
+ {
+-  blender::Light &b_light = *blender::id_cast<blender::Light *>(b_ob_info.object_data);
++  blender::Light &b_light = blender::id_cast<blender::Light &>(b_id);
+ 
+   light->name = b_light.id.name + 2;
+ 
+diff --git a/intern/cycles/blender/sync.cpp b/intern/cycles/blender/sync.cpp
+index 423a09e5451a..aeb213d4bcdb 100644
+--- a/intern/cycles/blender/sync.cpp
++++ b/intern/cycles/blender/sync.cpp
+@@ -6,6 +6,8 @@
+ #include "BKE_geometry_set.hh"
+ #include "BKE_object_types.hh"
+ #include "BKE_scene.hh"
++#include "BKE_idtype.hh"
++#include "DNA_light_types.h"
+ #include "DEG_depsgraph_query.hh"
+ #include "DNA_scene_types.h"
+ #include "DNA_userdef_types.h"
+@@ -42,6 +44,9 @@
+ #include "util/hash.h"
+ #include "util/log.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ CCL_NAMESPACE_BEGIN
+ 
+ static const char *cryptomatte_prefix = "Crypto";
+@@ -89,12 +94,17 @@ void BlenderSync::reset(blender::Main &b_data, blender::Scene &b_scene)
+    * for example after undo.
+    * Note that we do not modify the `has_updates_` flag here because the sync
+    * reset is also used during viewport navigation. */
++  if (this->b_data != &b_data || this->b_scene != &b_scene) {
++    rig_graph_ = nullptr;
++  }
++  rig_updates_.clear();
+   this->b_data = &b_data;
+   this->b_scene = &b_scene;
+ }
+ 
+ void BlenderSync::tag_update()
+ {
++  rig_updates_.clear();
+   has_updates_ = true;
+ }
+ 
+@@ -115,6 +125,13 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
+   blender::Object *b_dicing_camera_object = get_dicing_camera_object(b_v3d, b_rv3d);
+   bool dicing_camera_updated = false;
+ 
++  /* Reuse the stock updated-ID walk. Never combine multiple pending evaluations. */
++  rig_updates_.clear();
++  const bool track_rig = !has_updates_ && rig_graph_ == &b_depsgraph && !b_v3d;
++  if (track_rig) {
++    rig_evaluation_ = DEG_get_update_count(&b_depsgraph);
++  }
++
+   /* Iterate over all blender::IDs in this depsgraph. */
+   blender::DEGIDIterData deg_iter_data{};
+   deg_iter_data.graph = &b_depsgraph;
+@@ -132,6 +149,10 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
+      * `has_updates_` flag. */
+     has_updates_ = true;
+ 
++    if (track_rig) {
++      rig_updates_.push_back(b_id);
++    }
++
+     const bool updated_shading = ((b_id->recalc & (blender::ID_RECALC_SHADING |
+                                                    blender::ID_RECALC_ANIMATION)) != 0);
+ 
+@@ -244,6 +265,11 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
+   }
+   ITER_END;
+ 
++  /* Even if every tagged ID was deleted, a type tag must force a full sync. */
++  if (track_rig && rig_updates_.empty() && blender::DEG_id_type_any_updated(&b_depsgraph)) {
++    has_updates_ = true;
++  }
++
+   if (use_adaptive_subdivision) {
+     /* Mark all meshes as needing to be exported again if dicing changed. */
+     blender::PointerRNA scene_rna_ptr = RNA_id_pointer_create(&b_scene->id);
+@@ -265,7 +291,12 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
+       dicing_prop_changed = true;
+     }
+ 
+-    if ((dicing_camera_updated && !region_view3d_navigating_or_transforming(b_rv3d)) ||
++    /* A cached rig guarantees that the last sync contained no subdivided meshes. */
++    if (dicing_prop_changed) {
++      rig_updates_.clear();
++    }
++    if ((dicing_camera_updated && !track_rig &&
++         !region_view3d_navigating_or_transforming(b_rv3d)) ||
+         dicing_prop_changed)
+     {
+       has_updates_ = true;
+@@ -294,6 +325,147 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
+   }
+ }
+ 
++/* Only these three ID codes are candidates. This also rejects type-only tags
++ * for removed IDs, which cannot appear in the iterator over surviving IDs. */
++static bool only_rig_types_updated(blender::Depsgraph &graph,
++                                   const bool camera,
++                                   const bool light,
++                                   const bool object)
++{
++  int index = 0;
++  while (const short code = blender::BKE_idtype_idcode_iter_step(&index)) {
++    const bool seen = (code == blender::ID_CA && camera) || (code == blender::ID_LA && light) ||
++                      (code == blender::ID_OB && object);
++    if (blender::DEG_id_type_updated(&graph, code) != seen) {
++      return false;
++    }
++  }
++  return camera || light || object;
++}
++
++void BlenderSync::remember_rig(blender::Depsgraph &graph, blender::ViewLayer &layer)
++{
++  blender::Object *camera = get_camera_object(nullptr, nullptr);
++  if (!camera || !object_is_camera(*camera) || shader_map.has_flags() || world_recalc) {
++    return;
++  }
++  rig_[&camera->id] = {camera->id.session_uid, camera->data, nullptr, 0, false};
++  rig_[camera->data] = {camera->data->session_uid, camera->data, nullptr, 0, false};
++
++  for (const auto &[key, object] : object_map.key_to_scene_data()) {
++    Geometry *geom = object->get_geometry();
++    if (!geom || key.ob != key.parent ||
++        (geom->is_mesh() && static_cast<Mesh *>(geom)->get_subdivision_type() !=
++                                Mesh::SUBDIVISION_NONE))
++    {
++      return;
++    }
++    if (!geom->is_light() || geom->geometry_type == Geometry::BACKGROUND_LIGHT) {
++      continue;
++    }
++    auto *ob = static_cast<blender::Object *>(key.ob);
++    if (ob->type != blender::OB_LAMP || !object_is_light(*ob) || rig_.contains(ob->data) ||
++        BKE_object_is_modified(*ob))
++    {
++      return;
++    }
++    const auto *light = blender::id_cast<blender::Light *>(ob->data);
++    RigEntry entry{
++        ob->id.session_uid, ob->data, object, int(light->type), light->nodetree != nullptr};
++    rig_[&ob->id] = entry;
++    entry.uid = ob->data->session_uid;
++    rig_[ob->data] = entry;
++  }
++  rig_graph_ = &graph;
++  rig_layer_ = &layer;
++}
++
++bool BlenderSync::sync_rig(blender::Depsgraph &graph, blender::ViewLayer &layer)
++{
++  if (rig_updates_.empty() || rig_graph_ != &graph || rig_layer_ != &layer ||
++      rig_evaluation_ != DEG_get_update_count(&graph) || view_layer.name != layer.name ||
++      scene->need_motion() != Scene::MOTION_NONE || world_recalc || progress.get_cancel())
++  {
++    return false;
++  }
++
++  /* Check both ends of the object-to-data link, including address reuse after edits. */
++  const auto matches_object = [this](blender::Object *ob) {
++    if (!ob || !ob->data) {
++      return false;
++    }
++    const auto object = rig_.find(&ob->id);
++    const auto data = rig_.find(ob->data);
++    return object != rig_.end() && data != rig_.end() &&
++           object->second.uid == ob->id.session_uid && object->second.data == ob->data &&
++           data->second.uid == ob->data->session_uid && object->second.object == data->second.object;
++  };
++  blender::Object *active_camera = get_camera_object(nullptr, nullptr);
++  if (!matches_object(active_camera) || !object_is_camera(*active_camera)) {
++    return false;
++  }
++
++  /* Validate the whole batch before mutating a single Cycles node. */
++  bool camera = false, light = false, object = false;
++  for (blender::ID *id : rig_updates_) {
++    const auto it = rig_.find(id);
++    if (it == rig_.end() || it->second.uid != id->session_uid) {
++      return false;
++    }
++    const RigEntry &entry = it->second;
++    if (GS(id->name) == blender::ID_OB) {
++      auto *ob = blender::id_cast<blender::Object *>(id);
++      constexpr uint allowed = blender::ID_RECALC_TRANSFORM | blender::ID_RECALC_SYNC_TO_EVAL;
++      if (!matches_object(ob) ||
++          (entry.object ? ob->type != blender::OB_LAMP : ob != active_camera) ||
++          !(id->recalc & blender::ID_RECALC_TRANSFORM) || (id->recalc & ~allowed) ||
++          (ob->transflag & blender::OB_DUPLI))
++      {
++        return false;
++      }
++      object = true;
++    }
++    else if (GS(id->name) == blender::ID_LA) {
++      const auto *la = blender::id_cast<blender::Light *>(id);
++      /* Without a node tree the light shader is constant unit emission.
++       * All variable parameters, including energy, live in the light geometry. */
++      if (!entry.object || entry.has_nodes || la->nodetree || entry.light_type != la->type) {
++        return false;
++      }
++      light = true;
++    }
++    else if (GS(id->name) == blender::ID_CA && id == active_camera->data) {
++      camera = true;
++    }
++    else {
++      return false;
++    }
++  }
++  if (!only_rig_types_updated(graph, camera, light, object)) {
++    return false;
++  }
++
++  /* BlenderSession::render has already called sync_camera for this exact view. */
++  for (blender::ID *id : rig_updates_) {
++    Object *ob = rig_.at(id).object;
++    if (!ob) {
++      continue;
++    }
++    if (GS(id->name) == blender::ID_LA) {
++      sync_light(*id, static_cast<Light *>(ob->get_geometry()));
++    }
++    else {
++      ob->set_tfm(get_transform(blender::id_cast<blender::Object *>(id)->object_to_world()));
++    }
++    ob->tag_update(scene);
++  }
++  /* post_sync() would delete unchanged nodes because we did not visit them. */
++  shader_map.clear_recalc();
++  object_map.clear_recalc();
++  geometry_map.clear_recalc();
++  return true;
++}
++
+ void BlenderSync::sync_data(blender::RenderData &b_render,
+                             blender::Depsgraph &b_depsgraph,
+                             blender::bScreen *b_screen,
+@@ -326,6 +498,22 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
+    * implicit check on whether it is a background render or not. What is the nicer thing here? */
+   const bool background = !b_v3d;
+ 
++  const char *opt_in = background && !preview && !b_bake_target &&
++                               (b_render.mode & blender::R_PERSISTENT_DATA) ?
++                           std::getenv("CYCLES_ALBEDO_FAST_SYNC") :
++                           nullptr;
++  const bool enabled = opt_in && std::strcmp(opt_in, "1") == 0 &&
++                       !(b_render.mode & blender::R_SIMPLIFY) &&
++                       !(b_render.scemode & blender::R_MULTIVIEW);
++  if (enabled && !frame_update && !auto_refresh_update && sync_rig(b_depsgraph, b_view_layer)) {
++    rig_updates_.clear();
++    has_updates_ = false;
++    return;
++  }
++
++  rig_graph_ = nullptr;
++  rig_updates_.clear();
++  rig_.clear();
+   sync_scene_attributes();
+   sync_view_layer(b_view_layer);
+   sync_integrator(b_view_layer, background, denoise_device_info);
+@@ -343,6 +531,10 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
+    * false = don't delete unused shaders, not supported. */
+   shader_map.post_sync(false);
+ 
++  if (enabled && !progress.get_cancel() && scene->need_motion() == Scene::MOTION_NONE) {
++    remember_rig(b_depsgraph, b_view_layer);
++  }
++
+   LOG_INFO << "Total time spent synchronizing data: " << timer.get_time();
+ 
+   has_updates_ = false;
+diff --git a/intern/cycles/blender/sync.h b/intern/cycles/blender/sync.h
+index 0abd4e65f49a..cd147deb88af 100644
+--- a/intern/cycles/blender/sync.h
++++ b/intern/cycles/blender/sync.h
+@@ -221,7 +221,7 @@ class BlenderSync {
+ 
+   /* Light */
+   Geometry *create_light(BObjectInfo &b_ob_info);
+-  void sync_light(BObjectInfo &b_ob_info, Light *light);
++  void sync_light(blender::ID &b_id, Light *light);
+   void sync_background_light(blender::bScreen *b_screen, blender::View3D *b_v3d);
+ 
+   /* Particles */
+@@ -300,6 +300,23 @@ class BlenderSync {
+    * synchronized at all. */
+   bool has_updates_ = true;
+ 
++  /* Only populated after a complete persistent, single-view sync. ID keys are
++   * compared against live evaluated IDs, never dereferenced across evaluations. */
++  struct RigEntry {
++    uint uid;
++    blender::ID *data;
++    Object *object; /* Null for the camera. */
++    int light_type;
++    bool has_nodes;
++  };
++  map<blender::ID *, RigEntry> rig_;
++  blender::Depsgraph *rig_graph_ = nullptr;
++  blender::ViewLayer *rig_layer_ = nullptr;
++  vector<blender::ID *> rig_updates_;
++  uint64_t rig_evaluation_ = 0;
++  void remember_rig(blender::Depsgraph &graph, blender::ViewLayer &layer);
++  bool sync_rig(blender::Depsgraph &graph, blender::ViewLayer &layer);
++
+   float frame_last_synced = 0;
+ };
+ 

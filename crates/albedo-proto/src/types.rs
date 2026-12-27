@@ -27,6 +27,11 @@ pub const METHOD_LEASE_LIST: &str = "lease.list";
 pub const METHOD_SCENE_SKELETON: &str = "scene.skeleton";
 pub const METHOD_SCENE_IMPACT: &str = "scene.impact";
 pub const METHOD_AGENT_OPTIMIZE_UNTIL: &str = "agent.optimize_until";
+pub const METHOD_RENDER_SEQUENCE: &str = "render.sequence";
+pub const METHOD_RENDER_LOOKDEV: &str = "render.lookdev";
+pub const METHOD_SCENE_MEMORY_AUDIT: &str = "scene.memory_audit";
+pub const METHOD_SCENE_COMPRESS: &str = "scene.compress";
+pub const METHOD_SOLVE_DIFFERENTIABLE: &str = "solve.differentiable";
 
 /// Control-plane status and store methods intercepted by the Rust arbiter.
 pub const METHOD_ARBITER_STATUS: &str = "arbiter.status";
@@ -290,6 +295,114 @@ pub struct RenderTurboParams {
     pub shm_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_pipeline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_history: Option<bool>,
+}
+
+/// Parameters for `render.sequence` (multi-frame temporal MetalFX orbit sequence).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderSequenceParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub output_dir: String,
+    #[serde(default)]
+    pub shm_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_pipeline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_shape: Option<String>,
+}
+
+/// Parameters for `render.lookdev` (fast EEVEE Next Metal lookdev frame or multi-angle turntable).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderLookdevParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub shm_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raytracing: Option<bool>,
+}
+
+/// Parameters for `scene.memory_audit` (scene datablock memory breakdown).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneMemoryAuditParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+}
+
+/// Parameters for `scene.compress` (scene memory reclamation via deduplication, downscaling, and purging).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneCompressParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_meshes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tex_res: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_orphans: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_shape: Option<String>,
+}
+
+/// Parameters for `solve.differentiable` (visual inverse rendering parameter solver).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolveDifferentiableParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub target_image: String,
+    pub parameters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 /// Parameters for `branch.snapshot`.
@@ -521,6 +634,14 @@ mod tests {
         assert!(minimal.mode.is_none());
         assert!(minimal.jitter_frames.is_none());
         assert!(minimal.curve_shape.is_none());
+        assert!(minimal.color_pipeline.is_none());
+        assert!(minimal.session_history.is_none());
+        assert!(minimal.reset_history.is_none());
+
+        let min_json = serde_json::to_value(&minimal).expect("serialize minimal turbo");
+        assert!(min_json.get("color_pipeline").is_none());
+        assert!(min_json.get("session_history").is_none());
+        assert!(min_json.get("reset_history").is_none());
 
         let full = RenderTurboParams {
             session: "studio".into(),
@@ -533,11 +654,145 @@ mod tests {
             output_path: "/tmp/turbo_out.png".into(),
             shm_out: true,
             curve_shape: Some("RIBBONS".into()),
+            color_pipeline: Some("fast_agx".into()),
+            session_history: Some(true),
+            reset_history: Some(false),
         };
         let encoded = serde_json::to_string(&full).expect("serialize render turbo");
         let decoded: RenderTurboParams =
             serde_json::from_str(&encoded).expect("deserialize render turbo");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn milestone4_rpc_params_round_trip() {
+        assert_eq!(METHOD_RENDER_SEQUENCE, "render.sequence");
+        assert_eq!(METHOD_RENDER_LOOKDEV, "render.lookdev");
+        assert_eq!(METHOD_SCENE_MEMORY_AUDIT, "scene.memory_audit");
+        assert_eq!(METHOD_SCENE_COMPRESS, "scene.compress");
+        assert_eq!(METHOD_SOLVE_DIFFERENTIABLE, "solve.differentiable");
+
+        // 1) render.sequence
+        let seq_min: RenderSequenceParams =
+            serde_json::from_str(r#"{"output_dir":"/tmp/seq"}"#).expect("sequence defaults");
+        assert_eq!(seq_min.session, DEFAULT_SESSION);
+        assert_eq!(seq_min.output_dir, "/tmp/seq");
+        assert!(!seq_min.shm_out);
+        assert!(seq_min.frames.is_none());
+        assert!(seq_min.color_pipeline.is_none());
+
+        let seq_full = RenderSequenceParams {
+            session: "orbit".into(),
+            camera: Some("OrbitCam".into()),
+            res: Some([1280, 960]),
+            frames: Some(12),
+            orbit_deg: Some(90.0),
+            warmup_samples: Some(16),
+            samples: Some(4),
+            scale: Some(0.5),
+            mode: Some("denoised".into()),
+            output_dir: "/tmp/orbit_seq".into(),
+            shm_out: true,
+            color_pipeline: Some("fast_agx".into()),
+            curve_shape: Some("RIBBONS".into()),
+        };
+        let seq_enc = serde_json::to_string(&seq_full).expect("serialize sequence");
+        let seq_dec: RenderSequenceParams =
+            serde_json::from_str(&seq_enc).expect("deserialize sequence");
+        assert_eq!(seq_dec, seq_full);
+
+        // 2) render.lookdev
+        let lookdev_min: RenderLookdevParams =
+            serde_json::from_str(r#"{}"#).expect("lookdev defaults");
+        assert_eq!(lookdev_min.session, DEFAULT_SESSION);
+        assert!(!lookdev_min.shm_out);
+        assert!(lookdev_min.output_path.is_none());
+        assert!(lookdev_min.output_dir.is_none());
+        assert!(lookdev_min.angles.is_none());
+        assert!(lookdev_min.raytracing.is_none());
+
+        let lookdev_full = RenderLookdevParams {
+            session: "look".into(),
+            camera: Some("MainCam".into()),
+            res: Some([1280, 960]),
+            samples: Some(8),
+            angles: Some(vec![0.0, 60.0, 120.0, 180.0, 240.0, 300.0]),
+            scale: Some(1.0),
+            output_path: None,
+            output_dir: Some("/tmp/lookdev_turn".into()),
+            shm_out: true,
+            raytracing: Some(false),
+        };
+        let lookdev_enc = serde_json::to_string(&lookdev_full).expect("serialize lookdev");
+        let lookdev_dec: RenderLookdevParams =
+            serde_json::from_str(&lookdev_enc).expect("deserialize lookdev");
+        assert_eq!(lookdev_dec, lookdev_full);
+
+        // 3) scene.memory_audit
+        let audit_min: SceneMemoryAuditParams =
+            serde_json::from_str(r#"{}"#).expect("memory audit defaults");
+        assert_eq!(audit_min.session, DEFAULT_SESSION);
+        let audit_full = SceneMemoryAuditParams {
+            session: "heavy".into(),
+        };
+        let audit_enc = serde_json::to_string(&audit_full).expect("serialize audit");
+        let audit_dec: SceneMemoryAuditParams =
+            serde_json::from_str(&audit_enc).expect("deserialize audit");
+        assert_eq!(audit_dec, audit_full);
+
+        // 4) scene.compress
+        let comp_min: SceneCompressParams =
+            serde_json::from_str(r#"{}"#).expect("compress defaults");
+        assert_eq!(comp_min.session, DEFAULT_SESSION);
+        assert!(comp_min.agent_id.is_none());
+        assert!(comp_min.dedup_meshes.is_none());
+        assert!(comp_min.max_tex_res.is_none());
+        assert!(comp_min.purge_orphans.is_none());
+        assert!(comp_min.curve_shape.is_none());
+
+        let comp_full = SceneCompressParams {
+            session: "heavy".into(),
+            agent_id: Some("agent_mem".into()),
+            dedup_meshes: Some(true),
+            max_tex_res: Some(2048),
+            purge_orphans: Some(true),
+            curve_shape: Some("RIBBONS".into()),
+        };
+        let comp_enc = serde_json::to_string(&comp_full).expect("serialize compress");
+        let comp_dec: SceneCompressParams =
+            serde_json::from_str(&comp_enc).expect("deserialize compress");
+        assert_eq!(comp_dec, comp_full);
+
+        // 5) solve.differentiable
+        let diff_min: SolveDifferentiableParams = serde_json::from_str(
+            r#"{"target_image":"/tmp/ref.png","parameters":[{"kind":"light_energy","target":"Key","min":10,"max":500}]}"#,
+        )
+        .expect("solve diff minimal");
+        assert_eq!(diff_min.session, DEFAULT_SESSION);
+        assert_eq!(diff_min.target_image, "/tmp/ref.png");
+        assert!(diff_min.parameters.is_array());
+        assert!(diff_min.apply.is_none());
+        assert!(diff_min.seed.is_none());
+
+        let diff_full = SolveDifferentiableParams {
+            session: "inv".into(),
+            agent_id: Some("agent_diff".into()),
+            target_image: "/tmp/ref.png".into(),
+            parameters: serde_json::json!([
+                {"kind": "light_energy", "target": "Key", "min": 10.0, "max": 500.0},
+                {"kind": "material_roughness", "target": "HeroMat", "min": 0.05, "max": 0.95}
+            ]),
+            max_steps: Some(24),
+            res: Some([160, 120]),
+            mode: Some("hybrid".into()),
+            apply: Some(true),
+            camera: Some("HeroCam".into()),
+            seed: Some(42),
+        };
+        let diff_enc = serde_json::to_string(&diff_full).expect("serialize solve diff");
+        let diff_dec: SolveDifferentiableParams =
+            serde_json::from_str(&diff_enc).expect("deserialize solve diff");
+        assert_eq!(diff_dec, diff_full);
     }
 
     #[test]

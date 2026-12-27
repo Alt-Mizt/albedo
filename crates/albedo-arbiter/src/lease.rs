@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use albedo_proto::{
     LeaseAcquireResult, LeaseConflict, LeaseEntry, LeaseListResult, LeaseReleaseResult,
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_BRANCH_CHECKOUT, METHOD_SCENE_APPLY_IR,
-    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_LIGHTING, RpcError,
+    METHOD_SCENE_COMPRESS, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE,
+    METHOD_SOLVE_LIGHTING, RpcError,
 };
 use serde_json::{Value, json};
 
@@ -281,7 +282,37 @@ pub fn extract_mutation_targets(method: &str, params: &Value) -> Option<(Vec<Str
             }
             Some((dedup_preserve_order(&targets), false))
         }
-        METHOD_BRANCH_CHECKOUT => Some((Vec::new(), true)),
+        METHOD_BRANCH_CHECKOUT | METHOD_SCENE_COMPRESS => Some((Vec::new(), true)),
+        METHOD_SOLVE_DIFFERENTIABLE => {
+            // Only enforce collaborative object leases when the solver will mutate the live scene
+            // (`apply` is true or omitted).
+            let apply = params.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            if !apply {
+                return None;
+            }
+            let mut targets = Vec::new();
+            if let Some(items) = params.get("parameters").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(target) = item
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        targets.push(target.to_owned());
+                    }
+                    if let Some(obj) = item
+                        .get("object")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        targets.push(obj.to_owned());
+                    }
+                }
+            }
+            Some((dedup_preserve_order(&targets), false))
+        }
         _ => None,
     }
 }
@@ -474,6 +505,113 @@ mod tests {
         assert!(chk_excl);
         assert!(chk_objs.is_empty());
 
+        let (comp_objs, comp_excl) =
+            extract_mutation_targets(METHOD_SCENE_COMPRESS, &json!({"session": "s1"}))
+                .expect("compress targets");
+        assert!(comp_excl);
+        assert!(comp_objs.is_empty());
+
+        // solve.differentiable extracts `target` names when `apply` is true or omitted,
+        // and skips lease guarding when `apply` is explicitly false.
+        let diff_params = json!({
+            "session": "s1",
+            "target_image": "ref.png",
+            "parameters": [
+                {"kind": "light_energy", "target": "Key", "min": 10.0, "max": 500.0},
+                {"kind": "material_roughness", "target": "HeroMat", "min": 0.05, "max": 0.95},
+                {"kind": "transform", "target": "Hero", "min": -1.0, "max": 1.0},
+                {"kind": "light_color", "target": "Key", "min": 0.0, "max": 1.0}
+            ]
+        });
+        let (diff_omitted_objs, diff_omitted_excl) =
+            extract_mutation_targets(METHOD_SOLVE_DIFFERENTIABLE, &diff_params)
+                .expect("solve.differentiable omitted apply targets");
+        assert!(!diff_omitted_excl);
+        assert_eq!(diff_omitted_objs, vec!["Key", "HeroMat", "Hero"]);
+
+        let mut diff_apply_true = diff_params.clone();
+        diff_apply_true["apply"] = json!(true);
+        let (diff_true_objs, diff_true_excl) =
+            extract_mutation_targets(METHOD_SOLVE_DIFFERENTIABLE, &diff_apply_true)
+                .expect("solve.differentiable apply=true targets");
+        assert!(!diff_true_excl);
+        assert_eq!(diff_true_objs, vec!["Key", "HeroMat", "Hero"]);
+
+        let mut diff_apply_false = diff_params;
+        diff_apply_false["apply"] = json!(false);
+        assert!(
+            extract_mutation_targets(METHOD_SOLVE_DIFFERENTIABLE, &diff_apply_false).is_none(),
+            "dry-run solve.differentiable (apply=false) must not be lease-blocked"
+        );
+
         assert!(extract_mutation_targets("scene.inspect", &json!({})).is_none());
+        assert!(extract_mutation_targets("scene.memory_audit", &json!({})).is_none());
+    }
+
+    #[test]
+    fn lease_conflict_enforcement_for_scene_compress_and_solve_differentiable() {
+        let mgr = LeaseManager::new();
+        mgr.acquire("s1", "agent_a", &["Key".into(), "HeroMat".into()], 60.0)
+            .expect("agent_a leases Key and HeroMat");
+
+        // 1) scene.compress requires exclusive session ownership: blocked for agent_b, allowed for agent_a.
+        let (comp_targets, comp_excl) =
+            extract_mutation_targets(METHOD_SCENE_COMPRESS, &json!({"session": "s1"}))
+                .expect("compress guarded");
+        let comp_err = mgr
+            .check_mutation("s1", "agent_b", &comp_targets, comp_excl)
+            .expect_err("agent_b cannot compress while agent_a holds leases");
+        assert_eq!(comp_err.len(), 2);
+        assert!(comp_err.iter().all(|c| c.owner == "agent_a"));
+        assert!(
+            mgr.check_mutation("s1", "agent_a", &comp_targets, comp_excl)
+                .is_ok(),
+            "lease owner may compress its own session"
+        );
+        // Other sessions remain unaffected.
+        assert!(
+            mgr.check_mutation("s2", "agent_b", &comp_targets, comp_excl)
+                .is_ok()
+        );
+
+        // 2) solve.differentiable (apply=true / omitted) blocks agent_b from clobbering Key/HeroMat.
+        let (diff_targets, diff_excl) = extract_mutation_targets(
+            METHOD_SOLVE_DIFFERENTIABLE,
+            &json!({
+                "session": "s1",
+                "target_image": "ref.png",
+                "parameters": [
+                    {"kind": "light_energy", "target": "Key"},
+                    {"kind": "transform", "target": "UnleasedProp"}
+                ]
+            }),
+        )
+        .expect("solve.differentiable guarded");
+        let diff_err = mgr
+            .check_mutation("s1", "agent_b", &diff_targets, diff_excl)
+            .expect_err("agent_b blocked from clobbering Key");
+        assert_eq!(diff_err.len(), 1);
+        assert_eq!(diff_err[0].object, "Key");
+        assert_eq!(diff_err[0].owner, "agent_a");
+
+        // Owner agent_a can apply cleanly, and agent_b can apply on unleased targets.
+        assert!(
+            mgr.check_mutation("s1", "agent_a", &diff_targets, diff_excl)
+                .is_ok()
+        );
+        let (unleased_targets, unleased_excl) = extract_mutation_targets(
+            METHOD_SOLVE_DIFFERENTIABLE,
+            &json!({
+                "session": "s1",
+                "apply": true,
+                "target_image": "ref.png",
+                "parameters": [{"kind": "transform", "target": "UnleasedProp"}]
+            }),
+        )
+        .expect("unleased guarded");
+        assert!(
+            mgr.check_mutation("s1", "agent_b", &unleased_targets, unleased_excl)
+                .is_ok()
+        );
     }
 }

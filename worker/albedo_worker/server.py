@@ -16,14 +16,18 @@ from typing import Any
 import bpy
 
 from .branch import BranchStore
+from .diff_solver import solve_differentiable
 from .inverse_gn import solve_constraints
 from .inverse_light import solve_lighting
+from .lookdev_render import render_lookdev
+from .memory_optimizer import compress_scene, memory_audit
 from .optimizer import optimize_until
 from .oracles import verify_scene
 from .render_engine import export_scene, render_roi, render_scene
 from .scene_ir import apply_ir, inspect_scene
+from .sequence_render import render_sequence
 from .skeleton import analyze_scene_impact, build_scene_skeleton
-from .turbo_render import render_turbo
+from .turbo_render import clear_session_temporal_state, render_turbo
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
@@ -188,6 +192,7 @@ class AlbedoWorkerServer:
 
             if existing is not None:
                 existing.branch_store.clear()
+            clear_session_temporal_state(sid)
             sc = self._create_clean_scene(f"albedo_sess_{sid}")
             self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
             self.active_session = sid
@@ -243,7 +248,9 @@ class AlbedoWorkerServer:
         # Freshly load .blend file via wm.open_mainfile and configure MetalRT.
         for s in self._sessions.values():
             s.branch_store.clear()
+            clear_session_temporal_state(s.session_id)
         self._sessions.clear()
+        clear_session_temporal_state(sid)
 
         bpy.ops.wm.open_mainfile(filepath=abs_path)
         self.loaded_blend = abs_path
@@ -265,6 +272,7 @@ class AlbedoWorkerServer:
 
     def _handle_session_close(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params.get("session") or "default")
+        clear_session_temporal_state(sid)
         sess = self._sessions.pop(sid, None)
         if sess is not None:
             sess.branch_store.clear()
@@ -421,8 +429,9 @@ class AlbedoWorkerServer:
         )
 
     def _handle_render_turbo(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         raw_jitter = params.get("jitter_frames")
+        raw_reset = params.get("reset_history")
         return render_turbo(
             sc,
             camera=params.get("camera"),
@@ -434,6 +443,93 @@ class AlbedoWorkerServer:
             output_path=str(params.get("output_path") or ""),
             shm_out=bool(params.get("shm_out", False)),
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+            color_pipeline=str(params.get("color_pipeline") or "blender_exact"),
+            session_history=bool(params.get("session_history", False)),
+            reset_history=bool(raw_reset) if raw_reset is not None else None,
+            session_id=sess.session_id,
+        )
+
+    def _handle_render_sequence(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        frames = 8 if params.get("frames") is None else int(params["frames"])
+        orbit_deg = 45.0 if params.get("orbit_deg") is None else float(params["orbit_deg"])
+        warmup_samples = 16 if params.get("warmup_samples") is None else int(params["warmup_samples"])
+        samples = 4 if params.get("samples") is None else int(params["samples"])
+        scale = 0.5 if params.get("scale") is None else float(params["scale"])
+        return render_sequence(
+            sc,
+            camera=params.get("camera"),
+            res=params.get("res") or (1280, 960),
+            frames=frames,
+            orbit_deg=orbit_deg,
+            warmup_samples=warmup_samples,
+            samples=samples,
+            scale=scale,
+            mode=str(params.get("mode") or "denoised"),
+            output_dir=str(params.get("output_dir") or ""),
+            shm_out=bool(params.get("shm_out", False)),
+            color_pipeline=str(params.get("color_pipeline") or "fast_agx"),
+            curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+        )
+
+    def _handle_render_lookdev(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        raw_angles = params.get("angles")
+        angles = [float(a) for a in raw_angles] if raw_angles is not None else None
+        samples = 8 if params.get("samples") is None else int(params["samples"])
+        scale = 1.0 if params.get("scale") is None else float(params["scale"])
+        raytracing = True if params.get("raytracing") is None else bool(params["raytracing"])
+        return render_lookdev(
+            sc,
+            camera=params.get("camera"),
+            res=params.get("res") or (1280, 960),
+            samples=samples,
+            angles=angles,
+            scale=scale,
+            output_path=str(params.get("output_path") or ""),
+            output_dir=str(params.get("output_dir") or ""),
+            shm_out=bool(params.get("shm_out", False)),
+            raytracing=raytracing,
+        )
+
+    def _handle_scene_memory_audit(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        return memory_audit(sc)
+
+    def _handle_scene_compress(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        dedup_meshes = True if params.get("dedup_meshes") is None else bool(params["dedup_meshes"])
+        max_tex_res = 2048 if params.get("max_tex_res") is None else int(params["max_tex_res"])
+        purge_orphans = True if params.get("purge_orphans") is None else bool(params["purge_orphans"])
+        return compress_scene(
+            sc,
+            dedup_meshes=dedup_meshes,
+            max_tex_res=max_tex_res,
+            purge_orphans=purge_orphans,
+            curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+        )
+
+    def _handle_solve_differentiable(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, sc = self._ensure_session_scene(params.get("session"))
+        target_image = params.get("target_image")
+        if not target_image:
+            raise _RpcError(-32602, "solve.differentiable requires 'target_image'")
+        raw_params = params.get("parameters")
+        if not isinstance(raw_params, list) or not raw_params:
+            raise _RpcError(-32602, "solve.differentiable requires a non-empty 'parameters' list")
+        max_steps = 24 if params.get("max_steps") is None else int(params["max_steps"])
+        apply_flag = True if params.get("apply") is None else bool(params["apply"])
+        seed = 42 if params.get("seed") is None else int(params["seed"])
+        return solve_differentiable(
+            sc,
+            target_image=str(target_image),
+            parameters=raw_params,
+            max_steps=max_steps,
+            res=params.get("res") or (160, 120),
+            mode=str(params.get("mode") or "eevee"),
+            apply=apply_flag,
+            camera=params.get("camera"),
+            seed=seed,
         )
 
     def _handle_branch_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -501,14 +597,19 @@ class AlbedoWorkerServer:
             "scene.inspect": self._handle_scene_inspect,
             "scene.skeleton": self._handle_scene_skeleton,
             "scene.impact": self._handle_scene_impact,
+            "scene.memory_audit": self._handle_scene_memory_audit,
+            "scene.compress": self._handle_scene_compress,
             "scene.apply_ir": self._handle_scene_apply_ir,
             "agent.optimize_until": self._handle_agent_optimize_until,
             "verify": self._handle_verify,
             "solve_lighting": self._handle_solve_lighting,
             "solve_constraints": self._handle_solve_constraints,
+            "solve.differentiable": self._handle_solve_differentiable,
             "render": self._handle_render,
             "render_roi": self._handle_render_roi,
             "render.turbo": self._handle_render_turbo,
+            "render.sequence": self._handle_render_sequence,
+            "render.lookdev": self._handle_render_lookdev,
             "branch.snapshot": self._handle_branch_snapshot,
             "branch.checkout": self._handle_branch_checkout,
             "branch.diff": self._handle_branch_diff,

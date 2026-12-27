@@ -1,0 +1,14 @@
+[package]
+name = "albedo-sync"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Thato Tladi <68872430+Alt-Mizt@users.noreply.github.com>"]
+description = "Content-defined FastCDC and XXH3-128 delta sync engine for remote GPU burst in Albedo"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
