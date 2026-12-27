@@ -1,0 +1,1711 @@
+Subject: [PATCH] Cycles: replay Metal wavefront paths for radiometric adjoints
+
+Build with -DWITH_ALBEDO_PRB=ON. Set both CYCLES_ALBEDO_PRB_TARGET
+(ALBEDO01 RGB/RGBA) and CYCLES_ALBEDO_PRB_GRAD_OUT before rendering.
+Use a single full-frame Metal device, a fixed scene and the noisy Combined
+pass. Use Sobol-Burley for Sobol replay. Both passes use the scene sampler.
+
+Replay the completed sample prefix against the RGB mean squared error.
+Each camera sample retains one fixed-size total, independent of depth.
+Drain visibility work before the next surface and replace the continuation
+derivative for visible NEE. A separate replay film protects primal passes.
+
+Differentiate the path integrand with sampled directions, visibility, MIS,
+roulette and PDFs held fixed. Supported inputs are a single opaque isotropic
+Principled stack per shader with Lambert diffuse, GGX or multi-GGX, untinted
+coat and unmodified smooth normals, direct bilinear RGB image to base color,
+Chiang pigment concentration, and positive lamp energy and effective RGB.
+Use resident full-resolution images and static geometry. This is a local
+shading derivative, excluding moving silhouettes, delta lobes, general node
+graphs, volume transport, shadow linking, shadow catchers and MNEE.
+
+ALBEDOGR contains four little-endian uint32 counts followed by float32
+records in this order: 7 per shader (base RGB, roughness, metallic, coat,
+melanin), 3 per texel (concatenate image slots in row-major order), 4 per
+lamp (energy, color including exposure/temperature), 3 per packed normal
+attribute (XYZ before interpolation). Index by Cycles device array order.
+
+diff --git a/intern/cycles/CMakeLists.txt b/intern/cycles/CMakeLists.txt
+index 77cad24679756d1ac10959a6bf7dbc3c0df60dc3..12fd52669345650b39e450cc7c4fd62466ed79af 100644
+--- a/intern/cycles/CMakeLists.txt
++++ b/intern/cycles/CMakeLists.txt
+@@ -209,6 +209,11 @@ add_definitions(
+   -DCCL_NAMESPACE_END=}
+ )
+ 
++option(WITH_ALBEDO_PRB "Enable Metal radiometric path replay" OFF)
++if(WITH_ALBEDO_PRB AND APPLE)
++  add_compile_definitions(WITH_ALBEDO_PRB)
++endif()
++
+ if(WITH_CYCLES_DEBUG)
+   add_definitions(-DWITH_CYCLES_DEBUG)
+ endif()
+diff --git a/intern/cycles/blender/light.cpp b/intern/cycles/blender/light.cpp
+index 24dc771019b1b22cbc29c894027b83f857ae6c5e..cecabfad3c3294864c37bd3b3b0b5f20cdfb064d 100644
+--- a/intern/cycles/blender/light.cpp
++++ b/intern/cycles/blender/light.cpp
+@@ -57,6 +57,9 @@ void BlenderSync::sync_light(BObjectInfo &b_ob_info, Light *light)
+ 
+   const float3 strength = light_color * b_light.energy * exp2f(b_light.exposure);
+   light->set_strength(strength);
++#ifdef WITH_ALBEDO_PRB
++  light->albedo_prb_energy = b_light.energy;
++#endif
+ 
+   /* normalize */
+   light->set_normalize(!(b_light.mode & blender::LA_UNNORMALIZED));
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 77596143c215c324f384c1caa8274cca63636aa5..1e22ca1880160347244f8b8ed44288666dcf99c7 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -365,6 +365,16 @@
+   global_defines += "#define WITH_CYCLES_DEBUG\n";
+ #  endif
+ 
++#  ifdef WITH_ALBEDO_PRB
++  /* Leave all adjoint instructions out of ordinary render pipelines. Keep
++   * the launch parameter layout identical to the host in both variants. */
++  global_defines += "#define __ALBEDO_PRB_LAYOUT__\n";
++  const char *target = getenv("CYCLES_ALBEDO_PRB_TARGET");
++  const char *output = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++  if (target && *target && output && *output) {
++    global_defines += "#define WITH_ALBEDO_PRB\n";
++  }
++#  endif
+   global_defines += "#define __KERNEL_METAL_APPLE__\n";
+   if (@available(macos 14.0, *)) {
+     /* Use Program Scope Global Built-ins, when available. */
+diff --git a/intern/cycles/integrator/CMakeLists.txt b/intern/cycles/integrator/CMakeLists.txt
+index 70cbaec6c626273bb9845e746b435daf4d9f28d6..6388924ca26a05241bde2aeff836469e54d540a4 100644
+--- a/intern/cycles/integrator/CMakeLists.txt
++++ b/intern/cycles/integrator/CMakeLists.txt
+@@ -58,6 +58,11 @@ set(SRC_HEADERS
+   work_tile_scheduler.h
+ )
+ 
++if(WITH_ALBEDO_PRB AND APPLE)
++  list(APPEND SRC albedo_prb_host.cpp)
++  list(APPEND SRC_HEADERS albedo_prb_host.h)
++endif()
++
+ set(LIB
+   PUBLIC cycles_device
+ 
+diff --git a/intern/cycles/integrator/albedo_prb_host.cpp b/intern/cycles/integrator/albedo_prb_host.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..311b3408a740ad4bf3edae095f77249e7e4e3d7a
+--- /dev/null
++++ b/intern/cycles/integrator/albedo_prb_host.cpp
+@@ -0,0 +1,345 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include "integrator/albedo_prb_host.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "kernel/integrator/albedo_prb.h"
++
++namespace albedo_prb {
++
++static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
++static_assert(sizeof(Counts) == 16 && std::endian::native == std::endian::little);
++
++bool load_target(const char *path, int width, int height, std::vector<float> &target_rgb)
++{
++  if (width <= 0 || height <= 0 || width > 65536 || height > 65536) {
++    return false;
++  }
++  FILE *file = std::fopen(path, "rb");
++  if (!file) {
++    return false;
++  }
++  struct {
++    char magic[8];
++    uint32_t w, h, channels, dtype;
++    uint64_t bytes;
++  } header;
++  static_assert(sizeof(header) == 32);
++  struct stat info;
++  const uint64_t pixels = uint64_t(width) * height;
++  if (fstat(fileno(file), &info) || !S_ISREG(info.st_mode) ||
++      std::fread(&header, sizeof(header), 1, file) != 1 ||
++      std::memcmp(header.magic, "ALBEDO01", 8) || header.w != uint32_t(width) ||
++      header.h != uint32_t(height) || header.channels < 3 || header.channels > 64 ||
++      (header.dtype != 1 && header.dtype != 2) ||
++      header.bytes != pixels * header.channels * (header.dtype == 1 ? 4 : 1) ||
++      header.bytes > (2ULL << 30) || uint64_t(info.st_size) != 32 + header.bytes)
++  {
++    std::fclose(file);
++    return false;
++  }
++
++  target_rgb.resize(pixels * 3);
++  std::vector<float> row(size_t(width) * header.channels);
++  const size_t bytes = header.bytes / height;
++  for (int y = 0; y < height; y++) {
++    if (std::fread(row.data(), 1, bytes, file) != bytes) {
++      std::fclose(file);
++      return false;
++    }
++    for (int x = 0; x < width; x++) {
++      for (int c = 0; c < 3; c++) {
++        const size_t i = x * header.channels + c;
++        const float v = header.dtype == 1 ? row[i] :
++                                            reinterpret_cast<unsigned char *>(row.data())[i] / 255.0f;
++        if (!std::isfinite(v)) {
++          std::fclose(file);
++          return false;
++        }
++        target_rgb[3 * (size_t(y) * width + x) + c] = v;
++      }
++    }
++  }
++  return std::fclose(file) == 0;
++}
++
++double mse(const float *combined,
++           int stride,
++           float exposure,
++           std::span<const uint32_t> samples,
++           std::span<const float> target_rgb,
++           std::span<float> dL_dI)
++{
++  if (stride < 3 || samples.empty() || samples.size() * 3 != target_rgb.size() ||
++      dL_dI.size() != target_rgb.size())
++  {
++    return NAN;
++  }
++  double sum = 0;
++  for (size_t p = 0; p < samples.size(); p++) {
++    if (!samples[p]) {
++      return NAN;
++    }
++    const double scale = double(exposure) / samples[p];
++    for (int c = 0; c < 3; c++) {
++      const size_t i = 3 * p + c;
++      const double error = combined[p * stride + c] * scale - target_rgb[i];
++      dL_dI[i] = float(2 * error * scale / target_rgb.size());
++      sum += error * error;
++    }
++  }
++  return sum / target_rgb.size();
++}
++
++/* ALBEDOGR, four little-endian u32 element counts, then densely packed f32 records:
++ * shader [base RGB, roughness, metallic, coat, melanin], texel RGB, lamp [energy,
++ * effective color RGB], normal XYZ. Image ranges follow image_textures slot order. */
++bool publish(const char *path, Counts counts, std::span<const float> gradients)
++{
++  if (gradients.size() != counts.floats() ||
++      !std::all_of(gradients.begin(), gradients.end(), [](float x) { return std::isfinite(x); }))
++  {
++    return false;
++  }
++  std::string temporary = std::string(path) + ".XXXXXX";
++  const int fd = mkstemp(temporary.data());
++  if (fd < 0) {
++    return false;
++  }
++  FILE *file = fdopen(fd, "wb");
++  if (file) {
++    const bool ok = std::fwrite("ALBEDOGR", 8, 1, file) == 1 &&
++                    std::fwrite(&counts, sizeof(counts), 1, file) == 1 &&
++                    std::fwrite(gradients.data(), 4, gradients.size(), file) == gradients.size();
++    if (std::fclose(file) == 0 && ok && std::rename(temporary.c_str(), path) == 0) {
++      return true;
++    }
++  }
++  else {
++    close(fd);
++  }
++  unlink(temporary.c_str());
++  return false;
++}
++
++}  // namespace albedo_prb
++
++#ifdef WITH_ALBEDO_PRB
++#  include "integrator/path_trace_work_gpu.h"
++#  include "scene/devicescene.h"
++#  include "util/scoped_defer.h"
++
++CCL_NAMESPACE_BEGIN
++
++/* The ordinary scheduler is used twice. Its non-null binding prevents recursive
++ * entry. Progressive renders retain one fixed-size total per camera sample and
++ * replay the completed prefix, so the adjoint always belongs to the current mean. */
++bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
++                                          int start,
++                                          int count,
++                                          int offset)
++{
++  const char *target = std::getenv("CYCLES_ALBEDO_PRB_TARGET");
++  const char *output = std::getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++  if (!target || !*target || !output || !*output || device_->info.type != DEVICE_METAL) {
++    return false;
++  }
++  const BufferParams &b = effective_buffer_params_;
++  KernelData data = device_scene_->data;
++  const KernelFilm &film = data.film;
++  const KernelIntegrator &integrator = data.integrator;
++  if (start == offset) {
++    albedo_prb_totals_.free_memory();
++  }
++  if (has_multiple_works() || data.bake.use || b.width != b.full_width ||
++      b.height != b.full_height || b.full_x || b.full_y || b.offset ||
++      b.stride != b.width || b.pass_stride != film.pass_stride ||
++      film.pass_combined == PASS_UNUSED || integrator.has_shadow_catcher ||
++      (data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_MNEE |
++                               KERNEL_FEATURE_SHADOW_LINKING | KERNEL_FEATURE_AO_ADDITIVE)) ||
++      count <= 0 || offset < 0 || start < offset || start > INT_MAX - count ||
++      std::strcmp(target, output) == 0)
++  {
++    device_->set_error("PRB requires a single full-frame Metal surface render and distinct files");
++    return true;
++  }
++
++  std::vector<float> rgb;
++  if (!albedo_prb::load_target(target, b.width, b.height, rgb)) {
++    device_->set_error("Invalid ALBEDO01 PRB target or mismatched frame size");
++    return true;
++  }
++  const uint64_t pixels = rgb.size() / 3;
++  const uint64_t samples = start - offset + count;
++  const uint64_t stride = integrator.sample_clamp_direct < FLT_MAX ||
++                                  integrator.sample_clamp_indirect < FLT_MAX ?
++                              9 :
++                              3;
++  const uint64_t shadows = (data.kernel_features & KERNEL_FEATURE_AO_PASS) ? 2 : 1;
++  const uint64_t slots = std::min<uint64_t>(max_num_paths_, pixels * samples * shadows);
++  const uint64_t images = device_scene_->image_textures.size();
++  uint64_t texels = 0;
++  for (size_t i = 0; i < images; i++) {
++    const KernelImageTexture &t = device_scene_->image_textures[i];
++    if (t.width < 0 || t.height < 0 || uint64_t(t.width) * t.height > INT_MAX - texels) {
++      device_->set_error("PRB texture atlas exceeds index range");
++      return true;
++    }
++    texels += uint64_t(t.width) * t.height;
++  }
++  if (data.max_shaders > INT_MAX || device_scene_->lights.size() > INT_MAX ||
++      device_scene_->attributes_normal.size() > INT_MAX)
++  {
++    device_->set_error("PRB parameter count exceeds index range");
++    return true;
++  }
++  const albedo_prb::Counts counts = {uint(data.max_shaders),
++                                     uint(texels),
++                                     uint(device_scene_->lights.size()),
++                                     uint(device_scene_->attributes_normal.size())};
++  const uint64_t totals = pixels * samples * stride;
++  const uint64_t words = PRB_HEADER + images + 4 * pixels + totals +
++                         slots * (sizeof(PrbShadow) / 4) + counts.floats();
++  if (words > INT_MAX || albedo_prb_totals_.size() != pixels * (start - offset) * stride) {
++    device_->set_error("PRB buffer exceeds index range or sample prefix is discontinuous");
++    return true;
++  }
++
++  device_vector<float> work(device_, "albedo_prb", MEM_READ_WRITE);
++  float *storage = work.alloc(words);
++  if (!storage) {
++    device_->set_error("Failed to allocate PRB buffers");
++    return true;
++  }
++  std::fill_n(storage, words, 0.0f);
++  uint layout[PRB_HEADER] = {};
++  data.integrator.albedo_prb_pixels = int(pixels);
++  data.integrator.albedo_prb_first = int(offset);
++  data.integrator.albedo_prb_samples = int(samples);
++  layout[PRB_SLOTS] = slots;
++  layout[PRB_IMAGES] = PRB_HEADER;
++  layout[PRB_COUNT] = PRB_HEADER + images;
++  layout[PRB_DELTA] = layout[PRB_COUNT] + pixels;
++  layout[PRB_TOTAL] = layout[PRB_DELTA] + 3 * pixels;
++  layout[PRB_TOTAL_STRIDE] = stride;
++  layout[PRB_SHADOW] = layout[PRB_TOTAL] + totals;
++  layout[PRB_MATERIAL] = words - counts.floats();
++  layout[PRB_TEXEL] = layout[PRB_MATERIAL] + 7 * counts.materials;
++  layout[PRB_LIGHT] = layout[PRB_TEXEL] + 3 * counts.texels;
++  layout[PRB_NORMAL] = layout[PRB_LIGHT] + 4 * counts.lights;
++  std::memcpy(storage, layout, sizeof(layout));
++  uint base = 0;
++  for (size_t i = 0; i < images; i++) {
++    storage[PRB_HEADER + i] = std::bit_cast<float>(base);
++    const KernelImageTexture &t = device_scene_->image_textures[i];
++    base += t.width * t.height;
++  }
++  std::copy(albedo_prb_totals_.begin(), albedo_prb_totals_.end(), storage + layout[PRB_TOTAL]);
++  work.copy_to_device();
++  if (!work.device_pointer || device_->have_error()) {
++    return true;
++  }
++
++  /* The first Metal upload may replace the host allocation by shared storage. */
++  storage = work.data();
++  SCOPED_DEFER({
++    integrator_state_gpu_.albedo_prb = nullptr;
++    device_->const_copy_to("integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
++    device_->const_copy_to("data", &device_scene_->data, sizeof(data));
++  });
++  auto bind = [&](int phase) {
++    data.integrator.albedo_prb_active = phase;
++    integrator_state_gpu_.albedo_prb = reinterpret_cast<uint *>(work.device_pointer);
++    device_->const_copy_to("integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
++    device_->const_copy_to("data", &data, sizeof(data));
++  };
++  bind(1);
++  render_samples(statistics, start, count, offset);
++  if (is_cancel_requested() || device_->have_error() || !copy_render_buffers_from_device()) {
++    return true;
++  }
++  work.copy_from_device();
++  if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
++    device_->set_error("PRB forward path index out of bounds");
++    return true;
++  }
++  const float *film_data = buffers_->buffer.data();
++  std::vector<uint32_t> per_pixel(pixels, uint(samples));
++  if (film.pass_sample_count != PASS_UNUSED) {
++    for (size_t i = 0; i < pixels; i++) {
++      per_pixel[i] = std::bit_cast<uint>(film_data[i * film.pass_stride + film.pass_sample_count]);
++      if (per_pixel[i] > samples) {
++        device_->set_error("PRB invalid adaptive sample count");
++        return true;
++      }
++    }
++  }
++  std::memcpy(storage + layout[PRB_COUNT], per_pixel.data(), pixels * sizeof(uint));
++  const double loss = albedo_prb::mse(film_data + film.pass_combined,
++                                      film.pass_stride,
++                                      film.exposure,
++                                      per_pixel,
++                                      rgb,
++                                      {storage + layout[PRB_DELTA], rgb.size()});
++  if (!std::isfinite(loss)) {
++    device_->set_error("Invalid PRB forward film");
++    return true;
++  }
++  float *path_totals = storage + layout[PRB_TOTAL];
++  albedo_prb_totals_.assign(path_totals, path_totals + totals);
++  work.copy_to_device();
++
++  /* A fresh film also resets the atomic sample counter. Cycles regenerates exactly
++   * the same camera seeds and stateless Sobol-Burley dimensions at each vertex. */
++  auto scratch = make_unique<RenderBuffers>(device_);
++  scratch->reset(buffers_->params);
++  scratch->zero();
++  if (device_->have_error()) {
++    return true;
++  }
++  bind(2);
++  buffers_.swap(scratch);
++  RenderStatistics replay_stats;
++  render_samples(replay_stats, offset, int(samples), offset);
++  buffers_.swap(scratch);
++  if (is_cancel_requested() || device_->have_error() || !queue_->synchronize()) {
++    return true;
++  }
++  work.copy_from_device();
++  if (!std::bit_cast<uint>(storage[PRB_ACK])) {
++    device_->set_error("Set both PRB paths before Metal kernel compilation");
++    return true;
++  }
++  if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
++    device_->set_error("Unsupported PRB shader configuration or invalid path index (flags " +
++                       std::to_string(std::bit_cast<uint>(storage[PRB_ERROR])) + ")");
++    return true;
++  }
++  for (size_t i = 0; i < totals; i++) {
++    if (!std::isfinite(path_totals[i]) ||
++        std::abs(path_totals[i]) > 1.0e-4f * (1 + std::abs(albedo_prb_totals_[i])))
++    {
++      device_->set_error("PRB forward and replay contributions diverged");
++      return true;
++    }
++  }
++  if (!is_cancel_requested() &&
++      !albedo_prb::publish(output, counts, {storage + layout[PRB_MATERIAL], counts.floats()}))
++  {
++    device_->set_error("Could not publish finite ALBEDOGR gradients");
++  }
++  return true;
++}
++
++CCL_NAMESPACE_END
++#endif
+diff --git a/intern/cycles/integrator/albedo_prb_host.h b/intern/cycles/integrator/albedo_prb_host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1c53799044faaba807cb39e08f4dfe9e2fda53f
+--- /dev/null
++++ b/intern/cycles/integrator/albedo_prb_host.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace albedo_prb {
++
++struct Counts {
++  uint32_t materials, texels, lights, normals;
++
++  uint64_t floats() const
++  {
++    return 7ULL * materials + 3ULL * texels + 4ULL * lights + 3ULL * normals;
++  }
++};
++
++bool load_target(const char *path, int width, int height, std::vector<float> &target_rgb);
++
++/* The film stores sums. Include both exposure and sample normalization in the VJP. */
++double mse(const float *combined,
++           int stride,
++           float exposure,
++           std::span<const uint32_t> samples,
++           std::span<const float> target_rgb,
++           std::span<float> dL_dI);
++
++bool publish(const char *path, Counts counts, std::span<const float> gradients);
++
++}  // namespace albedo_prb
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index f493940cd117830363ad529becc18a8ee20f4221..b56716a6bbc678f42d1dfee1d5d41f4087c65549 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -363,6 +363,13 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+                                       const int samples_num,
+                                       const int sample_offset)
+ {
++#ifdef WITH_ALBEDO_PRB
++  if (!integrator_state_gpu_.albedo_prb &&
++      render_albedo_prb(statistics, start_sample, samples_num, sample_offset))
++  {
++    return;
++  }
++#endif
+   /* Limit number of states for the tile and rely on a greedy scheduling of tiles. This allows to
+    * add more work (because tiles are smaller, so there is higher chance that more paths will
+    * become busy after adding new tiles). This is especially important for the shadow catcher which
+@@ -428,6 +435,21 @@ DeviceKernel PathTraceWorkGPU::get_most_queued_kernel() const
+ {
+   const IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
+ 
++#ifdef WITH_ALBEDO_PRB
++  /* Complete visibility before another surface consumes the remaining radiance.
++   * This also prevents shadow slot compaction while a correction is pending. */
++  if (integrator_state_gpu_.albedo_prb) {
++    for (const DeviceKernel k : {DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE,
++                                 DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW,
++                                 DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW})
++    {
++      if (queue_counter->num_queued[k]) {
++        return k;
++      }
++    }
++  }
++#endif
++
+   int max_num_queued = 0;
+   DeviceKernel kernel = DEVICE_KERNEL_NUM;
+ 
+@@ -848,6 +870,10 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
+    * performance. */
+   const DeviceKernel kernel = get_most_queued_kernel();
+   if (kernel != DEVICE_KERNEL_NUM && kernel != DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST) {
++#ifdef WITH_ALBEDO_PRB
++    /* A pending shadow kernel means the scheduler has work left. */
++    finished = false;
++#endif
+     return false;
+   }
+ 
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.h b/intern/cycles/integrator/path_trace_work_gpu.h
+index 2a7770c493f795ea0c73ffdefba200afa7dcbe9b..d950f52e67aea01fd2e49278181da8e7c77a0fb0 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.h
++++ b/intern/cycles/integrator/path_trace_work_gpu.h
+@@ -51,6 +51,11 @@ class PathTraceWorkGPU : public PathTraceWork {
+   void denoise_volume_guiding_buffers() override;
+ 
+  protected:
++#ifdef WITH_ALBEDO_PRB
++  bool render_albedo_prb(RenderStatistics &statistics, int start, int count, int offset);
++  vector<float> albedo_prb_totals_;
++#endif
++
+   void alloc_integrator_soa();
+   void alloc_integrator_queue();
+   void alloc_integrator_sorting();
+diff --git a/intern/cycles/kernel/CMakeLists.txt b/intern/cycles/kernel/CMakeLists.txt
+index 43eae1e8e5073071e71e01d903fb2165aeb30f42..95a67ad3902fda99bb7096e0e4aa9f4731b1969a 100644
+--- a/intern/cycles/kernel/CMakeLists.txt
++++ b/intern/cycles/kernel/CMakeLists.txt
+@@ -179,6 +179,7 @@ set(SRC_KERNEL_FILM_HEADERS
+ )
+ 
+ set(SRC_KERNEL_INTEGRATOR_HEADERS
++  integrator/albedo_prb.h
+   integrator/displacement_shader.h
+   integrator/init_from_bake.h
+   integrator/init_from_camera.h
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 24e094df38b87ea2ea6126070ad9ad5e10c146fa..753d432db99315ea1f3d566dd664b76e23b78aa9 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -166,6 +166,18 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_light_tree)
+ KERNEL_STRUCT_MEMBER(integrator, int, num_lights)
+ KERNEL_STRUCT_MEMBER(integrator, int, num_distant_lights)
+ KERNEL_STRUCT_MEMBER(integrator, int, num_background_lights)
++#if defined(WITH_ALBEDO_PRB) || defined(__ALBEDO_PRB_LAYOUT__)
++/* Dynamic per-dispatch parameters. Preserve float2 alignment and the scene's
++ * specialization key across forward, replay and ordinary dispatches. */
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_prb_active)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_prb_pixels)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_prb_first)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_prb_samples)
++#endif
+ /* Portal sampling. */
+ KERNEL_STRUCT_MEMBER(integrator, int, num_portals)
+ KERNEL_STRUCT_MEMBER(integrator, int, portal_offset)
+diff --git a/intern/cycles/kernel/film/light_passes.h b/intern/cycles/kernel/film/light_passes.h
+index 7e76c4e68fdef79b85d52ec9d10a3b4f5f6983d3..f40b109cf48e4fdb3a61c99c4c4e705f0cfd13f9 100644
+--- a/intern/cycles/kernel/film/light_passes.h
++++ b/intern/cycles/kernel/film/light_passes.h
+@@ -515,6 +515,11 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
+     return;
+   }
+ 
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active) {
++    prb_visible(state, contribution, INTEGRATOR_STATE(state, shadow_path, throughput));
++  }
++#endif
+   /* Direct light shadow. */
+   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+ 
+@@ -646,6 +651,11 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
+   }
+   else {
+     const int sample = INTEGRATOR_STATE(state, path, sample);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++    if (kernel_data.integrator.albedo_prb_active) {
++      prb_emission(state, contribution, INTEGRATOR_STATE(state, path, throughput) * L);
++    }
++#endif
+     film_write_combined_transparent_pass(
+         kg, path_visibility, path_flag, sample, contribution, transparent, buffer);
+   }
+@@ -686,6 +696,11 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
+ {
+   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L * mis_weight;
+   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active) {
++    prb_emission(state, contribution, INTEGRATOR_STATE(state, path, throughput) * L * mis_weight);
++  }
++#endif
+ 
+   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+diff --git a/intern/cycles/kernel/integrator/albedo_prb.h b/intern/cycles/kernel/integrator/albedo_prb.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b425e80fbc02cb8849857175c228033a159b8e5
+--- /dev/null
++++ b/intern/cycles/kernel/integrator/albedo_prb.h
+@@ -0,0 +1,864 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++/* Shared by the host, standalone derivative tests and MetalKernelContext. The scalar
++ * routines work on one spectral channel. Directions, discrete choices, visibility,
++ * MIS, roulette and sampling densities are detached, as in radiometric PRB. */
++#if defined(__METAL_VERSION__)
++#  define PRB_FN inline
++#  define PRB_GLOBAL device
++#  define PRB_LOCAL thread
++#  define PRB_SQRT metal::sqrt
++#  define PRB_EXP metal::exp
++#elif defined(__CUDACC__)
++#  define PRB_FN __device__ inline
++#  define PRB_GLOBAL
++#  define PRB_LOCAL
++#  define PRB_SQRT sqrtf
++#  define PRB_EXP expf
++#else
++#  include <atomic>
++#  include <cmath>
++#  define PRB_FN inline
++#  define PRB_GLOBAL
++#  define PRB_LOCAL
++#  define PRB_SQRT std::sqrt
++#  define PRB_EXP std::exp
++#endif
++
++/* Offsets in 32-bit words. Path identity is independent of queue sorting and compaction. */
++enum PrbField {
++  PRB_COUNT,
++  PRB_DELTA,
++  PRB_TOTAL,
++  PRB_TOTAL_STRIDE,
++  PRB_SHADOW,
++  PRB_SLOTS,
++  PRB_IMAGES,
++  PRB_MATERIAL,
++  PRB_TEXEL,
++  PRB_LIGHT,
++  PRB_NORMAL,
++  PRB_ERROR,
++  PRB_ACK,
++  PRB_HEADER
++};
++
++enum { PRB_BASE, PRB_ROUGHNESS, PRB_METALLIC, PRB_COAT, PRB_MELANIN, PRB_NX, PRB_NY, PRB_NZ,
++       PRB_PARTIALS };
++
++PRB_FN void prb_add(PRB_GLOBAL float *p, const float value)
++{
++  if (value == 0.0f) {
++    return;
++  }
++#if defined(__METAL_VERSION__)
++  device atomic_uint *bits = reinterpret_cast<device atomic_uint *>(p);
++  uint old = atomic_load_explicit(bits, memory_order_relaxed);
++  while (!atomic_compare_exchange_weak_explicit(bits,
++                                                &old,
++                                                as_type<uint>(as_type<float>(old) + value),
++                                                memory_order_relaxed,
++                                                memory_order_relaxed))
++  {
++  }
++#elif defined(__CUDACC__)
++  unsigned *bits = reinterpret_cast<unsigned *>(p);
++  unsigned old = atomicCAS(bits, 0u, 0u);
++  for (;;) {
++    const unsigned seen = atomicCAS(bits, old, __float_as_uint(__uint_as_float(old) + value));
++    if (seen == old) {
++      break;
++    }
++    old = seen;
++  }
++#else
++  std::atomic_ref<float> dst(*p);
++  float old = dst.load(std::memory_order_relaxed);
++  while (!dst.compare_exchange_weak(old, old + value, std::memory_order_relaxed)) {
++  }
++#endif
++}
++
++/* GGX D * height-correlated Smith G / (4 N.I), including the outgoing cosine.
++ * Work with r^4 = alpha^2. The two Smith square roots sum to 2 / G. */
++struct PrbGGX {
++  float value, dr, di, do_cos, dh;
++};
++
++PRB_FN PrbGGX prb_ggx(float r, float ni, float no, float nh)
++{
++  if (r <= 0 || ni <= 0 || no <= 0) {
++    return {};
++  }
++  const float a = r * r * r * r;
++  const float h2 = nh < 1 ? nh * nh : 1.0f;
++  const float q = 1 - h2 + a * h2;
++  const float ti = 1 / (ni * ni) - 1;
++  const float to = 1 / (no * no) - 1;
++  const float i = PRB_SQRT(1 + a * ti);
++  const float o = PRB_SQRT(1 + a * to);
++  const float s = i + o;
++  const float f = a / (6.283185307179586f * ni * q * q * s);
++  return {f,
++          f * (4 / r) * (1 - 2 * a * h2 / q - 0.5f * a * (ti / i + to / o) / s),
++          f * (a / (ni * ni * ni * i * s) - 1 / ni),
++          f * a / (no * no * no * o * s),
++          nh < 1 ? f * 4 * nh * (1 - a) / q : 0.0f};
++}
++
++struct PrbLookup {
++  float value, dr, di;
++};
++
++/* Exact slopes of Cycles' piecewise trilinear lookup in the selected cell. */
++PRB_FN float prb_coord(float x, int n)
++{
++  return (x < 0 ? 0.0f : x > 1 ? 1.0f : x) * (n - 1);
++}
++
++PRB_FN PrbLookup prb_table(const PRB_GLOBAL float *table,
++                           float r,
++                           float mu,
++                           float z,
++                           int nx,
++                           int ny,
++                           int nz)
++{
++  const float x = prb_coord(r, nx), y = prb_coord(mu, ny), t = prb_coord(z, nz);
++  const int a = int(x) < nx - 1 ? int(x) : nx - 2;
++  const int b = ny == 1 ? 0 : int(y) < ny - 1 ? int(y) : ny - 2;
++  const int l = nz == 1 ? 0 : int(t) < nz - 1 ? int(t) : nz - 2;
++  PrbLookup result = {};
++  for (int k = 0; k < (nz == 1 ? 1 : 2); k++) {
++    const float wz = k ? t - l : 1 - (t - l);
++    for (int j = 0; j < (ny == 1 ? 1 : 2); j++) {
++      const int index = ((k + l) * ny + b + j) * nx + a;
++      const float left = table[index], right = table[index + 1];
++      const float row = left + (x - a) * (right - left);
++      const float wy = j ? y - b : 1 - (y - b);
++      result.value += wz * wy * row;
++      result.dr += wz * wy * (right - left) * (nx - 1);
++      result.di += wz * (j ? row : -row) * (ny - 1);
++    }
++  }
++  return result;
++}
++
++struct PrbLobe {
++  float value, db, dr, di, do_cos, dh;
++};
++
++/* E and Eavg are the directional and average single-scattering albedos.
++ * K = energy_scale * darkening, cf. microfacet_ggx_preserve_energy(). */
++PRB_FN PrbLobe prb_reflection(PrbGGX g,
++                              float F,
++                              float dF,
++                              float Fss,
++                              float dFss,
++                              PrbLookup E,
++                              PrbLookup avg,
++                              PrbLookup estimate,
++                              PRB_LOCAL PrbLookup &layer)
++{
++  const float den = 1 - Fss * (1 - avg.value);
++  const float m = Fss * avg.value / den;
++  const float dm = Fss * (1 - Fss) / (den * den);
++  const float missing = 1 / E.value - 1;
++  const float k = 1 + m * missing;
++  const float kr = missing * dm * avg.dr - m * E.dr / (E.value * E.value);
++  const float ki = -m * E.di / (E.value * E.value);
++  const float kb = missing * avg.value * dFss / (den * den);
++  /* Only the strongest channel attenuates lower layers. */
++  const float albedo = estimate.value * k * E.value;
++  if (albedo > layer.value) {
++    layer = {albedo,
++             estimate.dr * k * E.value + estimate.value * (kr * E.value + k * E.dr),
++             estimate.di * k * E.value + estimate.value * (ki * E.value + k * E.di)};
++  }
++  return {F * k * g.value,
++          (dF * k + F * kb) * g.value,
++          F * (k * g.dr + kr * g.value),
++          F * (k * g.di + ki * g.value),
++          F * k * g.do_cos,
++          F * k * g.dh};
++}
++
++/* VJP of the attenuated coat over the metallic/dielectric mixture. */
++struct PrbSurface {
++  float value, db, dr, dm, dc, di, do_cos, dh;
++};
++
++PRB_FN PrbSurface prb_principled(float base,
++                                  float metallic,
++                                  float coat,
++                                  float diffuse,
++                                  float d_diffuse,
++                                  PrbLobe metal_lobe,
++                                  PrbLobe spec,
++                                  PrbLobe top,
++                                  PrbLookup spec_layer,
++                                  PrbLookup coat_layer)
++{
++  const float lower = 1 - coat * coat_layer.value;
++  const float diffuse_scale = 1 - spec_layer.value;
++  const float dielectric = spec.value + base * diffuse * diffuse_scale;
++  const float mix_value = metallic * metal_lobe.value + (1 - metallic) * dielectric;
++  const float wm = lower * metallic;
++  const float wd = lower * (1 - metallic);
++  return {coat * top.value + lower * mix_value,
++          wm * metal_lobe.db + wd * diffuse * diffuse_scale,
++          wm * metal_lobe.dr + wd * (spec.dr - base * diffuse * spec_layer.dr),
++          lower * (metal_lobe.value - dielectric),
++          top.value - coat_layer.value * mix_value,
++          wm * metal_lobe.di + wd * (spec.di - base * diffuse * spec_layer.di) +
++              coat * (top.di - coat_layer.di * mix_value),
++          wm * metal_lobe.do_cos + wd * (spec.do_cos + base * d_diffuse * diffuse_scale) +
++              coat * top.do_cos,
++          wm * metal_lobe.dh + wd * spec.dh + coat * top.dh};
++}
++
++/* Chiang pigment concentration, including randomization and the saturation plateau. */
++PRB_FN float prb_sigma_dm(float melanin, float redness, float random_factor, int c)
++{
++  const float eu = c == 0 ? 0.506f : c == 1 ? 0.841f : 1.653f;
++  const float ph = c == 0 ? 0.343f : c == 1 ? 0.733f : 1.924f;
++  const float t = 1 - melanin * random_factor;
++  return t > 0.0001f ? random_factor * (eu + redness * (ph - eu)) / t : 0.0f;
++}
++
++/* R is independent of pigment. TT, TRT and the infinite residual series have
++ * attenuation T, f*T^2 and f^2*T^3/(1-f*T), respectively, times (1-f)^2. */
++PRB_FN float prb_chiang(float sigma,
++                        float dsigma,
++                        float distance,
++                        float f,
++                        float tt,
++                        float trt,
++                        float residual)
++{
++  const float T = PRB_EXP(-distance * sigma);
++  const float x = f * T;
++  const float u = 1 - x;
++  if (u <= 0) {
++    return 0;
++  }
++  return -distance * dsigma * T * (1 - f) * (1 - f) *
++         (tt + 2 * x * trt + residual * x * x * (3 - 2 * x) / (u * u));
++}
++
++/* J_normalize^T projects onto the tangent plane. */
++PRB_FN float prb_project(float component, float n, float normal_dot_gradient, float length)
++{
++  return length > 0 ? (component - n * normal_dot_gradient) / length : 0.0f;
++}
++
++struct PrbFootprint {
++  int index[4];
++  float weight[4];
++};
++
++PRB_FN int prb_wrap(int i, int n, int mode)
++{
++  if (i >= 0 && i < n) {
++    return i;
++  }
++  if (mode == 1) {
++    return i < 0 ? 0 : n - 1;
++  }
++  if (mode == 2) {
++    return -1;
++  }
++  const int period = mode == 3 ? 2 * n : n;
++  i = (i % period + period) % period;
++  return i < n ? i : period - 1 - i;
++}
++
++/* Normalized UVs refer to texel centres at (i + 0.5) / size. */
++PRB_FN PrbFootprint prb_bilinear(float u, float v, int w, int h, int mode, int offset)
++{
++  const float x = u * w - 0.5f;
++  const float y = v * h - 0.5f;
++  const int ix = int(x) - int(x < float(int(x)));
++  const int iy = int(y) - int(y < float(int(y)));
++  const float a = x - ix, b = y - iy;
++  PrbFootprint t;
++  for (int k = 0; k < 4; k++) {
++    const int i = prb_wrap(ix + (k & 1), w, mode);
++    const int j = prb_wrap(iy + (k >> 1), h, mode);
++    t.index[k] = (i < 0 || j < 0) ? -1 : offset + j * w + i;
++    t.weight[k] = ((k & 1) ? a : 1 - a) * ((k & 2) ? b : 1 - b);
++  }
++  return t;
++}
++
++PRB_FN void prb_scatter(PRB_GLOBAL float *texels, PrbFootprint t, int c, float delta)
++{
++  for (int k = 0; k < 4; k++) {
++    if (t.index[k] >= 0) {
++      prb_add(texels + 3 * t.index[k] + c, delta * t.weight[k]);
++    }
++  }
++}
++
++PRB_FN void prb_light(PRB_GLOBAL float *out, int c, float incoming, float energy, float color)
++{
++  prb_add(out, incoming * color);
++  prb_add(out + 1 + c, incoming * energy);
++}
++
++/* The path total is the Jacobian of Combined w.r.t. a channel-wise multiplicative
++ * change of throughput. With unclamped contributions this is just diagonal RGB.
++ * For a clamped contribution y = x * limit / sum(abs(x)), the extra term is
++ * -y outer abs(y) / sum(abs(y)). No vertex records are required. */
++PRB_FN float prb_response(PRB_GLOBAL float *total,
++                           float delta,
++                           float y,
++                           float abs_channel,
++                           float clamp_sum,
++                           bool diagonal,
++                           bool replay,
++                           bool consume)
++{
++  if (!consume) {
++    return delta * (*total);
++  }
++  const float v = (diagonal ? y : 0.0f) - (clamp_sum > 0 ? y * abs_channel / clamp_sum : 0.0f);
++  *total += replay ? -v : v;
++  return replay ? delta * v : 0.0f;
++}
++
++/* One pending visibility query per active surface, never a list of bounces. */
++struct PrbJacobian {
++  float d[3][PRB_PARTIALS];
++};
++
++/* Local d log(f) is used for both BSDF sampling and light sampling. */
++PRB_FN void prb_partials(PRB_LOCAL PrbJacobian &J,
++                         int c,
++                         PrbSurface f,
++                         float w,
++                         bool metallic_active,
++                         bool coat_active)
++{
++  J.d[c][PRB_BASE] = w * f.db;
++  J.d[c][PRB_ROUGHNESS] = w * f.dr;
++  J.d[c][PRB_METALLIC] = metallic_active ? w * f.dm : 0;
++  J.d[c][PRB_COAT] = coat_active ? w * f.dc : 0;
++}
++
++PRB_FN void prb_correct(PRB_GLOBAL PrbJacobian &direct, PrbJacobian bounce)
++{
++  for (int c = 0; c < 3; c++) {
++    for (int k = 0; k < PRB_PARTIALS; k++) {
++      direct.d[c][k] -= bounce.d[c][k];
++    }
++  }
++}
++
++struct PrbAddress {
++  int shader, normal[3], textured;
++  float bary[3], tex_scale[3];
++  PrbFootprint tex;
++};
++
++struct PrbShadow {
++  PrbJacobian correction;
++  PrbAddress address;
++  int light;
++};
++
++PRB_FN void prb_accumulate(PRB_GLOBAL float *materials,
++                            PRB_GLOBAL float *texels,
++                            PRB_GLOBAL float *normals,
++                            PrbAddress address,
++                            PrbJacobian J,
++                            int c,
++                            float delta)
++{
++  PRB_GLOBAL float *mat = materials + 7 * address.shader;
++  const float db = delta * J.d[c][PRB_BASE];
++  prb_add(mat + c, db);
++  if (address.textured) {
++    prb_scatter(texels, address.tex, c, db * address.tex_scale[c]);
++  }
++  for (int i = PRB_ROUGHNESS; i <= PRB_MELANIN; i++) {
++    prb_add(mat + 2 + i, delta * J.d[c][i]);
++  }
++  for (int v = 0; v < 3; v++) {
++    if (address.bary[v] != 0) {
++      for (int k = 0; k < 3; k++) {
++        prb_add(normals + 3 * address.normal[v] + k,
++                delta * J.d[c][PRB_NX + k] * address.bary[v]);
++      }
++    }
++  }
++}
++
++#undef PRB_FN
++#undef PRB_GLOBAL
++#undef PRB_LOCAL
++#undef PRB_SQRT
++#undef PRB_EXP
++
++#ifdef __KERNEL_METAL__
++/* The following functions are methods of MetalKernelContext. All thread-local metadata
++ * expires at the end of a single shade kernel invocation. */
++ccl_device_inline device uint *prb_words()
++{
++  return kernel_integrator_state.albedo_prb;
++}
++
++ccl_device_inline device float *prb_array(int field)
++{
++  return reinterpret_cast<device float *>(prb_words() + prb_words()[field]);
++}
++
++ccl_device_inline void prb_fail(uint flag)
++{
++  atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint *>(prb_words() + PRB_ERROR),
++                           flag,
++                           memory_order_relaxed);
++}
++
++ccl_device_inline bool prb_has_sample(uint pixel, uint sample)
++{
++  if (pixel == 0 && sample == uint(kernel_data.integrator.albedo_prb_first)) {
++    prb_words()[PRB_ACK] = 1;
++  }
++  const uint index = sample - uint(kernel_data.integrator.albedo_prb_first);
++  return pixel < uint(kernel_data.integrator.albedo_prb_pixels) &&
++         index < prb_words()[prb_words()[PRB_COUNT] + pixel];
++}
++
++ccl_device_inline float3 prb_path(uint pixel,
++                                  uint sample,
++                                  float3 y,
++                                  float3 raw,
++                                  bool consume)
++{
++  const uint s = sample - uint(kernel_data.integrator.albedo_prb_first);
++  const uint n = uint(kernel_data.integrator.albedo_prb_pixels);
++  if (pixel >= n || s >= uint(kernel_data.integrator.albedo_prb_samples)) {
++    prb_fail(1);
++    return zero_float3();
++  }
++  const uint stride = prb_words()[PRB_TOTAL_STRIDE];
++  device float *p = prb_array(PRB_TOTAL) + (s * n + pixel) * stride;
++  device float *d = prb_array(PRB_DELTA) + 3 * pixel;
++  const bool replay = kernel_data.integrator.albedo_prb_active == 2;
++  const bool clamped = stride != 3 && any(y != raw);
++  const float sum = clamped ? reduce_add(fabs(y)) : 0.0f;
++  float3 result = zero_float3();
++  for (int i = 0; i < 3; i++) {
++    const int columns = stride == 3 ? 1 : 3;
++    for (int j = 0; j < columns; j++) {
++      const int c = columns == 1 ? i : j;
++      const int k = columns * i + j;
++      result[c] += prb_response(p + k, d[i], y[i], fabs(y[c]), sum, c == i, replay, consume);
++    }
++  }
++  return result;
++}
++
++ccl_device_inline void prb_emission(IntegratorState state, float3 y, float3 raw)
++{
++  prb_path(INTEGRATOR_STATE(state, path, render_pixel_index),
++           INTEGRATOR_STATE(state, path, sample),
++           y,
++           raw,
++           true);
++}
++
++ccl_device_inline void prb_lamp(int light, float3 weighted)
++{
++  if (light < 0) {
++    return;
++  }
++  const device KernelLight &lamp = kernel_data_fetch(lights, light);
++  const float energy = lamp.albedo_prb_energy;
++  if (lamp.type == LIGHT_BACKGROUND || energy == 0) {
++    return;
++  }
++  for (int c = 0; c < 3; c++) {
++    const float strength = lamp.strength[c];
++    if (strength != 0) {
++      /* weighted = delta * throughput * f * G * radiance * MIS / pdf. */
++      prb_light(prb_array(PRB_LIGHT) + 4 * light, c, weighted[c] / strength,
++                energy, strength / energy);
++    }
++  }
++}
++
++ccl_device_inline void prb_lamp_hit(KernelGlobals kg, IntegratorState state, int light, float3 eval)
++{
++  const float3 raw = INTEGRATOR_STATE(state, path, throughput) * eval;
++  float3 y = raw;
++  film_clamp_light(kg, &y, INTEGRATOR_STATE(state, path, bounce) - 1);
++  device float *d = prb_array(PRB_DELTA) + 3 * INTEGRATOR_STATE(state, path, render_pixel_index);
++  const float3 delta = make_float3(d[0], d[1], d[2]);
++  const float sum = reduce_add(fabs(y));
++  const float3 correction = any(y != raw) && sum > 0 ?
++                                fabs(y) * (dot(delta, y) / sum) :
++                                zero_float3();
++  prb_lamp(light, delta * y - correction);
++}
++
++struct PrbInputs {
++  float3 base;
++  float roughness, metallic, coat, coat_roughness, weight;
++  bool multi;
++};
++
++PrbInputs prb_inputs;
++PrbAddress prb_address;
++float3 prb_pigment, prb_unlit, prb_image_color;
++int prb_image_slot, prb_pending;
++
++ccl_device_inline void prb_begin()
++{
++  prb_inputs = {};
++  prb_address = {};
++  prb_image_slot = -1;
++  prb_pending = -1;
++  prb_pigment = zero_float3();
++}
++
++ccl_device void prb_texture(KernelGlobals kg,
++                            const device SVMNodeTexImage &node,
++                            float2 uv,
++                            float4 f)
++{
++  prb_image_slot = -1;
++  const int id = kernel_image_udim_map(kg, node.id, uv);
++  if (id == KERNEL_IMAGE_NONE) {
++    return;
++  }
++  const device KernelImageTexture &t = kernel_data_fetch(image_textures, id);
++  if (t.width <= 0 || t.height <= 0 || t.image_info_id == KERNEL_IMAGE_NONE ||
++      t.interpolation != INTERPOLATION_LINEAR ||
++      t.tile_descriptor_offset != KERNEL_TILE_LOAD_NONE)
++  {
++    return;
++  }
++  const device KernelImageInfo &info = kernel_data_fetch(image_info, t.image_info_id);
++  if (info.width != uint(t.width) || info.height != uint(t.height)) {
++    prb_fail(16);
++    return;
++  }
++  prb_image_slot = node.out_offset;
++  prb_image_color = f.xyz;
++  const uint offset = prb_words()[prb_words()[PRB_IMAGES] + id];
++  prb_address.tex = prb_bilinear(uv.x, uv.y, t.width, t.height, t.extension, offset);
++  for (int c = 0; c < 3; c++) {
++    float scale = (node.flags & NODE_IMAGE_ALPHA_UNASSOCIATE) && f.w != 0 ? 1 / f.w : 1;
++    if (node.flags & NODE_IMAGE_COMPRESS_AS_SRGB) {
++      scale *= f[c] < 0.0031308f ? 1.0f / 12.92f :
++                                   (2.4f / 1.055f) * powr(f[c], 1.4f / 2.4f);
++    }
++    prb_address.tex_scale[c] = scale;
++  }
++}
++
++ccl_device void prb_material(thread float *stack,
++                             const device SVMNodePrincipledBsdfData &data,
++                             float3 base,
++                             float roughness,
++                             float metallic,
++                             float weight)
++{
++  if (prb_inputs.weight != 0 || stack_load(stack, data.anisotropic) != 0 ||
++      stack_valid(data.normal_offset) || stack_valid(data.coat_normal_offset) ||
++      stack_load(stack, data.sheen_weight) > 0 || stack_load(stack, data.transmission_weight) > 0 ||
++      stack_load(stack, data.subsurface_weight) > 0 ||
++      stack_load(stack, data.thin_film_thickness) > THINFILM_THICKNESS_CUTOFF ||
++      !diffuse_roughness_is_almost_zero(stack_load(stack, data.diffuse_roughness)) ||
++      (stack_load(stack, data.coat_weight) > 0 &&
++       (!isequal(stack_load(stack, data.coat_tint), one_float3()) ||
++        stack_load(stack, data.emission_strength) != 0)))
++  {
++    prb_fail(2);
++  }
++  prb_inputs = {base,
++                roughness,
++                metallic,
++                max(0.0f, stack_load(stack, data.coat_weight)),
++                saturatef(stack_load(stack, data.coat_roughness)),
++                weight * saturatef(stack_load(stack, data.alpha)),
++                data.distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID};
++  prb_address.textured = prb_image_slot >= 0 &&
++                         data.base_color.x.bits == (SVM_INPUT_STACK_OFFSET_MASK | uint(prb_image_slot)) &&
++                         isequal(base, prb_image_color);
++}
++
++ccl_device void prb_microfacet(KernelGlobals kg,
++                               thread const MicrofacetBsdf *bsdf,
++                               float ni,
++                               float no,
++                               float nh,
++                               float hi,
++                               bool excluded,
++                               thread PrbLobe *out,
++                               thread PrbLookup &layer)
++{
++  const bool top = bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC;
++  const bool conductor = bsdf->fresnel_type == MicrofacetFresnel::F82_TINT;
++  const float r = top ? prb_inputs.coat_roughness : prb_inputs.roughness;
++  const bool multi = top || prb_inputs.multi;
++  PrbLookup E = {1, 0, 0}, avg = {1, 0, 0}, s = {};
++  if (multi) {
++    E = prb_table(kernel_data_array(lookup_table) + kernel_data.tables.ggx_E, r, ni, 0, 32, 32, 1);
++    avg = prb_table(kernel_data_array(lookup_table) + kernel_data.tables.ggx_Eavg, r, 0, 0, 32, 1, 1);
++  }
++  if (!conductor) {
++    const float z = sqrt(fabs((bsdf->ior - 1) / (bsdf->ior + 1)));
++    s = prb_table(kernel_data_array(lookup_table) + kernel_data.tables.ggx_gen_schlick_ior_s,
++                  r, ni, z, 16, 16, 16);
++  }
++  PrbGGX g = {};
++  if (!excluded && bsdf_microfacet_eval_flag(bsdf)) {
++    g = prb_ggx(sqrt(bsdf->alpha_x), ni, no, nh);
++    if (bsdf->alpha_x > r * r) {
++      g.dr = 0;
++    }
++  }
++  float3 F, transmission;
++  microfacet_fresnel(kg, bsdf, hi, nullptr, &F, &transmission);
++  for (int c = 0; c < 3; c++) {
++    float df = 0, dfss = 0, fss = fresnel_dielectric_Fss(bsdf->ior);
++    PrbLookup estimate = {};
++    if (conductor) {
++      thread const FresnelF82Tint *f = (thread const FresnelF82Tint *)bsdf->fresnel;
++      const float a = schlick_fresnel(1.0f / 7.0f);
++      const float db = f->b[c] * (1 - a) / (a + (1 - a) * f->f0[c]);
++      const float q = schlick_fresnel(hi);
++      const bool inside = prb_inputs.base[c] < 1;
++      df = inside && F[c] > 0 && F[c] < 1 ? 1 - q - db * hi * q * (1 - hi) : 0;
++      fss = fresnel_f82_Fss(f->f0, f->b)[c];
++      dfss = inside ? 20.0f / 21.0f - db / 126 : 0;
++    }
++    else {
++      const float f0 = F0_from_ior(bsdf->ior);
++      float tint_f0 = f0;
++      if (!top) {
++        thread const FresnelGeneralizedSchlick *f =
++            (thread const FresnelGeneralizedSchlick *)bsdf->fresnel;
++        tint_f0 = f->f0[c];
++        fss = mix(tint_f0, 1.0f, saturatef(inverse_lerp(f0, 1.0f, fss)));
++      }
++      estimate = {mix(tint_f0, 1.0f, s.value), (1 - tint_f0) * s.dr, (1 - tint_f0) * s.di};
++    }
++    out[c] = prb_reflection(g, F[c], df, fss, dfss, E, avg, estimate, layer);
++  }
++}
++
++#if defined(__HAIR__) && defined(__PRINCIPLED_HAIR__)
++ccl_device float3 prb_hair(thread ShaderData *sd, thread const ChiangHairBSDF *h, float3 wo)
++{
++  const float3 X = safe_normalize(sd->dPdu);
++  const float3 Z = safe_normalize(cross(X, h->N));
++  const float3 o = to_local(sd->wi, X, h->N, Z), i = to_local(wo, X, h->N, Z);
++  const float co = cos_from_sin(o.x), ci = cos_from_sin(i.x);
++  const float phi = atan2(i.z, i.y) - atan2(o.z, o.y);
++  const float st = h->h * co / sqrt(sqr(h->eta) - sqr(o.x));
++  const float distance = 2 * cos_from_sin(st) / cos_from_sin(o.x / h->eta);
++  const float f = fresnel_dielectric_cos(co * cos_from_sin(h->h), h->eta);
++  float angles[6];
++  hair_alpha_angles(o.x, co, h->alpha, angles);
++  float p[3];
++  for (int k = 1; k <= 2; k++) {
++    p[k] = longitudinal_scattering(i.x, ci, angles[2 * k], angles[2 * k + 1],
++                                   k == 1 ? 0.25f * h->v : 4 * h->v) *
++           azimuthal_scattering(phi, k, h->s, safe_asinf(h->h), safe_asinf(st));
++  }
++  const float tail = longitudinal_scattering(i.x, ci, o.x, co, 4 * h->v) * M_1_2PI_F;
++  float3 result;
++  for (int c = 0; c < 3; c++) {
++    const float ds = prb_sigma_dm(prb_pigment.x, prb_pigment.y, prb_pigment.z, c);
++    result[c] = h->weight[c] * prb_chiang(h->sigma[c], ds, distance, f, p[1], p[2], tail);
++  }
++  return result;
++}
++#endif
++
++ccl_device float3 prb_normal(KernelGlobals kg, thread ShaderData *sd, float3 gradient)
++{
++  if (sd->type != PRIMITIVE_TRIANGLE || !(sd->shader & SHADER_SMOOTH_NORMAL)) {
++    return zero_float3();
++  }
++  const uint3 indices = kernel_data_fetch(tri_vindex, sd->prim);
++  const int offset = kernel_data_fetch(objects, sd->object).normal_offset;
++  float3 raw = zero_float3();
++  for (int v = 0; v < 3; v++) {
++    const int index = (sd->object_flag & SD_OBJECT_HAS_CORNER_NORMALS) ? sd->prim * 3 + v :
++                                                                       int(indices[v]);
++    prb_address.normal[v] = offset + index;
++    prb_address.bary[v] = v == 0 ? 1 - sd->u - sd->v : v == 1 ? sd->u : sd->v;
++    raw += prb_address.bary[v] * attribute_data_fetch_normal(kg, offset + index);
++  }
++  const bool instance = !(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED);
++  const Transform itfm = object_fetch_transform(kg, sd->object, OBJECT_INVERSE_TRANSFORM);
++  if (instance) {
++    raw = transform_direction_transposed(&itfm, raw);
++  }
++  const float projection = dot(sd->N, gradient);
++  for (int i = 0; i < 3; i++) {
++    gradient[i] = prb_project(gradient[i], sd->N[i], projection, len(raw));
++  }
++  if (sd->flag & SD_BACKFACING) {
++    gradient = -gradient;
++  }
++  return instance ? transform_direction(&itfm, gradient) : gradient;
++}
++
++/* Local logarithmic derivatives. Divide by the full mixed BSDF, never by the
++ * sampled lobe. The replay residual already contains the entire prefix product. */
++ccl_device PrbJacobian prb_jacobian(KernelGlobals kg,
++                                    thread ShaderData *sd,
++                                    float3 wo,
++                                    float3 value,
++                                    uint exclusions)
++{
++  PrbJacobian J = {};
++  prb_address.shader = sd->shader & SHADER_MASK;
++  if (prb_inputs.weight &&
++      kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset > 1)
++  {
++    prb_fail(32);
++    return J;
++  }
++  const float3 H = safe_normalize(sd->wi + wo);
++  const float ni = dot(sd->N, sd->wi), no = dot(sd->N, wo), nh = dot(sd->N, H);
++  PrbLobe spec[3] = {}, top[3] = {}, conductor[3] = {};
++  PrbLookup coat_layer = {}, spec_layer = {}, ignored = {};
++  bool has_coat = false;
++  float diffuse = 0;
++  for (int i = 0; i < sd->num_closure; i++) {
++    thread const ShaderClosure *sc = &sd->closure[i];
++    const bool excluded = _surface_shader_exclude(sc->type, exclusions);
++#if defined(__HAIR__) && defined(__PRINCIPLED_HAIR__)
++    if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID && !excluded) {
++      const float3 dm = safe_divide(prb_hair(sd, (thread const ChiangHairBSDF *)sc, wo), value);
++      for (int c = 0; c < 3; c++) {
++        J.d[c][PRB_MELANIN] += dm[c];
++      }
++    }
++#endif
++    if (!prb_inputs.weight || no <= 0) {
++      continue;
++    }
++    if (sc->type == CLOSURE_BSDF_DIFFUSE_ID && !excluded) {
++      diffuse = M_1_PI_F;
++    }
++    if (sc->type != CLOSURE_BSDF_MICROFACET_GGX_ID) {
++      continue;
++    }
++    thread const MicrofacetBsdf *b = (thread const MicrofacetBsdf *)sc;
++    if (dot(b->N, sd->N) < 0.999999f || b->alpha_x != b->alpha_y || b->ior < 1) {
++      prb_fail(4);
++      continue;
++    }
++    const float hi = dot(sd->wi, H);
++    if (b->fresnel_type == MicrofacetFresnel::DIELECTRIC) {
++      has_coat = true;
++      prb_microfacet(kg, b, ni, no, nh, hi, excluded, top, coat_layer);
++    }
++    else if (b->fresnel_type == MicrofacetFresnel::F82_TINT) {
++      prb_microfacet(kg, b, ni, no, nh, hi, excluded, conductor, ignored);
++    }
++    else if (b->fresnel_type == MicrofacetFresnel::GENERALIZED_SCHLICK) {
++      prb_microfacet(kg, b, ni, no, nh, hi, excluded, spec, spec_layer);
++    }
++  }
++  if (!prb_inputs.weight || no <= 0) {
++    return J;
++  }
++  const float m = prb_inputs.metallic > CLOSURE_WEIGHT_CUTOFF ? prb_inputs.metallic : 0;
++  for (int c = 0; c < 3; c++) {
++    const PrbSurface f = prb_principled(prb_inputs.base[c],
++                                         m,
++                                         has_coat ? prb_inputs.coat : 0,
++                                         no * diffuse,
++                                         diffuse,
++                                         conductor[c],
++                                         spec[c],
++                                         top[c],
++                                         spec_layer,
++                                         coat_layer);
++    const float w = safe_divide(prb_inputs.weight, value[c]);
++    prb_partials(J, c, f, w, m > 0, has_coat);
++    const float3 dn = prb_normal(kg, sd, w * (f.di * sd->wi + f.do_cos * wo + f.dh * H));
++    for (int i = 0; i < 3; i++) {
++      J.d[c][PRB_NX + i] = dn[i];
++    }
++  }
++  return J;
++}
++
++ccl_device_inline device PrbShadow *prb_shadows()
++{
++  return reinterpret_cast<device PrbShadow *>(prb_array(PRB_SHADOW));
++}
++
++ccl_device void prb_direct(KernelGlobals kg,
++                           thread ShaderData *sd,
++                           IntegratorShadowState shadow,
++                           float3 wo,
++                           uint shader,
++                           int light)
++{
++  if (uint(shadow.state) >= prb_words()[PRB_SLOTS]) {
++    prb_fail(8);
++    return;
++  }
++  prb_pending = shadow.state;
++  device PrbShadow &slot = prb_shadows()[prb_pending];
++  slot.correction = prb_jacobian(kg, sd, wo, prb_unlit, shader);
++  slot.address = prb_address;
++  slot.light = light;
++}
++
++ccl_device void prb_apply(PrbAddress address, PrbJacobian J, float3 delta)
++{
++  for (int c = 0; c < 3; c++) {
++    prb_accumulate(prb_array(PRB_MATERIAL), prb_array(PRB_TEXEL), prb_array(PRB_NORMAL),
++                   address, J, c, delta[c]);
++  }
++}
++
++ccl_device void prb_bounce(KernelGlobals kg,
++                           thread ShaderData *sd,
++                           IntegratorState state,
++                           float3 wo,
++                           float3 value)
++{
++  const PrbJacobian J = prb_jacobian(kg, sd, wo, value, 0);
++  const float3 remaining = prb_path(INTEGRATOR_STATE(state, path, render_pixel_index),
++                                    INTEGRATOR_STATE(state, path, sample),
++                                    zero_float3(),
++                                    zero_float3(),
++                                    false);
++  prb_apply(prb_address, J, remaining);
++  /* L_remaining still includes this vertex's NEE. If the shadow survives, replace
++   * its continuation derivative by its own. Occluded shadows require no work. */
++  if (prb_pending >= 0) {
++    device PrbShadow &slot = prb_shadows()[prb_pending];
++    prb_correct(slot.correction, J);
++  }
++}
++
++ccl_device void prb_visible(IntegratorShadowState state, float3 y, float3 raw)
++{
++  const float3 delta = prb_path(INTEGRATOR_STATE(state, shadow_path, render_pixel_index),
++                                INTEGRATOR_STATE(state, shadow_path, sample),
++                                y,
++                                raw,
++                                true);
++  if (kernel_data.integrator.albedo_prb_active == 2 && uint(state.state) < prb_words()[PRB_SLOTS]) {
++    const device PrbShadow &slot = prb_shadows()[state.state];
++    prb_apply(slot.address, slot.correction, delta);
++    prb_lamp(slot.light, delta);
++  }
++}
++#endif /* __KERNEL_METAL__ */
+diff --git a/intern/cycles/kernel/integrator/init_from_camera.h b/intern/cycles/kernel/integrator/init_from_camera.h
+index 948a83a74b93eb31eef7848af0b9620e974eb601..92d2eab21724fee503d298802b4cf6d761be4358 100644
+--- a/intern/cycles/kernel/integrator/init_from_camera.h
++++ b/intern/cycles/kernel/integrator/init_from_camera.h
+@@ -85,6 +85,13 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
+       return false;
+     }
+ 
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++    if (kernel_data.integrator.albedo_prb_active == 2 &&
++        !prb_has_sample(INTEGRATOR_STATE(state, path, render_pixel_index), scheduled_sample))
++    {
++      return false;
++    }
++#endif
+     /* Count the sample and get an effective sample for this pixel. */
+     sample = film_write_sample(kg, state, render_buffer, scheduled_sample, tile->sample_offset);
+   }
+diff --git a/intern/cycles/kernel/integrator/shade_background.h b/intern/cycles/kernel/integrator/shade_background.h
+index 291052c4078727816276b7ab0a88e6002c209f1f..d48c8b2b7eb014f6ae9afebc3026acd38beffce9 100644
+--- a/intern/cycles/kernel/integrator/shade_background.h
++++ b/intern/cycles/kernel/integrator/shade_background.h
+@@ -239,6 +239,11 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
+ 
+     /* Write to render buffer. */
+     guiding_record_background(kg, state, eval, mis_weight);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++    if (kernel_data.integrator.albedo_prb_active == 2) {
++      prb_lamp_hit(kg, state, lamp, eval * mis_weight);
++    }
++#endif
+     film_write_surface_emission(
+         kg, state, eval, mis_weight, render_buffer, object_lightgroup(kg, klight->object_id));
+   }
+diff --git a/intern/cycles/kernel/integrator/shade_light.h b/intern/cycles/kernel/integrator/shade_light.h
+index 9452f645d9811a353d07d0475cb273dadc40a5ba..cb33db3a7181d7412bc963a3090a6465e8f42574 100644
+--- a/intern/cycles/kernel/integrator/shade_light.h
++++ b/intern/cycles/kernel/integrator/shade_light.h
+@@ -68,6 +68,11 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
+       kg, state, path_visibility, path_flag, isect.object, light_eval.pdf, ray_P);
+ 
+   /* Write to render buffer. */
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2) {
++    prb_lamp_hit(kg, state, isect.prim, eval * mis_weight);
++  }
++#endif
+   guiding_record_surface_emission(kg, state, eval, mis_weight);
+   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, isect.prim);
+   film_write_surface_emission(
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index 8857cb63fca942e5bcdd88b3332ce7d463e856f8..807e3b819a4485c8b08e192712b77937e176815d 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -26,6 +26,10 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++#  include "kernel/integrator/albedo_prb.h"
++#endif
++
+ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
+                                                            ConstIntegratorState state,
+                                                            ccl_private ShaderData *sd)
+@@ -394,6 +398,11 @@ ccl_device
+   float avg_roughness_squared = 0.0f;
+   const float bsdf_pdf = surface_shader_bsdf_eval(
+       kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2) {
++    prb_unlit = bsdf_eval_sum(&bsdf_eval);
++  }
++#endif
+ 
+   Ray ray ccl_optional_struct_init;
+ 
+@@ -481,6 +490,11 @@ ccl_device
+ 
+   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, visibility) = INTEGRATOR_STATE(
+       state, path, visibility);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2) {
++    prb_direct(kg, sd, shadow_state, ls.D, ls.shader, ls.type == LIGHT_TRIANGLE ? -1 : ls.prim);
++  }
++#endif
+   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
+ 
+   return SHADER_EVAL_OK;
+@@ -594,6 +608,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+ 
+   /* Update throughput. */
+   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2) {
++    prb_bounce(kg, sd, state, bsdf_wo, bsdf_eval_sum(&bsdf_eval));
++  }
++#endif
+   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
+ 
+   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
+@@ -767,6 +786,11 @@ ccl_device int integrate_surface(KernelGlobals kg,
+   /* Setup shader data. */
+   ShaderData sd;
+   integrate_surface_shader_setup(kg, state, &sd);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2) {
++    prb_begin();
++  }
++#endif
+   PROFILING_SHADER(sd.object, sd.shader);
+ 
+   int continue_path_label = 0;
+diff --git a/intern/cycles/kernel/integrator/state.h b/intern/cycles/kernel/integrator/state.h
+index 9677663bbf384b6854101167c4161ddeb38a00e4..26d9ae115d6ec4b66c019904736368d2aa75e7b0 100644
+--- a/intern/cycles/kernel/integrator/state.h
++++ b/intern/cycles/kernel/integrator/state.h
+@@ -208,6 +208,10 @@ struct IntegratorStateGPU {
+   /* Partition/key offsets used when writing sorted active indices. */
+   ccl_global int *sort_partition_key_offsets;
+ 
++#if defined(WITH_ALBEDO_PRB) || defined(__ALBEDO_PRB_LAYOUT__)
++  ccl_global uint *albedo_prb;
++#endif
++
+   /* Divisor used to partition active indices by locality when sorting by material. */
+   uint sort_partition_divisor;
+ };
+diff --git a/intern/cycles/kernel/svm/closure.h b/intern/cycles/kernel/svm/closure.h
+index b1cda2cc59fc5927d5bb99e45b2bfa0920a40562..1ee644afad4b4c30eba070aaad823383bfc70d44 100644
+--- a/intern/cycles/kernel/svm/closure.h
++++ b/intern/cycles/kernel/svm/closure.h
+@@ -320,6 +320,11 @@ ccl_device
+ 
+       /* Metallic component */
+       const float metallic = saturatef(stack_load(stack, data.metallic));
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++      if (kernel_data.integrator.albedo_prb_active == 2) {
++        prb_material(stack, data, base_color, roughness, metallic, mix_weight);
++      }
++#endif
+       if (metallic > CLOSURE_WEIGHT_CUTOFF) {
+         if (reflective_caustics) {
+           ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+@@ -951,6 +956,11 @@ ccl_device
+           float random_color = stack_load(stack, hdata.random_color);
+           random_color = clamp(random_color, 0.0f, 1.0f);
+           const float factor_random_color = 1.0f + 2.0f * (random - 0.5f) * random_color;
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++          if (kernel_data.integrator.albedo_prb_active == 2 && type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
++            prb_pigment = make_float3(melanin, melanin_redness, factor_random_color);
++          }
++#endif
+           melanin *= factor_random_color;
+ 
+           /* Map melanin 0..inf from more perceptually linear 0..1. */
+diff --git a/intern/cycles/kernel/svm/image.h b/intern/cycles/kernel/svm/image.h
+index b44f65daf92a8e90720c740d56e080bb385aeed2..63360711eeefdcaf553411e07120e284696750a9 100644
+--- a/intern/cycles/kernel/svm/image.h
++++ b/intern/cycles/kernel/svm/image.h
+@@ -66,6 +66,11 @@ ccl_device_noinline void svm_node_tex_image(KernelGlobals kg,
+   const dual2 tex_co(svm_node_tex_image_mapping(co, node.projection));
+ 
+   const float4 f = svm_image_texture(kg, sd, node.id, tex_co, node.flags);
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active == 2 && stack_valid(node.out_offset)) {
++    prb_texture(kg, node, tex_co.val, f);
++  }
++#endif
+ 
+   if (stack_valid(node.out_offset)) {
+     stack_store_float3(stack, node.out_offset, make_float3(f));
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index de78d9541ea7461da98e1ac9ed40ce2238a81796..062508fbd54f61d23b7f87f76709860b65e34814 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -1518,7 +1518,11 @@ struct KernelLight {
+   float max_bounces;
+   float strength[3];
+   int use_caustics;
++#if defined(WITH_ALBEDO_PRB) || defined(__ALBEDO_PRB_LAYOUT__)
++  float albedo_prb_energy;
++#else
+   int pad;
++#endif
+   union {
+     KernelSpotLight spot;
+     KernelAreaLight area;
+diff --git a/intern/cycles/scene/light.cpp b/intern/cycles/scene/light.cpp
+index 3050001d3531eec72f76ba036a0d7a1d8585d8b4..fb387beb23f96abc8fdbe9cea3588881eb6c8fe4 100644
+--- a/intern/cycles/scene/light.cpp
++++ b/intern/cycles/scene/light.cpp
+@@ -480,6 +480,9 @@ void Light::copy_to_kernel(KernelLight *klight,
+   klight->object_id = object->index;
+   klight->max_bounces = max_bounces;
+   copy_v3_v3(klight->strength, strength);
++#ifdef WITH_ALBEDO_PRB
++  klight->albedo_prb_energy = albedo_prb_energy;
++#endif
+   klight->use_caustics = use_caustics;
+ }
+ 
+diff --git a/intern/cycles/scene/light.h b/intern/cycles/scene/light.h
+index 3d612aa6ee7d7099156c102c061c2c1eddf8056a..9bc1405c8b6f0bff882789a6e828ff79a0fa8074 100644
+--- a/intern/cycles/scene/light.h
++++ b/intern/cycles/scene/light.h
+@@ -35,6 +35,9 @@ class Light : public Geometry {
+ 
+   NODE_SOCKET_API(LightType, light_type)
+   NODE_SOCKET_API(float3, strength)
++#ifdef WITH_ALBEDO_PRB
++  float albedo_prb_energy = 1.0f;
++#endif
+ 
+   NODE_SOCKET_API(bool, cast_shadow)
+   NODE_SOCKET_API(bool, use_mis)

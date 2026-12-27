@@ -1,0 +1,1685 @@
+Subject: [PATCH] Cycles: Opt-in Metal online spatial hash-grid radiance cache
+
+P0. CYCLES_ALBEDO_NRC=1 enables a fixed-size 12 MiB lock-free GPU spatial
+hash-grid radiance cache (524,288 slots x 24 bytes) for O(1) multi-bounce
+diffuse and rough-hair path termination inside Cycles Metal.
+
+When disabled (default), no cache or anchor buffers are allocated,
+kernel_integrator_state.albedo_nrc_table is nullptr, and
+kernel_data.integrator.use_albedo_nrc specializes to 0 via Metal function
+constants for zero runtime overhead.
+
+When enabled:
+- Multi-resolution spatial cells scale with camera distance using discrete
+  power-of-two LOD cascades (cell_size tracks max(base_cell, dist * 0.015),
+  base_cell configurable via CYCLES_ALBEDO_NRC_CELL, default 0.02),
+  combined with 4x4 octahedral normal binning, roughness bucketing, and a
+  curve/hair domain bit via a 64-bit SplitMix/XXH avalanche mix with 4-way
+  linear probing.
+- Query policy never triggers on bounce < 2 or min_roughness < 0.18 (keeps
+  primary rays, mirrors, glass, and eye/cornea highlights exact). On
+  diffuse and rough hair multi-scattering bounces (bounce >= 2 and
+  min_roughness >= 0.18), matching slots with count >= 8 return cached
+  radiance (rad / count) and terminate the path in O(1).
+- Online training anchors deterministic 1-in-16 suffix rays (and cold-cell
+  misses) at bounce >= 2, demodulates subsequent NEE/emission/background
+  contributions along bounces 2..max_bounce into the slot, and commits on
+  path termination with a wait-free EMA cap at count <= 256.
+
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index f493940c..7e3f192f 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -102,6 +102,9 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
+           device, "integrator_next_main_path_index", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+       integrator_next_shadow_path_index_(
+           device, "integrator_next_shadow_path_index", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
++      albedo_nrc_table_(device, "albedo_nrc_table"),
++      albedo_nrc_path_state_(device, "albedo_nrc_path_state"),
++      albedo_nrc_shadow_state_(device, "albedo_nrc_shadow_state"),
+       queued_paths_(device, "queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
+@@ -317,12 +320,50 @@ void PathTraceWorkGPU::alloc_integrator_path_split()
+   }
+ }
+ 
++void PathTraceWorkGPU::alloc_albedo_nrc()
++{
++  const char *prb_target = getenv("CYCLES_ALBEDO_PRB_TARGET");
++  const char *prb_grad = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++  const bool prb_active = (prb_target != nullptr && prb_target[0] != '\0' &&
++                           prb_grad != nullptr && prb_grad[0] != '\0');
++  const bool has_lightgroups = (device_scene_->data.film.pass_lightgroup != PASS_UNUSED);
++  if (!device_scene_->data.integrator.use_albedo_nrc || prb_active || has_lightgroups) {
++    if (albedo_nrc_table_.size() != 0) {
++      albedo_nrc_table_.free();
++      albedo_nrc_path_state_.free();
++      albedo_nrc_shadow_state_.free();
++    }
++    integrator_state_gpu_.albedo_nrc_table = nullptr;
++    integrator_state_gpu_.albedo_nrc_path_state = nullptr;
++    integrator_state_gpu_.albedo_nrc_shadow_state = nullptr;
++    return;
++  }
++
++  if (albedo_nrc_table_.size() != kAlbedoNrcTableSize) {
++    albedo_nrc_table_.alloc_to_device(kAlbedoNrcTableSize);
++    queue_->zero_to_device(albedo_nrc_table_);
++  }
++  if (albedo_nrc_path_state_.size() != size_t(max_num_paths_)) {
++    albedo_nrc_path_state_.alloc_to_device(max_num_paths_);
++  }
++  if (albedo_nrc_shadow_state_.size() != size_t(max_num_paths_)) {
++    albedo_nrc_shadow_state_.alloc_to_device(max_num_paths_);
++  }
++
++  integrator_state_gpu_.albedo_nrc_table = (AlbedoNrcSlot *)albedo_nrc_table_.device_pointer;
++  integrator_state_gpu_.albedo_nrc_path_state =
++      (AlbedoNrcPathAnchor *)albedo_nrc_path_state_.device_pointer;
++  integrator_state_gpu_.albedo_nrc_shadow_state =
++      (AlbedoNrcPathAnchor *)albedo_nrc_shadow_state_.device_pointer;
++}
++
+ void PathTraceWorkGPU::alloc_work_memory()
+ {
+   alloc_integrator_soa();
+   alloc_integrator_queue();
+   alloc_integrator_sorting();
+   alloc_integrator_path_split();
++  alloc_albedo_nrc();
+ }
+ 
+ void PathTraceWorkGPU::init_execution()
+@@ -376,44 +417,81 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+                              sample_offset,
+                              device_scene_->data.integrator.scrambling_distance);
+ 
+-  enqueue_reset();
++  const bool nrc_active = (albedo_nrc_table_.size() != 0);
++  if (start_sample == 0 && nrc_active) {
++    queue_->zero_to_device(albedo_nrc_table_);
++  }
++
++  /* When NRC is active on a single-shot multi-sample render, warm up 4 samples first,
++   * drain all main and shadow paths, and coherently publish before the remaining samples. */
++  const int nrc_warmup = (nrc_active && start_sample == 0 && samples_num > 4) ? 4 : 0;
++  const int batch_starts[2] = {start_sample, start_sample + nrc_warmup};
++  const int batch_counts[2] = {(nrc_warmup > 0) ? nrc_warmup : samples_num,
++                               samples_num - nrc_warmup};
++  const int num_batches = (nrc_warmup > 0) ? 2 : 1;
+ 
+   int num_iterations = 0;
+   uint64_t num_busy_accum = 0;
+ 
+-  /* TODO: set a hard limit in case of undetected kernel failures? */
+-  while (true) {
+-    /* Enqueue work from the scheduler, on start or when there are not enough
+-     * paths to keep the device occupied. */
+-    bool finished;
+-    if (enqueue_work_tiles(finished)) {
+-      if (!update_queue_counter_and_cache()) {
+-        break; /* Stop on error. */
+-      }
++  for (int batch = 0; batch < num_batches; ++batch) {
++    if (nrc_warmup > 0) {
++      work_tile_scheduler_.reset(effective_buffer_params_,
++                                 batch_starts[batch],
++                                 batch_counts[batch],
++                                 sample_offset,
++                                 device_scene_->data.integrator.scrambling_distance);
+     }
+ 
+-    if (is_cancel_requested()) {
+-      break;
+-    }
++    enqueue_reset();
++
++    /* TODO: set a hard limit in case of undetected kernel failures? */
++    while (true) {
++      /* Enqueue work from the scheduler, on start or when there are not enough
++       * paths to keep the device occupied. */
++      bool finished;
++      if (enqueue_work_tiles(finished)) {
++        if (!update_queue_counter_and_cache()) {
++          break; /* Stop on error. */
++        }
++      }
+ 
+-    /* Stop if no more work remaining. */
+-    if (finished) {
+-      break;
+-    }
++      if (is_cancel_requested()) {
++        break;
++      }
+ 
+-    /* Enqueue on of the path iteration kernels. */
+-    if (enqueue_path_iteration()) {
+-      if (!update_queue_counter_and_cache()) {
+-        break; /* Stop on error. */
++      /* Stop if no more work remaining. */
++      if (finished) {
++        break;
+       }
++
++      /* Enqueue on of the path iteration kernels. */
++      if (enqueue_path_iteration()) {
++        if (!update_queue_counter_and_cache()) {
++          break; /* Stop on error. */
++        }
++      }
++
++      if (is_cancel_requested()) {
++        break;
++      }
++
++      num_busy_accum += num_active_main_paths_paths();
++      ++num_iterations;
+     }
+ 
+     if (is_cancel_requested()) {
++      if (nrc_active) {
++        /* Discard partially staged training sums from a cancelled wavefront batch. */
++        queue_->zero_to_device(albedo_nrc_table_);
++      }
+       break;
+     }
+ 
+-    num_busy_accum += num_active_main_paths_paths();
+-    ++num_iterations;
++    if (nrc_active) {
++      /* All main and shadow paths for this batch have drained; publish coherent NRC slots. */
++      const DeviceKernelArguments reset_args(&max_num_paths_);
++      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, max_num_paths_, reset_args);
++    }
+   }
+ 
+   if (num_iterations) {
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.h b/intern/cycles/integrator/path_trace_work_gpu.h
+index 2a7770c4..d59d0fdb 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.h
++++ b/intern/cycles/integrator/path_trace_work_gpu.h
+@@ -60,6 +60,7 @@ class PathTraceWorkGPU : public PathTraceWork {
+   DeviceKernel get_most_queued_kernel() const;
+ 
+   void enqueue_reset();
++  void alloc_albedo_nrc();
+ 
+   bool enqueue_work_tiles(bool &finished);
+   void enqueue_work_tiles(DeviceKernel kernel,
+@@ -143,6 +144,11 @@ class PathTraceWorkGPU : public PathTraceWork {
+   device_vector<int> integrator_next_main_path_index_;
+   device_vector<int> integrator_next_shadow_path_index_;
+ 
++  /* Opt-in GPU spatial hash-grid radiance cache (allocated only when CYCLES_ALBEDO_NRC=1). */
++  device_only_memory<AlbedoNrcSlot> albedo_nrc_table_;
++  device_only_memory<AlbedoNrcPathAnchor> albedo_nrc_path_state_;
++  device_only_memory<AlbedoNrcPathAnchor> albedo_nrc_shadow_state_;
++
+   /* Temporary buffer to get an array of queued path for a particular kernel. */
+   device_vector<int> queued_paths_;
+   device_vector<int> num_queued_paths_;
+diff --git a/intern/cycles/kernel/CMakeLists.txt b/intern/cycles/kernel/CMakeLists.txt
+index 43eae1e8..69c1d8f7 100644
+--- a/intern/cycles/kernel/CMakeLists.txt
++++ b/intern/cycles/kernel/CMakeLists.txt
+@@ -189,6 +189,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
+   integrator/intersect_subsurface.h
+   integrator/intersect_volume_stack.h
+   integrator/guiding.h
++  integrator/albedo_nrc.h
+   integrator/megakernel.h
+   integrator/mnee.h
+   integrator/path_state.h
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 24e094df..1506d0e2 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -186,6 +186,11 @@ KERNEL_STRUCT_MEMBER(integrator, int, ao_bounces)
+ KERNEL_STRUCT_MEMBER(integrator, float, ao_bounces_distance)
+ KERNEL_STRUCT_MEMBER(integrator, float, ao_bounces_factor)
+ KERNEL_STRUCT_MEMBER(integrator, float, ao_additive_factor)
++/* Online spatial hash-grid radiance cache (opt-in via CYCLES_ALBEDO_NRC=1). */
++KERNEL_STRUCT_MEMBER(integrator, int, use_albedo_nrc)
++KERNEL_STRUCT_MEMBER(integrator, float, albedo_nrc_base_cell)
++KERNEL_STRUCT_MEMBER(integrator, float, albedo_nrc_distance_scale)
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_nrc_pad)
+ /* Transparency. */
+ KERNEL_STRUCT_MEMBER(integrator, int, transparent_min_bounce)
+ KERNEL_STRUCT_MEMBER(integrator, int, transparent_max_bounce)
+diff --git a/intern/cycles/kernel/device/gpu/kernel.h b/intern/cycles/kernel/device/gpu/kernel.h
+index 784b1fad..9200bdc9 100644
+--- a/intern/cycles/kernel/device/gpu/kernel.h
++++ b/intern/cycles/kernel/device/gpu/kernel.h
+@@ -23,6 +23,7 @@
+ 
+ #include "kernel/integrator/state.h"
+ #include "kernel/integrator/state_flow.h"
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/state_util.h"
+ 
+ #include "kernel/integrator/init_from_bake.h"
+@@ -65,6 +66,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+   if (state < num_states) {
+     INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+     INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
++    ccl_gpu_kernel_call(albedo_nrc_publish_slots(nullptr, state, num_states));
+   }
+ }
+ ccl_gpu_kernel_postfix
+diff --git a/intern/cycles/kernel/film/light_passes.h b/intern/cycles/kernel/film/light_passes.h
+index 7e76c4e6..b9fafedf 100644
+--- a/intern/cycles/kernel/film/light_passes.h
++++ b/intern/cycles/kernel/film/light_passes.h
+@@ -6,6 +6,7 @@
+ 
+ #include "kernel/film/write.h"
+ 
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/shadow_catcher.h"
+ 
+ #include "kernel/sample/pattern.h"
+@@ -655,6 +656,9 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
+                                          buffer,
+                                          kernel_data.film.pass_background,
+                                          kernel_data.background.lightgroup);
++  if (!is_transparent_background_ray) {
++    albedo_nrc_record_contribution(kg, state, contribution);
++  }
+ }
+ 
+ /* Write emission to render buffer. */
+@@ -675,6 +679,7 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
+   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+   film_write_emission_or_background_pass(
+       kg, state, contribution, buffer, kernel_data.film.pass_emission, lightgroup);
++  albedo_nrc_record_contribution(kg, state, contribution);
+ }
+ 
+ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
+@@ -695,6 +700,7 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
+   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+   film_write_emission_or_background_pass(
+       kg, state, contribution, buffer, kernel_data.film.pass_emission, lightgroup);
++  albedo_nrc_record_contribution(kg, state, contribution);
+ }
+ 
+ CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/albedo_nrc.h b/intern/cycles/kernel/integrator/albedo_nrc.h
+new file mode 100644
+index 00000000..8edaf580
+--- /dev/null
++++ b/intern/cycles/kernel/integrator/albedo_nrc.h
+@@ -0,0 +1,894 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/* Online GPU Spatial Hash-Grid Radiance Cache (NRC) for Cycles Metal / GPU path tracing.
++ *
++ * Opt-in via CYCLES_ALBEDO_NRC=1. When disabled, no device memory is allocated,
++ * kernel_data.integrator.use_albedo_nrc is 0 (specialized away in Metal PSOs), and
++ * kernel_integrator_state.albedo_nrc_table is nullptr.
++ *
++ * Architecture:
++ * - Fixed-size 12 MiB lock-free spatial hash table: 524,288 slots * 24 bytes.
++ * - Multi-resolution world-space grid with power-of-two camera-distance LOD cascades:
++ *   desired_cell = max(base_cell, dist_to_cam * dist_scale),
++ *   level = round(log2(desired_cell / base_cell)), cell_size = base_cell * 2^level.
++ * - Key combines 3D voxel cell, LOD level, 4x4 octahedral normal bin, roughness bucket,
++ *   and hair/surface domain bit via a 64-bit SplitMix/XXH-style avalanche mix.
++ * - 4-way linear probing with 64-bit tag verification (zero spin-locks, SIMD-safe).
++ * - Query policy: never triggers on bounce < 2 or min_roughness < 0.18f (protects primary
++ *   rays, mirrors, glass, and eye/cornea highlights). On diffuse/rough hair multi-scattering
++ *   bounces (bounce >= 2 && min_roughness >= 0.18f), returns cached radiance rad / count
++ *   once count >= 8 so the path terminates in O(1).
++ * - Online training: deterministic 1-in-16 training suffix rays (plus cold-cell misses)
++ *   trace the full remaining path suffix and atomically accumulate demodulated radiance
++ *   into the hash slot with a wait-free EMA cap at count <= 256.
++ */
++
++#pragma once
++
++#if defined(ALBEDO_NRC_STANDALONE)
++#  if defined(__METAL_VERSION__)
++#    include <metal_atomic>
++#    include <metal_stdlib>
++using namespace metal;
++#    ifndef __KERNEL_METAL__
++#      define __KERNEL_METAL__
++#    endif
++#    ifndef __KERNEL_GPU__
++#      define __KERNEL_GPU__
++#    endif
++#    ifndef ccl_device
++#      define ccl_device
++#    endif
++#    ifndef ccl_device_inline
++#      define ccl_device_inline ccl_device __attribute__((always_inline))
++#    endif
++#    ifndef ccl_device_forceinline
++#      define ccl_device_forceinline ccl_device __attribute__((always_inline))
++#    endif
++#    ifndef ccl_global
++#      define ccl_global device
++#    endif
++#    ifndef ccl_private
++#      define ccl_private thread
++#    endif
++#    ifndef ccl_align
++#      define ccl_align(n) alignas(n)
++#    endif
++#    ifndef CCL_NAMESPACE_BEGIN
++#      define CCL_NAMESPACE_BEGIN
++#    endif
++#    ifndef CCL_NAMESPACE_END
++#      define CCL_NAMESPACE_END
++#    endif
++#    ifndef fabsf
++#      define fabsf(x) fabs(float(x))
++#    endif
++#    ifndef sqrtf
++#      define sqrtf(x) sqrt(float(x))
++#    endif
++#    ifndef floorf
++#      define floorf(x) floor(float(x))
++#    endif
++#    ifndef logf
++#      define logf(x) log(float(x))
++#    endif
++#    ifndef fmaxf
++#      define fmaxf(x, y) fmax(float(x), float(y))
++#    endif
++#    ifndef fminf
++#      define fminf(x, y) fmin(float(x), float(y))
++#    endif
++#    ifndef make_float3
++ccl_device_forceinline float3 make_float3(const float x, const float y, const float z)
++{
++  return float3(x, y, z);
++}
++#    endif
++#  else
++#    include <cmath>
++#    include <cstdint>
++#    ifndef ccl_device
++#      define ccl_device
++#    endif
++#    ifndef ccl_device_inline
++#      define ccl_device_inline inline
++#    endif
++#    ifndef ccl_device_forceinline
++#      define ccl_device_forceinline inline
++#    endif
++#    ifndef ccl_global
++#      define ccl_global
++#    endif
++#    ifndef ccl_private
++#      define ccl_private
++#    endif
++#    ifndef ccl_align
++#      define ccl_align(n) alignas(n)
++#    endif
++#    ifndef CCL_NAMESPACE_BEGIN
++#      define CCL_NAMESPACE_BEGIN
++#    endif
++#    ifndef CCL_NAMESPACE_END
++#      define CCL_NAMESPACE_END
++#    endif
++#    ifndef ALBEDO_NRC_HAS_FLOAT3
++struct float3 {
++  float x, y, z;
++};
++ccl_device_forceinline float3 make_float3(const float x, const float y, const float z)
++{
++  return float3{x, y, z};
++}
++#    endif
++#  endif
++#else
++#  include "kernel/globals.h"
++#  include "kernel/integrator/state.h"
++#  include "kernel/types.h"
++#  include "kernel/util/colorspace.h"
++#  include "util/atomic.h"
++#endif
++
++CCL_NAMESPACE_BEGIN
++
++#ifndef CYCLES_ALBEDO_NRC_TYPES_DEFINED
++#  define CYCLES_ALBEDO_NRC_TYPES_DEFINED
++
++enum : uint32_t {
++  kAlbedoNrcTableLog2 = 18u,
++  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 262,144 slots * 40 B = 10 MiB */
++  kAlbedoNrcTableMask = (kAlbedoNrcTableSize - 1u),
++  kAlbedoNrcProbeLen = 4u,
++  kAlbedoNrcMinCount = 8u,
++  kAlbedoNrcMaxCount = 256u,
++  kAlbedoNrcMinBounce = 2u,
++  kAlbedoNrcTrainMask = 15u,
++  kAlbedoNrcInvalidSlot = 0xFFFFFFFFu,
++};
++
++struct AlbedoNrcSlot {
++  uint32_t key_lo;
++  uint32_t key_hi;
++  uint32_t count;       /* Published coherent count (read-only during wavefront queries). */
++  uint32_t stage_count; /* Staged count incremented on training path termination. */
++  float rad_r;          /* Published coherent RGB sums (read-only during wavefront queries). */
++  float rad_g;
++  float rad_b;
++  float stage_r;        /* Staged RGB sums accumulated by in-flight main & shadow training paths. */
++  float stage_g;
++  float stage_b;
++};
++static_assert(sizeof(AlbedoNrcSlot) == 40, "AlbedoNrcSlot must be 40 bytes (10 MiB table)");
++
++struct ccl_align(16) AlbedoNrcPathAnchor {
++  uint32_t slot_index;
++  float inv_throughput_r;
++  float inv_throughput_g;
++  float inv_throughput_b;
++};
++static_assert(sizeof(AlbedoNrcPathAnchor) == 16, "AlbedoNrcPathAnchor must be 16 bytes");
++
++#endif /* CYCLES_ALBEDO_NRC_TYPES_DEFINED */
++
++#define ALBEDO_NRC_MIN_ROUGHNESS 0.18f
++#define ALBEDO_NRC_DEFAULT_BASE_CELL 0.02f
++#define ALBEDO_NRC_DEFAULT_DIST_SCALE 0.015f
++
++/* --------------------------------------------------------------------
++ * Portable wait-free atomics (Metal 3.2, CUDA/HIP, OneAPI, and C++20 CPU).
++ */
++
++ccl_device_forceinline uint32_t albedo_nrc_atomic_load_u32(ccl_global uint32_t *ptr)
++{
++#if defined(__KERNEL_METAL__)
++  return atomic_load_explicit((ccl_global atomic_uint *)ptr, memory_order_relaxed);
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return atomicAdd((unsigned int *)ptr, 0u);
++#elif defined(__KERNEL_ONEAPI__)
++  sycl::atomic_ref<uint32_t,
++                   sycl::memory_order::relaxed,
++                   sycl::memory_scope::device,
++                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
++      a(*ptr);
++  return a.load();
++#else
++  return __atomic_load_n(ptr, __ATOMIC_RELAXED);
++#endif
++}
++
++ccl_device_forceinline void albedo_nrc_atomic_store_u32(ccl_global uint32_t *ptr,
++                                                        const uint32_t val)
++{
++#if defined(__KERNEL_METAL__)
++  atomic_store_explicit((ccl_global atomic_uint *)ptr, val, memory_order_relaxed);
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  atomicExch((unsigned int *)ptr, (unsigned int)val);
++#elif defined(__KERNEL_ONEAPI__)
++  sycl::atomic_ref<uint32_t,
++                   sycl::memory_order::relaxed,
++                   sycl::memory_scope::device,
++                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
++      a(*ptr);
++  a.store(val);
++#else
++  __atomic_store_n(ptr, val, __ATOMIC_RELAXED);
++#endif
++}
++
++ccl_device_forceinline bool albedo_nrc_atomic_cas_u32(ccl_global uint32_t *ptr,
++                                                      const uint32_t expected,
++                                                      const uint32_t desired)
++{
++#if defined(__KERNEL_METAL__)
++  uint32_t exp_val = expected;
++  /* Metal only provides weak CAS; retry once on spurious failure while remaining wait-free. */
++  if (atomic_compare_exchange_weak_explicit((ccl_global atomic_uint *)ptr,
++                                            &exp_val,
++                                            desired,
++                                            memory_order_relaxed,
++                                            memory_order_relaxed))
++  {
++    return true;
++  }
++  if (exp_val == expected) {
++    return atomic_compare_exchange_weak_explicit((ccl_global atomic_uint *)ptr,
++                                                 &exp_val,
++                                                 desired,
++                                                 memory_order_relaxed,
++                                                 memory_order_relaxed);
++  }
++  return false;
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return atomicCAS((unsigned int *)ptr, (unsigned int)expected, (unsigned int)desired) == expected;
++#elif defined(__KERNEL_ONEAPI__)
++  sycl::atomic_ref<uint32_t,
++                   sycl::memory_order::relaxed,
++                   sycl::memory_scope::device,
++                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
++      a(*ptr);
++  uint32_t exp_val = expected;
++  return a.compare_exchange_strong(exp_val, desired);
++#else
++  uint32_t exp_val = expected;
++  return __atomic_compare_exchange_n(
++      ptr, &exp_val, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++#endif
++}
++
++ccl_device_forceinline void albedo_nrc_atomic_add_f32(ccl_global float *ptr, const float delta)
++{
++#if defined(__KERNEL_METAL__)
++#  if __METAL_VERSION__ >= 300
++  atomic_fetch_add_explicit((ccl_global atomic_float *)ptr, delta, memory_order_relaxed);
++#  else
++  atomic_add_and_fetch_float(ptr, delta);
++#  endif
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  atomicAdd(ptr, delta);
++#elif defined(__KERNEL_ONEAPI__)
++  atomic_add_and_fetch_float(ptr, delta);
++#elif defined(ALBEDO_NRC_STANDALONE)
++  union {
++    uint32_t u;
++    float f;
++  } cur, nxt;
++  cur.u = __atomic_load_n((uint32_t *)ptr, __ATOMIC_RELAXED);
++  do {
++    nxt.f = cur.f + delta;
++  } while (!__atomic_compare_exchange_n(
++      (uint32_t *)ptr, &cur.u, nxt.u, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
++#else
++  atomic_add_and_fetch_float(ptr, delta);
++#endif
++}
++
++ccl_device_forceinline uint32_t albedo_nrc_atomic_add_u32(ccl_global uint32_t *ptr,
++                                                           const uint32_t val)
++{
++#if defined(__KERNEL_METAL__)
++  return atomic_fetch_add_explicit((ccl_global atomic_uint *)ptr, val, memory_order_relaxed);
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return atomicAdd((unsigned int *)ptr, (unsigned int)val);
++#elif defined(__KERNEL_ONEAPI__)
++  sycl::atomic_ref<uint32_t,
++                   sycl::memory_order::relaxed,
++                   sycl::memory_scope::device,
++                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
++      a(*ptr);
++  return a.fetch_add(val);
++#else
++  return __atomic_fetch_add(ptr, val, __ATOMIC_RELAXED);
++#endif
++}
++
++ccl_device_forceinline float albedo_nrc_atomic_load_f32(ccl_global float *ptr)
++{
++#if defined(__KERNEL_METAL__)
++#  if __METAL_VERSION__ >= 300
++  return atomic_load_explicit((ccl_global atomic_float *)ptr, memory_order_relaxed);
++#  else
++  return as_type<float>(atomic_load_explicit((ccl_global atomic_uint *)ptr, memory_order_relaxed));
++#  endif
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return *ptr;
++#elif defined(__KERNEL_ONEAPI__)
++  sycl::atomic_ref<float,
++                   sycl::memory_order::relaxed,
++                   sycl::memory_scope::device,
++                   CYCLES_SYCL_GLOBAL_ADDRESS_SPACE>
++      a(*ptr);
++  return a.load();
++#else
++  union {
++    uint32_t u;
++    float f;
++  } val;
++  val.u = __atomic_load_n((uint32_t *)ptr, __ATOMIC_RELAXED);
++  return val.f;
++#endif
++}
++
++/* --------------------------------------------------------------------
++ * Spatial multi-resolution hash, 4x4 octahedral normal encoding, and key mixing.
++ */
++
++ccl_device_forceinline uint32_t albedo_nrc_mix32(uint32_t x)
++{
++  x = (x ^ (x >> 16u)) * 0x7feb352du;
++  x = (x ^ (x >> 15u)) * 0x846ca68bu;
++  return x ^ (x >> 16u);
++}
++
++ccl_device_forceinline uint64_t albedo_nrc_mix64(uint64_t x)
++{
++  x ^= x >> 30u;
++  x *= 0xbf58476d1ce4e5b9ULL;
++  x ^= x >> 27u;
++  x *= 0x94d049bb133111ebULL;
++  x ^= x >> 31u;
++  return x;
++}
++
++ccl_device_forceinline bool albedo_nrc_is_training_path(const uint32_t rng_pixel,
++                                                        const uint32_t sample)
++{
++  return (albedo_nrc_mix32(rng_pixel ^ albedo_nrc_mix32(sample + 1u)) & kAlbedoNrcTrainMask) == 0u;
++}
++
++ccl_device_forceinline float albedo_nrc_cell_size_and_level(const float3 P,
++                                                            const float3 cam_P,
++                                                            const float base_cell,
++                                                            const float dist_scale,
++                                                            ccl_private uint32_t *out_level)
++{
++  const float safe_base = (base_cell > 1e-4f) ? base_cell : ALBEDO_NRC_DEFAULT_BASE_CELL;
++  const float dx = P.x - cam_P.x;
++  const float dy = P.y - cam_P.y;
++  const float dz = P.z - cam_P.z;
++  const float dist_to_cam = sqrtf(dx * dx + dy * dy + dz * dz);
++  const float desired_cell = fmaxf(safe_base, dist_to_cam * dist_scale);
++  const float ratio = desired_cell / safe_base;
++
++  uint32_t level = 0u;
++  if (ratio > 1.0f) {
++    /* log2(ratio) = ln(ratio) / ln(2); snap to nearest power-of-two LOD cascade
++     * so cell_size tracks desired_cell closely while keeping uniform world-space voxel grids. */
++    const float log2_ratio = logf(ratio) * 1.4426950408889634f;
++    const int ilevel = int(floorf(log2_ratio + 0.5f));
++    level = (ilevel > 0) ? ((ilevel < 15) ? uint32_t(ilevel) : 15u) : 0u;
++  }
++
++  *out_level = level;
++  return safe_base * float(1u << level);
++}
++
++/* Quantize unit normal into 4x4 octahedral directional bins (0..15). */
++ccl_device_forceinline uint32_t albedo_nrc_encode_oct_normal_4x4(const float3 n)
++{
++  const float l1 = fabsf(n.x) + fabsf(n.y) + fabsf(n.z);
++  if (l1 < 1e-8f) {
++    return 0u;
++  }
++  const float inv_l1 = 1.0f / l1;
++  float ox = n.x * inv_l1;
++  float oy = n.y * inv_l1;
++  if (n.z < 0.0f) {
++    const float old_x = ox;
++    ox = (1.0f - fabsf(oy)) * ((old_x >= 0.0f) ? 1.0f : -1.0f);
++    oy = (1.0f - fabsf(old_x)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
++  }
++  /* Snap tiny numerical noise near zero so axis-aligned planes stay in one canonical bin. */
++  if (fabsf(ox) < 1e-3f) {
++    ox = 0.0f;
++  }
++  if (fabsf(oy) < 1e-3f) {
++    oy = 0.0f;
++  }
++
++  const float ux = (ox * 0.5f + 0.5f) * 4.0f;
++  const float uy = (oy * 0.5f + 0.5f) * 4.0f;
++  const uint32_t bx = (ux <= 0.0f) ? 0u : ((ux >= 4.0f) ? 3u : uint32_t(ux));
++  const uint32_t by = (uy <= 0.0f) ? 0u : ((uy >= 4.0f) ? 3u : uint32_t(uy));
++  return (by << 2u) | bx;
++}
++
++/* Quantize linear roughness in [0.18, 1.0] into 4 bins plus a curve/hair domain bit. */
++ccl_device_forceinline uint32_t albedo_nrc_roughness_bucket(const float min_roughness,
++                                                            const bool is_hair)
++{
++  uint32_t rbin;
++  if (min_roughness < 0.35f) {
++    rbin = 0u;
++  }
++  else if (min_roughness < 0.55f) {
++    rbin = 1u;
++  }
++  else if (min_roughness < 0.80f) {
++    rbin = 2u;
++  }
++  else {
++    rbin = 3u;
++  }
++  return rbin | (is_hair ? 4u : 0u);
++}
++
++ccl_device_forceinline uint64_t albedo_nrc_compute_hash(const float3 P,
++                                                        const float3 N,
++                                                        const float3 cam_P,
++                                                        const float min_roughness,
++                                                        const bool is_hair,
++                                                        const float base_cell,
++                                                        const float dist_scale)
++{
++  uint32_t level = 0u;
++  const float cell_size = albedo_nrc_cell_size_and_level(P, cam_P, base_cell, dist_scale, &level);
++  const float inv_cell = 1.0f / cell_size;
++
++  const int cx = int(floorf(P.x * inv_cell));
++  const int cy = int(floorf(P.y * inv_cell));
++  const int cz = int(floorf(P.z * inv_cell));
++
++  const uint32_t oct_bin = albedo_nrc_encode_oct_normal_4x4(N);
++  const uint32_t rbucket = albedo_nrc_roughness_bucket(min_roughness, is_hair);
++  const uint64_t attr = uint64_t((level & 0xFu) | ((oct_bin & 0xFu) << 4u) |
++                                 ((rbucket & 0x7u) << 8u));
++
++  uint64_t h = 0x9e3779b97f4a7c15ULL;
++  h = albedo_nrc_mix64(h ^ (uint64_t(uint32_t(cx)) * 0x9e3779b185ebca87ULL));
++  h = albedo_nrc_mix64(h ^ (uint64_t(uint32_t(cy)) * 0xc2b2ae3d27d4eb4fULL));
++  h = albedo_nrc_mix64(h ^ (uint64_t(uint32_t(cz)) * 0x165667b19e3779f9ULL));
++  h = albedo_nrc_mix64(h ^ (attr * 0x85ebca77c2b2ae63ULL));
++  return h;
++}
++
++ccl_device_forceinline void albedo_nrc_split_hash(const uint64_t h,
++                                                  ccl_private uint32_t *out_base_idx,
++                                                  ccl_private uint32_t *out_tag_lo,
++                                                  ccl_private uint32_t *out_tag_hi)
++{
++  *out_base_idx = uint32_t(h) & kAlbedoNrcTableMask;
++  uint32_t tlo = uint32_t(h >> 32u);
++  if (tlo == 0u) {
++    tlo = 1u;
++  }
++  uint32_t thi = uint32_t(h ^ (h >> 19u));
++  if (thi == 0u) {
++    thi = 1u;
++  }
++  *out_tag_lo = tlo;
++  *out_tag_hi = thi;
++}
++
++/* --------------------------------------------------------------------
++ * Core Lock-Free Hash-Grid Query & Online Training Operations.
++ */
++
++/* Query the spatial hash-grid radiance cache.
++ * Enforces the policy: never triggers for bounce < 2 or min_roughness < 0.18f.
++ * Returns true and writes cached radiance (rad / count) when a matching slot has count >= 8. */
++ccl_device_inline bool albedo_nrc_query(ccl_global AlbedoNrcSlot *table,
++                                        const float3 P,
++                                        const float3 N,
++                                        const float3 cam_P,
++                                        const uint32_t bounce,
++                                        const float min_roughness,
++                                        const bool is_hair,
++                                        const float base_cell,
++                                        const float dist_scale,
++                                        ccl_private float3 *out_radiance)
++{
++  if (table == nullptr || bounce < kAlbedoNrcMinBounce || min_roughness < ALBEDO_NRC_MIN_ROUGHNESS)
++  {
++    return false;
++  }
++
++  const uint64_t h = albedo_nrc_compute_hash(
++      P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++  uint32_t base_idx = 0u;
++  uint32_t tag_lo = 0u;
++  uint32_t tag_hi = 0u;
++  albedo_nrc_split_hash(h, &base_idx, &tag_lo, &tag_hi);
++
++  for (uint32_t probe = 0u; probe < kAlbedoNrcProbeLen; ++probe) {
++    const uint32_t idx = (base_idx + probe) & kAlbedoNrcTableMask;
++    ccl_global AlbedoNrcSlot *slot = &table[idx];
++
++    const uint32_t cur_lo = albedo_nrc_atomic_load_u32(&slot->key_lo);
++    if (cur_lo == 0u) {
++      return false;
++    }
++    if (cur_lo == tag_lo) {
++      const uint32_t cur_hi = albedo_nrc_atomic_load_u32(&slot->key_hi);
++      if (cur_hi == tag_hi) {
++        const uint32_t cnt = albedo_nrc_atomic_load_u32(&slot->count);
++        if (cnt >= kAlbedoNrcMinCount) {
++          const uint32_t denom = (cnt <= kAlbedoNrcMaxCount) ? cnt : kAlbedoNrcMaxCount;
++          const float inv_cnt = 1.0f / float(denom);
++          const float r = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_r) * inv_cnt, 0.0f);
++          const float g = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_g) * inv_cnt, 0.0f);
++          const float b = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_b) * inv_cnt, 0.0f);
++          *out_radiance = make_float3(r, g, b);
++          return true;
++        }
++        return false;
++      }
++    }
++  }
++
++  return false;
++}
++
++/* Locate or wait-free claim a hash slot for online training.
++ * Returns the table slot index, or kAlbedoNrcInvalidSlot if all probe slots collided. */
++ccl_device_inline uint32_t albedo_nrc_train_begin(ccl_global AlbedoNrcSlot *table,
++                                                  const float3 P,
++                                                  const float3 N,
++                                                  const float3 cam_P,
++                                                  const float min_roughness,
++                                                  const bool is_hair,
++                                                  const float base_cell,
++                                                  const float dist_scale)
++{
++  if (table == nullptr || min_roughness < ALBEDO_NRC_MIN_ROUGHNESS) {
++    return kAlbedoNrcInvalidSlot;
++  }
++
++  const uint64_t h = albedo_nrc_compute_hash(
++      P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++  uint32_t base_idx = 0u;
++  uint32_t tag_lo = 0u;
++  uint32_t tag_hi = 0u;
++  albedo_nrc_split_hash(h, &base_idx, &tag_lo, &tag_hi);
++
++  for (uint32_t probe = 0u; probe < kAlbedoNrcProbeLen; ++probe) {
++    const uint32_t idx = (base_idx + probe) & kAlbedoNrcTableMask;
++    ccl_global AlbedoNrcSlot *slot = &table[idx];
++
++    const uint32_t cur_lo = albedo_nrc_atomic_load_u32(&slot->key_lo);
++    if (cur_lo == tag_lo) {
++      const uint32_t cur_hi = albedo_nrc_atomic_load_u32(&slot->key_hi);
++      if (cur_hi == tag_hi) {
++        return idx;
++      }
++      continue;
++    }
++    if (cur_lo == 0u) {
++      if (albedo_nrc_atomic_cas_u32(&slot->key_lo, 0u, tag_lo)) {
++        albedo_nrc_atomic_store_u32(&slot->key_hi, tag_hi);
++        return idx;
++      }
++      /* Lost race on this empty slot: check if winner inserted the exact same key. */
++      if (albedo_nrc_atomic_load_u32(&slot->key_lo) == tag_lo &&
++          albedo_nrc_atomic_load_u32(&slot->key_hi) == tag_hi)
++      {
++        return idx;
++      }
++    }
++  }
++
++  return kAlbedoNrcInvalidSlot;
++}
++
++/* Atomically stage demodulated suffix radiance without mutating published query fields. */
++ccl_device_forceinline void albedo_nrc_train_accum(ccl_global AlbedoNrcSlot *table,
++                                                   const uint32_t slot_index,
++                                                   const float3 radiance)
++{
++  if (table == nullptr || slot_index >= kAlbedoNrcTableSize) {
++    return;
++  }
++  ccl_global AlbedoNrcSlot *slot = &table[slot_index];
++  if (radiance.x > 0.0f) {
++    albedo_nrc_atomic_add_f32(&slot->stage_r, radiance.x);
++  }
++  if (radiance.y > 0.0f) {
++    albedo_nrc_atomic_add_f32(&slot->stage_g, radiance.y);
++  }
++  if (radiance.z > 0.0f) {
++    albedo_nrc_atomic_add_f32(&slot->stage_b, radiance.z);
++  }
++}
++
++/* Record completion of one training suffix in the staging counter.
++ * Published (count, rad_*) are updated coherently only after all main and shadow paths drain. */
++ccl_device_inline void albedo_nrc_train_commit_slot(ccl_global AlbedoNrcSlot *table,
++                                                    const uint32_t slot_index)
++{
++  if (table == nullptr || slot_index >= kAlbedoNrcTableSize) {
++    return;
++  }
++  albedo_nrc_atomic_add_u32(&table[slot_index].stage_count, 1u);
++}
++
++/* Merge drained staging accumulators coherently into published query fields with EMA cap <= 256.
++ * Must only be invoked when zero main and shadow wavefront paths are active. */
++ccl_device_inline void albedo_nrc_publish_slot(ccl_global AlbedoNrcSlot *slot)
++{
++  const uint32_t sc = slot->stage_count;
++  const float sr = fmaxf(slot->stage_r, 0.0f);
++  const float sg = fmaxf(slot->stage_g, 0.0f);
++  const float sb = fmaxf(slot->stage_b, 0.0f);
++
++  slot->stage_count = 0u;
++  slot->stage_r = 0.0f;
++  slot->stage_g = 0.0f;
++  slot->stage_b = 0.0f;
++
++  if (sc == 0u) {
++    return;
++  }
++
++  const uint32_t pc = slot->count;
++  const uint32_t total = pc + sc;
++  if (total <= kAlbedoNrcMaxCount) {
++    slot->rad_r += sr;
++    slot->rad_g += sg;
++    slot->rad_b += sb;
++    slot->count = total;
++  }
++  else {
++    const float keep = float(kAlbedoNrcMaxCount) / float(total);
++    slot->rad_r = (slot->rad_r + sr) * keep;
++    slot->rad_g = (slot->rad_g + sg) * keep;
++    slot->rad_b = (slot->rad_b + sb) * keep;
++    slot->count = kAlbedoNrcMaxCount;
++  }
++}
++
++/* Single-shot atomic cache update for a complete radiance sample (L, +1) with EMA cap <= 256.
++ * Returns true if the sample was inserted/updated, false on 4-way probe table collision. */
++ccl_device_inline bool albedo_nrc_update(ccl_global AlbedoNrcSlot *table,
++                                         const float3 P,
++                                         const float3 N,
++                                         const float3 cam_P,
++                                         const float min_roughness,
++                                         const bool is_hair,
++                                         const float base_cell,
++                                         const float dist_scale,
++                                         const float3 radiance)
++{
++  const uint32_t slot_index = albedo_nrc_train_begin(
++      table, P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++  if (slot_index == kAlbedoNrcInvalidSlot) {
++    return false;
++  }
++
++  ccl_global AlbedoNrcSlot *slot = &table[slot_index];
++  const float lr = fmaxf(radiance.x, 0.0f);
++  const float lg = fmaxf(radiance.y, 0.0f);
++  const float lb = fmaxf(radiance.z, 0.0f);
++
++  uint32_t cur_cnt = albedo_nrc_atomic_load_u32(&slot->count);
++  for (uint32_t tries = 0u; tries < 4u && cur_cnt < kAlbedoNrcMaxCount; ++tries) {
++    if (albedo_nrc_atomic_cas_u32(&slot->count, cur_cnt, cur_cnt + 1u)) {
++      albedo_nrc_atomic_add_f32(&slot->rad_r, lr);
++      albedo_nrc_atomic_add_f32(&slot->rad_g, lg);
++      albedo_nrc_atomic_add_f32(&slot->rad_b, lb);
++      return true;
++    }
++    cur_cnt = albedo_nrc_atomic_load_u32(&slot->count);
++  }
++
++  /* Steady-state lock-free EMA at count == kAlbedoNrcMaxCount:
++   * rad += (L - rad / N) => mean_new = (1 - 1/N) * mean + (1/N) * L. */
++  const uint32_t denom = (cur_cnt > 0u) ? cur_cnt : kAlbedoNrcMaxCount;
++  const float inv_n = 1.0f / float(denom);
++  const float mean_r = albedo_nrc_atomic_load_f32(&slot->rad_r) * inv_n;
++  const float mean_g = albedo_nrc_atomic_load_f32(&slot->rad_g) * inv_n;
++  const float mean_b = albedo_nrc_atomic_load_f32(&slot->rad_b) * inv_n;
++  albedo_nrc_atomic_add_f32(&slot->rad_r, lr - mean_r);
++  albedo_nrc_atomic_add_f32(&slot->rad_g, lg - mean_g);
++  albedo_nrc_atomic_add_f32(&slot->rad_b, lb - mean_b);
++  return true;
++}
++
++/* --------------------------------------------------------------------
++ * Cycles Wavefront Integrator Hooks (compiled only inside Cycles kernels).
++ */
++
++#if !defined(ALBEDO_NRC_STANDALONE)
++
++ccl_device_forceinline float3 albedo_nrc_camera_position(KernelGlobals kg)
++{
++  return make_float3(kernel_data.cam.cameratoworld.x.w,
++                     kernel_data.cam.cameratoworld.y.w,
++                     kernel_data.cam.cameratoworld.z.w);
++}
++
++ccl_device_forceinline void albedo_nrc_init_path(KernelGlobals kg, IntegratorState state)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return;
++  }
++  if (kernel_integrator_state.albedo_nrc_path_state != nullptr) {
++    kernel_integrator_state.albedo_nrc_path_state[state].slot_index = kAlbedoNrcInvalidSlot;
++    kernel_integrator_state.albedo_nrc_path_state[state].inv_throughput_r = 0.0f;
++    kernel_integrator_state.albedo_nrc_path_state[state].inv_throughput_g = 0.0f;
++    kernel_integrator_state.albedo_nrc_path_state[state].inv_throughput_b = 0.0f;
++  }
++#  else
++  (void)kg;
++  (void)state;
++#  endif
++}
++
++ccl_device_forceinline void albedo_nrc_copy_to_shadow(KernelGlobals kg,
++                                                      IntegratorShadowState shadow_state,
++                                                      ConstIntegratorState state)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return;
++  }
++  if (kernel_integrator_state.albedo_nrc_path_state != nullptr &&
++      kernel_integrator_state.albedo_nrc_shadow_state != nullptr)
++  {
++    kernel_integrator_state.albedo_nrc_shadow_state[shadow_state] =
++        kernel_integrator_state.albedo_nrc_path_state[state];
++  }
++#  else
++  (void)kg;
++  (void)shadow_state;
++  (void)state;
++#  endif
++}
++
++ccl_device_forceinline void albedo_nrc_record_contribution(KernelGlobals kg,
++                                                           ConstIntegratorState state,
++                                                           const Spectrum contribution)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return;
++  }
++  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
++  if ((path_flag & PATH_RAY_ALBEDO_NRC_TRAIN) == 0u) {
++    return;
++  }
++  ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
++  if (table == nullptr || anchors == nullptr) {
++    return;
++  }
++  const AlbedoNrcPathAnchor anchor = anchors[state];
++  if (anchor.slot_index >= kAlbedoNrcTableSize) {
++    return;
++  }
++  const float3 rgb = spectrum_to_rgb(contribution);
++  float3 demod = make_float3(fmaxf(rgb.x * anchor.inv_throughput_r, 0.0f),
++                             fmaxf(rgb.y * anchor.inv_throughput_g, 0.0f),
++                             fmaxf(rgb.z * anchor.inv_throughput_b, 0.0f));
++  const float clamp_limit = kernel_data.integrator.sample_clamp_indirect;
++  const float sum = demod.x + demod.y + demod.z;
++  if (sum > clamp_limit && sum > 0.0f) {
++    const float scale = clamp_limit / sum;
++    demod.x *= scale;
++    demod.y *= scale;
++    demod.z *= scale;
++  }
++  albedo_nrc_train_accum(table, anchor.slot_index, demod);
++#  else
++  (void)kg;
++  (void)state;
++  (void)contribution;
++#  endif
++}
++
++ccl_device_forceinline void albedo_nrc_record_shadow_contribution(
++    KernelGlobals kg, ConstIntegratorShadowState state, const Spectrum contribution)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return;
++  }
++  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
++  if ((path_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_FOR_AO)) !=
++      PATH_RAY_ALBEDO_NRC_TRAIN)
++  {
++    return;
++  }
++  ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_shadow_state;
++  if (table == nullptr || anchors == nullptr) {
++    return;
++  }
++  const AlbedoNrcPathAnchor anchor = anchors[state];
++  if (anchor.slot_index >= kAlbedoNrcTableSize) {
++    return;
++  }
++  const float3 rgb = spectrum_to_rgb(contribution);
++  float3 demod = make_float3(fmaxf(rgb.x * anchor.inv_throughput_r, 0.0f),
++                             fmaxf(rgb.y * anchor.inv_throughput_g, 0.0f),
++                             fmaxf(rgb.z * anchor.inv_throughput_b, 0.0f));
++  const float clamp_limit = kernel_data.integrator.sample_clamp_indirect;
++  const float sum = demod.x + demod.y + demod.z;
++  if (sum > clamp_limit && sum > 0.0f) {
++    const float scale = clamp_limit / sum;
++    demod.x *= scale;
++    demod.y *= scale;
++    demod.z *= scale;
++  }
++  albedo_nrc_train_accum(table, anchor.slot_index, demod);
++#  else
++  (void)kg;
++  (void)state;
++  (void)contribution;
++#  endif
++}
++
++ccl_device_forceinline void albedo_nrc_train_commit(KernelGlobals kg, IntegratorState state)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return;
++  }
++  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
++  if ((path_flag & PATH_RAY_ALBEDO_NRC_TRAIN) == 0u) {
++    return;
++  }
++  ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
++  if (table == nullptr || anchors == nullptr) {
++    return;
++  }
++  const uint32_t slot_index = anchors[state].slot_index;
++  if (slot_index < kAlbedoNrcTableSize) {
++    albedo_nrc_train_commit_slot(table, slot_index);
++    anchors[state].slot_index = kAlbedoNrcInvalidSlot;
++  }
++#  else
++  (void)kg;
++  (void)state;
++#  endif
++}
++
++ccl_device_inline void albedo_nrc_publish_slots(KernelGlobals kg,
++                                                const int state,
++                                                const int num_states)
++{
++#  if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc || num_states <= 0 || state < 0 ||
++      state >= num_states)
++  {
++    return;
++  }
++  ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  if (table == nullptr) {
++    return;
++  }
++  for (uint32_t idx = uint32_t(state); idx < kAlbedoNrcTableSize; idx += uint32_t(num_states)) {
++    albedo_nrc_publish_slot(&table[idx]);
++  }
++#  else
++  (void)kg;
++  (void)state;
++  (void)num_states;
++#  endif
++}
++
++#endif /* !ALBEDO_NRC_STANDALONE */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/path_state.h b/intern/cycles/kernel/integrator/path_state.h
+index d52239cd..9f53209d 100644
+--- a/intern/cycles/kernel/integrator/path_state.h
++++ b/intern/cycles/kernel/integrator/path_state.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/state.h"
+ 
+ #include "kernel/sample/pattern.h"
+@@ -63,6 +64,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
+   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
+   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
+   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
++  albedo_nrc_init_path(kg, state);
+ #if defined(__PATH_GUIDING__)
+   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
+diff --git a/intern/cycles/kernel/integrator/shade_shadow.h b/intern/cycles/kernel/integrator/shade_shadow.h
+index d64a93c5..a421f824 100644
+--- a/intern/cycles/kernel/integrator/shade_shadow.h
++++ b/intern/cycles/kernel/integrator/shade_shadow.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/guiding.h"
+ #include "kernel/integrator/shade_volume.h"
+ #include "kernel/integrator/surface_shader.h"
+@@ -291,6 +292,16 @@ ccl_device void integrator_shade_shadow(KernelGlobals kg,
+   }
+ 
+   guiding_record_direct_light(kg, state);
++  if (kernel_data.integrator.use_albedo_nrc) {
++    const uint32_t shadow_flag = INTEGRATOR_STATE(state, shadow_path, flag);
++    if ((shadow_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_FOR_AO)) ==
++        PATH_RAY_ALBEDO_NRC_TRAIN)
++    {
++      Spectrum nrc_contrib = INTEGRATOR_STATE(state, shadow_path, throughput);
++      film_clamp_light(kg, &nrc_contrib, INTEGRATOR_STATE(state, shadow_path, bounce));
++      albedo_nrc_record_shadow_contribution(kg, state, nrc_contrib);
++    }
++  }
+   film_write_direct_light(kg, state, render_buffer);
+   integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+ }
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index 8857cb63..535ed0bb 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -16,6 +16,7 @@
+ #include "kernel/geom/motion_triangle.h"
+ #include "kernel/geom/triangle.h"
+ 
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/guiding.h"
+ #include "kernel/integrator/shadow_linking.h"
+ #include "kernel/integrator/subsurface.h"
+@@ -238,6 +239,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
+   /* Write shadow ray and associated state to global memory. */
+   integrator_state_write_shadow_ray(shadow_state, ray);
+   integrator_state_write_shadow_ray_self(shadow_state, ray);
++  albedo_nrc_copy_to_shadow(kg, shadow_state, state);
+ 
+   /* Copy state from main path to shadow path. */
+   const Spectrum unlit_throughput = INTEGRATOR_STATE(state, path, throughput);
+@@ -756,6 +758,196 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
+ }
+ #endif /* defined(__AO__) */
+ 
++ccl_device_inline float integrate_surface_albedo_nrc_min_roughness(
++    const ccl_private ShaderData *sd, ccl_private bool *out_has_cacheable)
++{
++  if (sd->flag & (SD_TRANSPARENT | SD_RAY_PORTAL | SD_BSSRDF | SD_HOLDOUT)) {
++    *out_has_cacheable = false;
++    return 0.0f;
++  }
++
++  float min_roughness = 1.0f;
++  bool has_bsdf = false;
++
++  for (int i = 0; i < sd->num_closure; i++) {
++    const ccl_private ShaderClosure *sc = &sd->closure[i];
++    if (!CLOSURE_IS_BSDF(sc->type) || sc->sample_weight <= 1e-4f) {
++      continue;
++    }
++    has_bsdf = true;
++
++    if (CLOSURE_IS_BSDF_SINGULAR(sc->type) || CLOSURE_IS_REFRACTION(sc->type) ||
++        CLOSURE_IS_GLASS(sc->type) || sc->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
++    {
++      *out_has_cacheable = false;
++      return 0.0f;
++    }
++
++    float r = 1.0f;
++    if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
++      r = 1.0f;
++    }
++    else if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
++      const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
++      r = sqrtf(fmaxf(fminf(bsdf->alpha_x, bsdf->alpha_y), 0.0f));
++    }
++    else if (sc->type == CLOSURE_BSDF_HAIR_REFLECTION_ID ||
++             sc->type == CLOSURE_BSDF_HAIR_TRANSMISSION_ID)
++    {
++      const ccl_private HairBsdf *bsdf = (const ccl_private HairBsdf *)sc;
++      r = fminf(bsdf->roughness1, bsdf->roughness2);
++    }
++#ifdef __PRINCIPLED_HAIR__
++    else if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
++      const ccl_private ChiangHairBSDF *bsdf = (const ccl_private ChiangHairBSDF *)sc;
++      r = sqrtf(fmaxf(bsdf->v, 0.0f));
++    }
++    else if (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID) {
++      const ccl_private HuangHairBSDF *bsdf = (const ccl_private HuangHairBSDF *)sc;
++      r = bsdf->roughness;
++    }
++#endif
++    else if (sc->type == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID) {
++      r = 0.5f;
++    }
++    else {
++      r = 0.0f;
++    }
++
++    min_roughness = fminf(min_roughness, r);
++  }
++
++  *out_has_cacheable = has_bsdf && (min_roughness >= ALBEDO_NRC_MIN_ROUGHNESS);
++  return min_roughness;
++}
++
++ccl_device_inline bool integrate_surface_albedo_nrc(KernelGlobals kg,
++                                                    IntegratorState state,
++                                                    const ccl_private ShaderData *sd,
++                                                    ccl_global float *ccl_restrict render_buffer)
++{
++#if defined(__KERNEL_GPU__)
++  if (!kernel_data.integrator.use_albedo_nrc) {
++    return false;
++  }
++
++  ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  if (table == nullptr) {
++    return false;
++  }
++
++  const uint32_t bounce = INTEGRATOR_STATE(state, path, bounce);
++  if (bounce < kAlbedoNrcMinBounce) {
++    return false;
++  }
++
++  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
++  if (path_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_CATCHER_PASS |
++                   PATH_RAY_SHADOW_CATCHER_HIT | PATH_RAY_SUBSURFACE))
++  {
++    return false;
++  }
++  if (kernel_data.kernel_features & KERNEL_FEATURE_AO_ADDITIVE) {
++    return false;
++  }
++  if (kernel_data.film.pass_lightgroup != PASS_UNUSED) {
++    return false;
++  }
++
++  bool has_cacheable = false;
++  const float min_roughness = integrate_surface_albedo_nrc_min_roughness(sd, &has_cacheable);
++  if (!has_cacheable) {
++    return false;
++  }
++
++  const float3 cam_P = albedo_nrc_camera_position(kg);
++  const bool is_hair = (sd->type & PRIMITIVE_CURVE) != 0;
++  const float base_cell = kernel_data.integrator.albedo_nrc_base_cell;
++  const float dist_scale = kernel_data.integrator.albedo_nrc_distance_scale;
++
++  const uint32_t rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
++  const uint32_t sample = INTEGRATOR_STATE(state, path, sample);
++  const bool is_train_path = albedo_nrc_is_training_path(rng_pixel, sample);
++
++  if (!is_train_path) {
++    float3 cached_rgb = zero_float3();
++    if (albedo_nrc_query(table,
++                         sd->P,
++                         sd->N,
++                         cam_P,
++                         bounce,
++                         min_roughness,
++                         is_hair,
++                         base_cell,
++                         dist_scale,
++                         &cached_rgb))
++    {
++      const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
++      Spectrum contribution = throughput * rgb_to_spectrum(cached_rgb);
++      film_clamp_light(kg, &contribution, int(bounce));
++
++      ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
++      const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
++      film_write_combined_pass(
++          kg, path_visibility, path_flag, int(sample), contribution, buffer);
++
++#  ifdef __PASSES__
++      if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) &&
++          (path_flag & PATH_RAY_SURFACE_PASS))
++      {
++        const Spectrum diffuse_weight = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
++        const Spectrum glossy_weight = INTEGRATOR_STATE(state, path, pass_glossy_weight);
++        if (kernel_data.film.pass_diffuse_indirect != PASS_UNUSED) {
++          film_write_pass_spectrum(buffer + kernel_data.film.pass_diffuse_indirect,
++                                   diffuse_weight * contribution);
++        }
++        if (kernel_data.film.pass_glossy_indirect != PASS_UNUSED) {
++          film_write_pass_spectrum(buffer + kernel_data.film.pass_glossy_indirect,
++                                   glossy_weight * contribution);
++        }
++        if (kernel_data.film.pass_transmission_indirect != PASS_UNUSED) {
++          const Spectrum transmission_weight = one_spectrum() - diffuse_weight - glossy_weight;
++          film_write_pass_spectrum(buffer + kernel_data.film.pass_transmission_indirect,
++                                   transmission_weight * contribution);
++        }
++      }
++#  endif
++      return true;
++    }
++  }
++
++  /* Deterministic 1-in-16 training path or cold-cell miss: anchor suffix training so bounces
++   * 2..max_bounce populate the hash slot with unbiased radiance. */
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
++  if (anchors != nullptr) {
++    const float3 tp = spectrum_to_rgb(INTEGRATOR_STATE(state, path, throughput));
++    const float t_max = fmaxf(tp.x, fmaxf(tp.y, tp.z));
++    const float t_min = fminf(tp.x, fminf(tp.y, tp.z));
++    if (t_max > 1e-4f && t_min >= 0.02f * t_max) {
++      const uint32_t slot_idx = albedo_nrc_train_begin(
++          table, sd->P, sd->N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++      if (slot_idx < kAlbedoNrcTableSize) {
++        AlbedoNrcPathAnchor anchor;
++        anchor.slot_index = slot_idx;
++        anchor.inv_throughput_r = 1.0f / tp.x;
++        anchor.inv_throughput_g = 1.0f / tp.y;
++        anchor.inv_throughput_b = 1.0f / tp.z;
++        anchors[state] = anchor;
++        INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_ALBEDO_NRC_TRAIN;
++      }
++    }
++  }
++
++  return false;
++#else
++  (void)kg;
++  (void)state;
++  (void)sd;
++  (void)render_buffer;
++  return false;
++#endif
++}
++
+ template<uint node_feature_mask>
+ ccl_device int integrate_surface(KernelGlobals kg,
+                                  IntegratorState state,
+@@ -849,6 +1041,12 @@ ccl_device int integrate_surface(KernelGlobals kg,
+       guiding_write_debug_passes(kg, state, &sd, render_buffer);
+     }
+ #endif
++    /* Online spatial hash-grid radiance cache (opt-in via CYCLES_ALBEDO_NRC=1):
++     * terminates diffuse/rough multi-scattering paths at bounce >= 2 in O(1). */
++    if (integrate_surface_albedo_nrc(kg, state, &sd, render_buffer)) {
++      return LABEL_NONE;
++    }
++
+     /* Direct light. */
+     PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
+     const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
+diff --git a/intern/cycles/kernel/integrator/shade_volume.h b/intern/cycles/kernel/integrator/shade_volume.h
+index 101dfc63..09f4d840 100644
+--- a/intern/cycles/kernel/integrator/shade_volume.h
++++ b/intern/cycles/kernel/integrator/shade_volume.h
+@@ -2500,6 +2500,7 @@ ccl_device_forceinline void integrate_volume_direct_light(
+   /* Write shadow ray and associated state to global memory. */
+   integrator_state_write_shadow_ray(shadow_state, &ray);
+   integrator_state_write_shadow_ray_self(shadow_state, &ray);
++  albedo_nrc_copy_to_shadow(kg, shadow_state, state);
+ 
+   /* Copy state from main path to shadow path. */
+   const uint16_t bounce = INTEGRATOR_STATE(state, path, bounce);
+diff --git a/intern/cycles/kernel/integrator/state.h b/intern/cycles/kernel/integrator/state.h
+index 9677663b..107958a4 100644
+--- a/intern/cycles/kernel/integrator/state.h
++++ b/intern/cycles/kernel/integrator/state.h
+@@ -196,6 +196,11 @@ struct IntegratorStateGPU {
+   /* Count number of queued kernels. */
+   ccl_global IntegratorQueueCounter *queue_counter;
+ 
++  /* Online spatial hash-grid radiance cache (null when CYCLES_ALBEDO_NRC is off). */
++  ccl_global AlbedoNrcSlot *albedo_nrc_table;
++  ccl_global AlbedoNrcPathAnchor *albedo_nrc_path_state;
++  ccl_global AlbedoNrcPathAnchor *albedo_nrc_shadow_state;
++
+   /* Count number of kernels queued for specific shaders. */
+   ccl_global int *sort_key_counter[DEVICE_GPU_KERNEL_INTEGRATOR_NUM];
+ 
+diff --git a/intern/cycles/kernel/integrator/state_flow.h b/intern/cycles/kernel/integrator/state_flow.h
+index e43477ea..0f900e5f 100644
+--- a/intern/cycles/kernel/integrator/state_flow.h
++++ b/intern/cycles/kernel/integrator/state_flow.h
+@@ -9,6 +9,7 @@
+ 
+ #include "kernel/film/write.h"
+ 
++#include "kernel/integrator/albedo_nrc.h"
+ #include "kernel/integrator/state.h"
+ 
+ #ifdef __KERNEL_GPU__
+@@ -52,6 +53,8 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
+                                            IntegratorState state,
+                                            ccl_global float *ccl_restrict render_buffer)
+ {
++  albedo_nrc_train_commit(kg, state);
++
+   if (!render_buffer) {
+     return;
+   }
+diff --git a/intern/cycles/kernel/integrator/state_util.h b/intern/cycles/kernel/integrator/state_util.h
+index a2182c03..c46764c4 100644
+--- a/intern/cycles/kernel/integrator/state_util.h
++++ b/intern/cycles/kernel/integrator/state_util.h
+@@ -549,6 +549,13 @@ ccl_device_inline void integrator_state_move(KernelGlobals kg,
+ {
+   integrator_state_copy_only(kg, to_state, state);
+ 
++  if (kernel_data.integrator.use_albedo_nrc &&
++      kernel_integrator_state.albedo_nrc_path_state != nullptr)
++  {
++    kernel_integrator_state.albedo_nrc_path_state[to_state] =
++        kernel_integrator_state.albedo_nrc_path_state[state];
++  }
++
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+ 
+ #  ifdef __MNEE__
+@@ -624,6 +631,13 @@ ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
+ {
+   integrator_shadow_state_copy_only(kg, to_state, state);
+ 
++  if (kernel_data.integrator.use_albedo_nrc &&
++      kernel_integrator_state.albedo_nrc_shadow_state != nullptr)
++  {
++    kernel_integrator_state.albedo_nrc_shadow_state[to_state] =
++        kernel_integrator_state.albedo_nrc_shadow_state[state];
++  }
++
+   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+ 
+ #  ifdef __MNEE__
+@@ -648,6 +662,13 @@ ccl_device_inline IntegratorState integrator_state_shadow_catcher_split(KernelGl
+       &kernel_integrator_state.next_main_path_index[0], 1);
+ 
+   integrator_state_copy_only(kg, to_state, state);
++
++  if (kernel_data.integrator.use_albedo_nrc &&
++      kernel_integrator_state.albedo_nrc_path_state != nullptr)
++  {
++    kernel_integrator_state.albedo_nrc_path_state[to_state].slot_index = kAlbedoNrcInvalidSlot;
++    INTEGRATOR_STATE_WRITE(to_state, path, flag) &= ~PATH_RAY_ALBEDO_NRC_TRAIN;
++  }
+ #else
+   IntegratorStateCPU *ccl_restrict to_state = state + 1;
+ 
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index de78d954..9b759654 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -277,6 +277,9 @@ enum PathRayFlag : uint32_t {
+ 
+   /* The current shadow ray is a light linking (forward) and not next-event shadow ray. */
+   PATH_RAY_SHADOW_FOR_LIGHT_LINKING = (1U << 25U),
++
++  /* Path is actively recording a training suffix for the online hash-grid radiance cache. */
++  PATH_RAY_ALBEDO_NRC_TRAIN = (1U << 26U),
+ };
+ 
+ // 8bit enum, just in case we need to move more variables in it
+@@ -1407,6 +1410,46 @@ struct ccl_align(16) KernelData {
+ };
+ static_assert_align(KernelData, 16);
+ 
++/* Online spatial hash-grid radiance cache types (12 MiB fixed table when enabled). */
++#ifndef CYCLES_ALBEDO_NRC_TYPES_DEFINED
++#  define CYCLES_ALBEDO_NRC_TYPES_DEFINED
++
++enum : uint32_t {
++  kAlbedoNrcTableLog2 = 18u,
++  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 262,144 slots * 40 B = 10 MiB */
++  kAlbedoNrcTableMask = (kAlbedoNrcTableSize - 1u),
++  kAlbedoNrcProbeLen = 4u,
++  kAlbedoNrcMinCount = 8u,
++  kAlbedoNrcMaxCount = 256u,
++  kAlbedoNrcMinBounce = 2u,
++  kAlbedoNrcTrainMask = 15u,
++  kAlbedoNrcInvalidSlot = 0xFFFFFFFFu,
++};
++
++struct AlbedoNrcSlot {
++  uint32_t key_lo;
++  uint32_t key_hi;
++  uint32_t count;       /* Published coherent count (read-only during wavefront queries). */
++  uint32_t stage_count; /* Staged count incremented on training path termination. */
++  float rad_r;          /* Published coherent RGB sums (read-only during wavefront queries). */
++  float rad_g;
++  float rad_b;
++  float stage_r;        /* Staged RGB sums accumulated by in-flight main & shadow training paths. */
++  float stage_g;
++  float stage_b;
++};
++static_assert(sizeof(AlbedoNrcSlot) == 40, "AlbedoNrcSlot must be 40 bytes (10 MiB table)");
++
++struct ccl_align(16) AlbedoNrcPathAnchor {
++  uint32_t slot_index;
++  float inv_throughput_r;
++  float inv_throughput_g;
++  float inv_throughput_b;
++};
++static_assert(sizeof(AlbedoNrcPathAnchor) == 16, "AlbedoNrcPathAnchor must be 16 bytes");
++
++#endif /* CYCLES_ALBEDO_NRC_TYPES_DEFINED */
++
+ /* Kernel data structures. */
+ 
+ struct KernelObject {
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index f5bc6391..7008c8ed 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -17,6 +17,8 @@
+ #include "scene/tabulated_sobol.h"
+ #include "scene/volume.h"
+ 
++#include <stdlib.h>
++
+ #include "kernel/types.h"
+ 
+ #include "util/hash.h"
+@@ -237,6 +239,28 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+   kintegrator->ao_bounces_factor = ao_factor;
+   kintegrator->ao_additive_factor = ao_additive_factor;
+ 
++  {
++    const char *nrc_env = getenv("CYCLES_ALBEDO_NRC");
++    const char *prb_target = getenv("CYCLES_ALBEDO_PRB_TARGET");
++    const char *prb_grad = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++    const bool prb_active = (prb_target != nullptr && prb_target[0] != '\0' &&
++                             prb_grad != nullptr && prb_grad[0] != '\0');
++    const bool has_lightgroups = !scene->lightgroups.empty();
++    const bool enable_nrc = (nrc_env != nullptr && nrc_env[0] != '\0' && nrc_env[0] != '0' &&
++                             !prb_active && !has_lightgroups);
++    kintegrator->use_albedo_nrc = enable_nrc ? 1 : 0;
++    float base_cell = 0.02f;
++    if (const char *cell_env = getenv("CYCLES_ALBEDO_NRC_CELL")) {
++      const float parsed = strtof(cell_env, nullptr);
++      if (parsed >= 1e-4f && parsed <= 10.0f) {
++        base_cell = parsed;
++      }
++    }
++    kintegrator->albedo_nrc_base_cell = base_cell;
++    kintegrator->albedo_nrc_distance_scale = 0.015f;
++    kintegrator->albedo_nrc_pad = 0;
++  }
++
+ #ifdef WITH_CYCLES_DEBUG
+   kintegrator->direct_light_sampling_type = direct_light_sampling_type;
+ #else

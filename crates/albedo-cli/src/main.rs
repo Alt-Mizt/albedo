@@ -6,7 +6,7 @@ mod mcp;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use albedo_arbiter::{
     ArbiterDaemon, ArbiterError, DaemonConfig, MemoryPolicy, WorkerCommand, default_store_dir,
@@ -27,12 +27,13 @@ use albedo_proto::{
     SceneSkeletonParams, SessionCloseParams, SessionOpenParams, SolveDifferentiableParams,
     SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
 };
+use albedo_sync::{ChunkStore, FastCdcChunker, SyncClient, SyncServer, diff_manifests};
 use clap::Parser;
 use serde_json::{Value, json};
 
 use crate::cli::{
     BranchArgs, BranchCommand, Cli, Commands, LeaseArgs, LeaseCommand, McpArgs, MemoryArgs,
-    MemoryCommand, ServeArgs,
+    MemoryCommand, ServeArgs, SyncArgs, SyncCommand,
 };
 use crate::mcp::{McpDaemonBridge, SocketToolExecutor, serve_mcp_stdio};
 
@@ -286,6 +287,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 output_dir: args.out_dir.map(|p| absolutize_path(&p)),
                 shm_out: args.shm_out,
                 raytracing: Some(!args.no_raytracing),
+                hair_lod: args.hair_lod.map(|h| h.as_protocol_str().to_owned()),
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_LOOKDEV, &params)?;
             print_json(&result, compact)
@@ -361,6 +363,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 let result = call_daemon(&socket, METHOD_STORE_COMMITS, params)?;
                 print_json(&result, compact)
             }
+        },
+        Commands::Sync(SyncArgs { action }) => match action {
+            SyncCommand::Serve {
+                bind,
+                store_dir,
+                out_dir,
+            } => run_sync_serve(&bind, store_dir, out_dir),
+            SyncCommand::Push {
+                addr,
+                file,
+                remote_path,
+            } => run_sync_push(&addr, &file, remote_path, compact),
+            SyncCommand::Diff { file, base } => run_sync_diff(&file, &base, compact),
         },
         Commands::Export(args) => {
             let params = ExportParams {
@@ -449,6 +464,113 @@ fn run_mcp(socket: PathBuf, args: McpArgs) -> Result<(), String> {
     let mut writer = stdout.lock();
 
     serve_mcp_stdio(&mut reader, &mut writer, &mut executor).map_err(|e| e.to_string())
+}
+
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to initialize async runtime: {err}"))
+}
+
+fn run_sync_serve(bind: &str, store_dir: PathBuf, out_dir: PathBuf) -> Result<(), String> {
+    let rt = build_tokio_runtime()?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|err| format!("failed to bind sync listener on '{bind}': {err}"))?;
+        let actual_addr = listener
+            .local_addr()
+            .map_err(|err| format!("failed to query bound listener address: {err}"))?;
+
+        ChunkStore::open(&store_dir).map_err(|err| {
+            format!(
+                "failed to initialize sync chunk store at '{}': {err}",
+                store_dir.display()
+            )
+        })?;
+        std::fs::create_dir_all(&out_dir).map_err(|err| {
+            format!(
+                "failed to create sync output directory '{}': {err}",
+                out_dir.display()
+            )
+        })?;
+
+        let banner = json!({
+            "ok": true,
+            "listening": actual_addr.to_string(),
+            "store_dir": store_dir.display().to_string(),
+            "out_dir": out_dir.display().to_string(),
+        });
+        let banner_line = serde_json::to_string(&banner).map_err(|e| e.to_string())?;
+        eprintln!("{banner_line}");
+
+        SyncServer::serve(listener, &store_dir, &out_dir)
+            .await
+            .map_err(|err| format!("sync server exited with error: {err}"))
+    })
+}
+
+fn run_sync_push(
+    addr: &str,
+    file: &Path,
+    remote_path: Option<String>,
+    compact: bool,
+) -> Result<(), String> {
+    let remote_rel = resolve_remote_path(file, remote_path)?;
+    let rt = build_tokio_runtime()?;
+    let report = rt
+        .block_on(SyncClient::sync_file(addr, file, &remote_rel))
+        .map_err(|err| format!("sync push failed: {err}"))?;
+    let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    print_json(&val, compact)
+}
+
+fn run_sync_diff(file: &Path, base: &Path, compact: bool) -> Result<(), String> {
+    let diff = compute_sync_diff(file, base)?;
+    print_json(&diff, compact)
+}
+
+fn resolve_remote_path(file: &Path, remote_path: Option<String>) -> Result<String, String> {
+    match remote_path {
+        Some(path) => Ok(path),
+        None => file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "cannot derive default --remote-path from '{}'; pass --remote-path explicitly",
+                    file.display()
+                )
+            }),
+    }
+}
+
+fn compute_sync_diff(file: &Path, base: &Path) -> Result<Value, String> {
+    let started = Instant::now();
+    let chunker = FastCdcChunker::with_defaults();
+    let base_manifest = chunker
+        .chunk_file(base)
+        .map_err(|err| format!("failed to chunk base file '{}': {err}", base.display()))?;
+    let file_manifest = chunker
+        .chunk_file(file)
+        .map_err(|err| format!("failed to chunk file '{}': {err}", file.display()))?;
+    let known_hashes = base_manifest.unique_chunk_hashes();
+    let plan = diff_manifests(&file_manifest, &known_hashes);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    Ok(json!({
+        "base_bytes": base_manifest.total_bytes,
+        "file_bytes": file_manifest.total_bytes,
+        "chunks_total": plan.total_chunks,
+        "chunks_missing": plan.missing_chunks.len(),
+        "transferred_bytes": plan.tx_bytes,
+        "reused_bytes": plan.reused_bytes,
+        "savings_ratio": plan.reuse_ratio,
+        "elapsed_ms": elapsed_ms,
+    }))
 }
 
 fn call_daemon_typed<P: serde::Serialize>(
@@ -561,5 +683,67 @@ mod tests {
             resolve_turbo_history_flags(true, true),
             (Some(true), Some(true))
         );
+    }
+
+    #[test]
+    fn resolve_remote_path_defaults_to_basename_and_honors_override() {
+        assert_eq!(
+            resolve_remote_path(Path::new("/tmp/assets/hero.blend"), None)
+                .expect("default basename"),
+            "hero.blend"
+        );
+        assert_eq!(
+            resolve_remote_path(
+                Path::new("/tmp/assets/hero.blend"),
+                Some("shots/s01/hero.blend".to_owned())
+            )
+            .expect("explicit override"),
+            "shots/s01/hero.blend"
+        );
+        assert!(resolve_remote_path(Path::new("/"), None).is_err());
+    }
+
+    #[test]
+    fn compute_sync_diff_reports_exact_savings() {
+        let dir =
+            std::env::temp_dir().join(format!("albedo-sync-diff-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let base_path = dir.join("base.bin");
+        let edited_path = dir.join("edited.bin");
+
+        let mut data = vec![0u8; 512 * 1024];
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for byte in &mut data {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (state >> 56) as u8;
+        }
+        std::fs::write(&base_path, &data).expect("write base");
+
+        let identical = compute_sync_diff(&base_path, &base_path).expect("identical diff");
+        assert_eq!(identical["base_bytes"], json!(data.len() as u64));
+        assert_eq!(identical["file_bytes"], json!(data.len() as u64));
+        assert_eq!(identical["chunks_missing"], json!(0));
+        assert_eq!(identical["transferred_bytes"], json!(0));
+        assert_eq!(identical["reused_bytes"], json!(data.len() as u64));
+        assert_eq!(identical["savings_ratio"], json!(1.0));
+        assert!(identical["elapsed_ms"].is_u64());
+
+        // Mutate a small middle window and confirm high FastCDC chunk reuse.
+        for b in &mut data[200_000..200_512] {
+            *b ^= 0xAA;
+        }
+        std::fs::write(&edited_path, &data).expect("write edited");
+
+        let delta = compute_sync_diff(&edited_path, &base_path).expect("edited diff");
+        let tx = delta["transferred_bytes"].as_u64().expect("tx u64");
+        let reused = delta["reused_bytes"].as_u64().expect("reused u64");
+        let ratio = delta["savings_ratio"].as_f64().expect("ratio f64");
+        assert_eq!(tx + reused, data.len() as u64);
+        assert!(tx > 0 && tx < data.len() as u64 / 4, "unexpected tx={tx}");
+        assert!(ratio > 0.75, "expected >75% savings, got {ratio}");
+        assert!(delta["chunks_total"].as_u64().expect("chunks_total") > 1);
+        assert!(delta["chunks_missing"].as_u64().expect("chunks_missing") >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

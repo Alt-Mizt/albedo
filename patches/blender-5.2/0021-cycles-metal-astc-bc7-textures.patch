@@ -1,0 +1,1355 @@
+Subject: [PATCH] Cycles: Native Metal ASTC 4x4 and BC7 KTX2 hardware textures
+
+E0 by default; opt in with CYCLES_ALBEDO_GPU_COMPRESSED_TEXTURES=1 on
+Metal devices that report hardware ASTC 4x4 or BC7 support. Non-Metal
+backends and MultiDevice configurations containing any device without
+format support skip KTX2 interception and stay unchanged.
+
+Adds a zero-dependency KTX2 block-compressed texture parser and direct
+level-0 block reader (intern/cycles/scene/albedo_ktx2_loader.{h,cpp})
+supporting raw GPU blocks (supercompressionScheme == 0) for
+VK_FORMAT_ASTC_4x4_UNORM_BLOCK (157), VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+(158), VK_FORMAT_BC7_UNORM_BLOCK (145) and VK_FORMAT_BC7_SRGB_BLOCK
+(146) from either direct .ktx2 paths or <stem>.ktx2 sidecars.
+
+Compressed 16-byte 4x4 blocks are allocated at exact block-aligned byte
+sizes and uploaded straight into MTLPixelFormatASTC_4x4_LDR,
+MTLPixelFormatASTC_4x4_sRGB, MTLPixelFormatBC7_RGBAUnorm and
+MTLPixelFormatBC7_RGBAUnorm_sRGB with bytesPerRow = ((width + 3) / 4) * 16
+and zero CPU decompression. Hardware sRGB block formats disable the
+redundant shader-side sRGB decode flag while keeping UNORM formats
+eligible for shader-side sRGB conversion when requested.
+
+diff --git a/intern/cycles/device/device.h b/intern/cycles/device/device.h
+index a8cef5c9..ef5eabc1 100644
+--- a/intern/cycles/device/device.h
++++ b/intern/cycles/device/device.h
+@@ -85,6 +85,8 @@ class DeviceInfo {
+   int num = 0;
+   bool display_device = false;          /* GPU is used as a display device. */
+   bool has_nanovdb = false;             /* Support NanoVDB volumes. */
++  bool has_astc_4x4 = false;            /* Support hardware ASTC 4x4 block textures. */
++  bool has_bc7 = false;                 /* Support hardware BC7 block textures. */
+   bool has_mnee_ = true;                /* Support MNEE. */
+   bool has_osl = false;                 /* Support Open Shading Language. */
+   bool has_guiding = false;             /* Support path guiding. */
+@@ -139,6 +141,38 @@ class DeviceInfo {
+     }
+     return true;
+   }
++
++  bool supports_astc_4x4() const
++  {
++    if (type == DEVICE_MULTI) {
++      if (multi_devices.empty()) {
++        return false;
++      }
++      for (const DeviceInfo &sub : multi_devices) {
++        if (!sub.supports_astc_4x4()) {
++          return false;
++        }
++      }
++      return true;
++    }
++    return type == DEVICE_METAL && has_astc_4x4;
++  }
++
++  bool supports_bc7() const
++  {
++    if (type == DEVICE_MULTI) {
++      if (multi_devices.empty()) {
++        return false;
++      }
++      for (const DeviceInfo &sub : multi_devices) {
++        if (!sub.supports_bc7()) {
++          return false;
++        }
++      }
++      return true;
++    }
++    return type == DEVICE_METAL && has_bc7;
++  }
+ };
+ 
+ /* Device */
+diff --git a/intern/cycles/device/memory.cpp b/intern/cycles/device/memory.cpp
+index 8308a531..126c7511 100644
+--- a/intern/cycles/device/memory.cpp
++++ b/intern/cycles/device/memory.cpp
+@@ -38,6 +38,14 @@ static const char *name_from_type(ImageDataType type)
+       return "nanovdb_fp16";
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
+       return "nanovdb_empty";
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++      return "astc_4x4_unorm";
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++      return "astc_4x4_srgb";
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++      return "bc7_unorm";
++    case IMAGE_DATA_TYPE_BC7_SRGB:
++      return "bc7_srgb";
+     case IMAGE_DATA_NUM_TYPES:
+       assert(!"System enumerator type, should never be used");
+       return "";
+@@ -243,6 +251,10 @@ device_image::device_image(Device *device,
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+       data_type = TYPE_UCHAR;
+       data_elements = 1;
+       break;
+@@ -290,7 +302,11 @@ string device_image::log_name() const
+ /* Host memory allocation. */
+ void *device_image::alloc(const size_t width, const size_t height)
+ {
+-  const size_t new_size = size(width, height);
++  const ImageDataType image_data_type = ImageDataType(info.data_type);
++  const size_t new_size = is_compressed_image_type(image_data_type) ?
++                              image_data_type_compressed_byte_size(
++                                  image_data_type, width, height) :
++                              size(width, height);
+ 
+   if (new_size != data_size) {
+     host_and_device_free();
+diff --git a/intern/cycles/device/metal/device.mm b/intern/cycles/device/metal/device.mm
+index 36350b7c..bf0cf418 100644
+--- a/intern/cycles/device/metal/device.mm
++++ b/intern/cycles/device/metal/device.mm
+@@ -77,6 +77,10 @@ void device_metal_info(vector<DeviceInfo> &devices)
+ #  endif
+ 
+     info.has_nanovdb = true;
++    info.has_astc_4x4 = [device supportsFamily:MTLGPUFamilyApple2];
++    if (@available(macos 11.0, *)) {
++      info.has_bc7 = [device supportsBCTextureCompression];
++    }
+ 
+     /* MNEE caused "Compute function exceeds available temporary registers" in macOS < 13 due to a
+      * bug in spill buffer allocation sizing. */
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 77596143..9c22e040 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -1103,6 +1103,49 @@
+   }
+ }
+ 
++static MTLPixelFormat metal_compressed_pixel_format(id<MTLDevice> device,
++                                                    const ImageDataType type,
++                                                    string &r_error)
++{
++  switch (type) {
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++      if (![device supportsFamily:MTLGPUFamilyApple2]) {
++        r_error = "Metal device does not support ASTC 4x4 textures";
++        return MTLPixelFormatInvalid;
++      }
++      return MTLPixelFormatASTC_4x4_LDR;
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++      if (![device supportsFamily:MTLGPUFamilyApple2]) {
++        r_error = "Metal device does not support ASTC 4x4 sRGB textures";
++        return MTLPixelFormatInvalid;
++      }
++      return MTLPixelFormatASTC_4x4_sRGB;
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++      if (@available(macos 11.0, *)) {
++        if (![device supportsBCTextureCompression]) {
++          r_error = "Metal device does not support BC7 textures";
++          return MTLPixelFormatInvalid;
++        }
++        return MTLPixelFormatBC7_RGBAUnorm;
++      }
++      r_error = "Metal BC7 textures require macOS 11.0 or newer";
++      return MTLPixelFormatInvalid;
++    case IMAGE_DATA_TYPE_BC7_SRGB:
++      if (@available(macos 11.0, *)) {
++        if (![device supportsBCTextureCompression]) {
++          r_error = "Metal device does not support BC7 sRGB textures";
++          return MTLPixelFormatInvalid;
++        }
++        return MTLPixelFormatBC7_RGBAUnorm_sRGB;
++      }
++      r_error = "Metal BC7 sRGB textures require macOS 11.0 or newer";
++      return MTLPixelFormatInvalid;
++    default:
++      r_error = "Unsupported compressed image data type";
++      return MTLPixelFormatInvalid;
++  }
++}
++
+ void MetalDevice::image_alloc(device_image &mem)
+ {
+   @autoreleasepool {
+@@ -1129,59 +1172,82 @@
+     }
+ 
+     /* Image Texture Storage */
+-    MTLPixelFormat format;
+-    switch (mem.data_type) {
+-      case TYPE_UCHAR: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR8Unorm,
+-                                    MTLPixelFormatRG8Unorm,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA8Unorm};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      case TYPE_UINT16: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR16Unorm,
+-                                    MTLPixelFormatRG16Unorm,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA16Unorm};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      case TYPE_UINT: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR32Uint,
+-                                    MTLPixelFormatRG32Uint,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA32Uint};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      case TYPE_INT: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR32Sint,
+-                                    MTLPixelFormatRG32Sint,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA32Sint};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      case TYPE_FLOAT: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR32Float,
+-                                    MTLPixelFormatRG32Float,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA32Float};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      case TYPE_HALF: {
+-        MTLPixelFormat formats[] = {MTLPixelFormatR16Float,
+-                                    MTLPixelFormatRG16Float,
+-                                    MTLPixelFormatInvalid,
+-                                    MTLPixelFormatRGBA16Float};
+-        format = formats[mem.data_elements - 1];
+-      } break;
+-      default:
+-        assert(0);
++    MTLPixelFormat format = MTLPixelFormatInvalid;
++    const ImageDataType image_data_type = ImageDataType(mem.info.data_type);
++    const bool is_compressed = is_compressed_image_type(image_data_type);
++
++    if (is_compressed) {
++      if (mem.data_height == 0) {
++        set_error("Compressed ASTC/BC7 textures require 2D dimensions");
+         return;
++      }
++      string format_error;
++      format = metal_compressed_pixel_format(mtlDevice, image_data_type, format_error);
++      if (format == MTLPixelFormatInvalid) {
++        set_error(format_error);
++        return;
++      }
++    }
++    else {
++      switch (mem.data_type) {
++        case TYPE_UCHAR: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR8Unorm,
++                                      MTLPixelFormatRG8Unorm,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA8Unorm};
++          format = formats[mem.data_elements - 1];
++        } break;
++        case TYPE_UINT16: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR16Unorm,
++                                      MTLPixelFormatRG16Unorm,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA16Unorm};
++          format = formats[mem.data_elements - 1];
++        } break;
++        case TYPE_UINT: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR32Uint,
++                                      MTLPixelFormatRG32Uint,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA32Uint};
++          format = formats[mem.data_elements - 1];
++        } break;
++        case TYPE_INT: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR32Sint,
++                                      MTLPixelFormatRG32Sint,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA32Sint};
++          format = formats[mem.data_elements - 1];
++        } break;
++        case TYPE_FLOAT: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR32Float,
++                                      MTLPixelFormatRG32Float,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA32Float};
++          format = formats[mem.data_elements - 1];
++        } break;
++        case TYPE_HALF: {
++          MTLPixelFormat formats[] = {MTLPixelFormatR16Float,
++                                      MTLPixelFormatRG16Float,
++                                      MTLPixelFormatInvalid,
++                                      MTLPixelFormatRGBA16Float};
++          format = formats[mem.data_elements - 1];
++        } break;
++        default:
++          assert(0);
++          return;
++      }
+     }
+ 
+     assert(format != MTLPixelFormatInvalid);
+ 
+     id<MTLTexture> mtlTexture = nil;
+-    size_t src_pitch = mem.data_width * datatype_size(mem.data_type) * mem.data_elements;
++    size_t src_pitch = is_compressed ?
++                           image_data_type_compressed_row_bytes(image_data_type, mem.data_width) :
++                           mem.data_width * datatype_size(mem.data_type) * mem.data_elements;
++    if (is_compressed) {
++      assert(mem.memory_size() >=
++             image_data_type_compressed_byte_size(image_data_type, mem.data_width, mem.data_height));
++    }
+ 
+     if (mem.data_height > 0) {
+       /* 2D texture */
+@@ -1255,7 +1321,11 @@
+ void MetalDevice::image_copy_to(device_image &mem)
+ {
+   if (mem.is_resident(this)) {
+-    const size_t src_pitch = mem.data_width * datatype_size(mem.data_type) * mem.data_elements;
++    const ImageDataType image_data_type = ImageDataType(mem.info.data_type);
++    const size_t src_pitch = is_compressed_image_type(image_data_type) ?
++                                 image_data_type_compressed_row_bytes(image_data_type,
++                                                                      mem.data_width) :
++                                 mem.data_width * datatype_size(mem.data_type) * mem.data_elements;
+ 
+     if (mem.data_height > 0) {
+       id<MTLTexture> mtlTexture;
+diff --git a/intern/cycles/kernel/device/gpu/image.h b/intern/cycles/kernel/device/gpu/image.h
+index d45742ef..3df17d52 100644
+--- a/intern/cycles/kernel/device/gpu/image.h
++++ b/intern/cycles/kernel/device/gpu/image.h
+@@ -136,10 +136,11 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
+     sample_uv = uv.val;
+   }
+ 
+-  /* float4, byte4, ushort4 and half4 */
++  /* float4, byte4, ushort4, half4 and hardware compressed RGBA block formats */
+   const int texture_type = info->data_type;
+   if (texture_type == IMAGE_DATA_TYPE_FLOAT4 || texture_type == IMAGE_DATA_TYPE_BYTE4 ||
+-      texture_type == IMAGE_DATA_TYPE_HALF4 || texture_type == IMAGE_DATA_TYPE_USHORT4)
++      texture_type == IMAGE_DATA_TYPE_HALF4 || texture_type == IMAGE_DATA_TYPE_USHORT4 ||
++      is_compressed_image_type(texture_type))
+   {
+     if (info->interpolation == INTERPOLATION_CUBIC || info->interpolation == INTERPOLATION_SMART) {
+       return kernel_image_interp_bicubic<float4>(*info, sample_uv);
+diff --git a/intern/cycles/kernel/osl/services_shared.h b/intern/cycles/kernel/osl/services_shared.h
+index 6000c16e..271c03f5 100644
+--- a/intern/cycles/kernel/osl/services_shared.h
++++ b/intern/cycles/kernel/osl/services_shared.h
+@@ -652,6 +652,10 @@ ccl_device bool osl_shared_get_texture_info(KernelGlobals kg,
+         case IMAGE_DATA_TYPE_HALF4:
+         case IMAGE_DATA_TYPE_USHORT4:
+         case IMAGE_DATA_TYPE_NANOVDB_FLOAT4:
++        case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++        case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++        case IMAGE_DATA_TYPE_BC7_UNORM:
++        case IMAGE_DATA_TYPE_BC7_SRGB:
+           channels = 4;
+           break;
+         case IMAGE_DATA_TYPE_NANOVDB_FLOAT3:
+diff --git a/intern/cycles/scene/CMakeLists.txt b/intern/cycles/scene/CMakeLists.txt
+index f7a122da..f0c45d44 100644
+--- a/intern/cycles/scene/CMakeLists.txt
++++ b/intern/cycles/scene/CMakeLists.txt
+@@ -12,6 +12,7 @@ set(INC_SYS
+ )
+ 
+ set(SRC
++  albedo_ktx2_loader.cpp
+   attribute.cpp
+   background.cpp
+   bake.cpp
+@@ -57,6 +58,7 @@ set(SRC
+ )
+ 
+ set(SRC_HEADERS
++  albedo_ktx2_loader.h
+   attribute.h
+   bake.h
+   background.h
+diff --git a/intern/cycles/scene/albedo_ktx2_loader.cpp b/intern/cycles/scene/albedo_ktx2_loader.cpp
+new file mode 100644
+index 00000000..6dc88e03
+--- /dev/null
++++ b/intern/cycles/scene/albedo_ktx2_loader.cpp
+@@ -0,0 +1,510 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "scene/albedo_ktx2_loader.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <limits>
++
++#ifndef ALBEDO_KTX2_STANDALONE
++#  include "util/colorspace.h"
++#  include "util/image_metadata.h"
++#  include "util/log.h"
++#  include "util/path.h"
++#  include "util/types_image.h"
++#endif
++
++CCL_NAMESPACE_BEGIN
++
++namespace {
++
++uint32_t read_u32_le(const uint8_t *p)
++{
++  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
++         (uint32_t(p[3]) << 24);
++}
++
++uint64_t read_u64_le(const uint8_t *p)
++{
++  return uint64_t(read_u32_le(p)) | (uint64_t(read_u32_le(p + 4)) << 32);
++}
++
++AlbedoKTX2Format decode_vk_format(const uint32_t vk_format)
++{
++  switch (vk_format) {
++    case AlbedoKTX2Loader::kVkFormatBC7Unorm:
++      return AlbedoKTX2Format::BC7_UNORM;
++    case AlbedoKTX2Loader::kVkFormatBC7Srgb:
++      return AlbedoKTX2Format::BC7_SRGB;
++    case AlbedoKTX2Loader::kVkFormatASTC4x4Unorm:
++      return AlbedoKTX2Format::ASTC_4X4_UNORM;
++    case AlbedoKTX2Loader::kVkFormatASTC4x4Srgb:
++      return AlbedoKTX2Format::ASTC_4X4_SRGB;
++    default:
++      return AlbedoKTX2Format::UNKNOWN;
++  }
++}
++
++uint32_t max_mip_levels_for_dimensions(const uint32_t width, const uint32_t height)
++{
++  uint32_t max_dim = std::max(width, height);
++  uint32_t levels = 1;
++  while (max_dim > 1) {
++    max_dim >>= 1;
++    ++levels;
++  }
++  return levels;
++}
++
++bool is_regular_file_noexcept(const std::string &filepath, uint64_t *r_size = nullptr)
++{
++  if (filepath.empty()) {
++    return false;
++  }
++  std::error_code ec;
++  const std::filesystem::path p(filepath);
++  const std::filesystem::file_status st = std::filesystem::status(p, ec);
++  if (ec || !std::filesystem::is_regular_file(st)) {
++    return false;
++  }
++  if (r_size != nullptr) {
++    const std::uintmax_t sz = std::filesystem::file_size(p, ec);
++    if (ec) {
++      return false;
++    }
++    *r_size = static_cast<uint64_t>(sz);
++  }
++  return true;
++}
++
++} /* namespace */
++
++bool AlbedoKTX2Loader::is_env_enabled()
++{
++  const char *flag = std::getenv("CYCLES_ALBEDO_GPU_COMPRESSED_TEXTURES");
++  return flag != nullptr && std::strcmp(flag, "1") == 0;
++}
++
++bool AlbedoKTX2Loader::has_ktx2_extension(const std::string &filepath)
++{
++  constexpr size_t kExtLen = 5; /* ".ktx2" */
++  if (filepath.size() < kExtLen) {
++    return false;
++  }
++  const size_t start = filepath.size() - kExtLen;
++  if (filepath[start] != '.') {
++    return false;
++  }
++  const char expected[4] = {'k', 't', 'x', '2'};
++  for (size_t i = 0; i < 4; ++i) {
++    const unsigned char c = static_cast<unsigned char>(filepath[start + 1 + i]);
++    if (std::tolower(c) != expected[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string AlbedoKTX2Loader::sidecar_ktx2_path(const std::string &filepath)
++{
++  if (filepath.empty()) {
++    return {};
++  }
++  if (has_ktx2_extension(filepath)) {
++    return filepath;
++  }
++
++  const size_t slash = filepath.find_last_of("/\\");
++  const size_t base_start = (slash == std::string::npos) ? 0 : slash + 1;
++  if (base_start >= filepath.size()) {
++    return {};
++  }
++
++  const size_t dot = filepath.find_last_of('.');
++  /* Ignore dotfiles with no extension (e.g. ".hidden"). */
++  if (dot != std::string::npos && dot > base_start) {
++    return filepath.substr(0, dot) + ".ktx2";
++  }
++  return filepath + ".ktx2";
++}
++
++std::string AlbedoKTX2Loader::resolve_ktx2_path(const std::string &filepath, bool *r_is_sidecar)
++{
++  if (r_is_sidecar != nullptr) {
++    *r_is_sidecar = false;
++  }
++  if (filepath.empty()) {
++    return {};
++  }
++
++  if (has_ktx2_extension(filepath)) {
++    if (is_regular_file_noexcept(filepath)) {
++      return filepath;
++    }
++    return {};
++  }
++
++  const std::string sidecar = sidecar_ktx2_path(filepath);
++  if (!sidecar.empty() && is_regular_file_noexcept(sidecar)) {
++    if (r_is_sidecar != nullptr) {
++      *r_is_sidecar = true;
++    }
++    return sidecar;
++  }
++  return {};
++}
++
++bool AlbedoKTX2Loader::parse_header(const uint8_t *data,
++                                    const size_t data_size,
++                                    const uint64_t total_file_size,
++                                    AlbedoKTX2Info &r_info)
++{
++  r_info = AlbedoKTX2Info{};
++
++  if (data == nullptr || data_size < kKTX2HeaderSize || total_file_size < data_size) {
++    return false;
++  }
++
++  if (std::memcmp(data, kKTX2Identifier, sizeof(kKTX2Identifier)) != 0) {
++    return false;
++  }
++
++  const uint32_t vk_format = read_u32_le(data + 12);
++  const uint32_t type_size = read_u32_le(data + 16);
++  const uint32_t pixel_width = read_u32_le(data + 20);
++  const uint32_t pixel_height = read_u32_le(data + 24);
++  const uint32_t pixel_depth = read_u32_le(data + 28);
++  const uint32_t layer_count = read_u32_le(data + 32);
++  const uint32_t face_count = read_u32_le(data + 36);
++  const uint32_t level_count = read_u32_le(data + 40);
++  const uint32_t supercompression_scheme = read_u32_le(data + 44);
++  const uint32_t dfd_byte_offset = read_u32_le(data + 48);
++  const uint32_t dfd_byte_length = read_u32_le(data + 52);
++  const uint32_t kvd_byte_offset = read_u32_le(data + 56);
++  const uint32_t kvd_byte_length = read_u32_le(data + 60);
++  const uint64_t sgd_byte_offset = read_u64_le(data + 64);
++  const uint64_t sgd_byte_length = read_u64_le(data + 72);
++
++  const AlbedoKTX2Format format = decode_vk_format(vk_format);
++  if (format == AlbedoKTX2Format::UNKNOWN) {
++    return false;
++  }
++
++  /* KTX2 spec: block-compressed formats must have typeSize == 1 and raw GPU blocks require
++   * supercompressionScheme == 0 with empty supercompression global data. */
++  if (type_size != 1 || supercompression_scheme != 0 || sgd_byte_offset != 0 ||
++      sgd_byte_length != 0)
++  {
++    return false;
++  }
++
++  /* Only 2D non-array, non-cubemap textures within Metal 2D texture dimension limits. */
++  if (pixel_width == 0 || pixel_height == 0 || pixel_width > kMaxDimension ||
++      pixel_height > kMaxDimension || pixel_depth != 0 || layer_count != 0 || face_count != 1)
++  {
++    return false;
++  }
++
++  const uint32_t max_levels = max_mip_levels_for_dimensions(pixel_width, pixel_height);
++  if (level_count > max_levels) {
++    return false;
++  }
++
++  const uint32_t index_levels = (level_count == 0) ? 1u : level_count;
++  const uint64_t level_index_end = uint64_t(kKTX2HeaderSize) +
++                                   uint64_t(index_levels) * uint64_t(kKTX2LevelEntrySize);
++  if (data_size < level_index_end || total_file_size < level_index_end) {
++    return false;
++  }
++
++  /* Validate DFD and KVD bounds when present. */
++  uint64_t min_level_offset = level_index_end;
++  if (dfd_byte_length == 0) {
++    if (dfd_byte_offset != 0) {
++      return false;
++    }
++  }
++  else {
++    if (dfd_byte_offset < level_index_end || dfd_byte_offset > total_file_size ||
++        dfd_byte_length > total_file_size - dfd_byte_offset)
++    {
++      return false;
++    }
++    min_level_offset = std::max(min_level_offset,
++                                uint64_t(dfd_byte_offset) + uint64_t(dfd_byte_length));
++  }
++
++  if (kvd_byte_length == 0) {
++    if (kvd_byte_offset != 0) {
++      return false;
++    }
++  }
++  else {
++    if (kvd_byte_offset < level_index_end || kvd_byte_offset > total_file_size ||
++        kvd_byte_length > total_file_size - kvd_byte_offset)
++    {
++      return false;
++    }
++    min_level_offset = std::max(min_level_offset,
++                                uint64_t(kvd_byte_offset) + uint64_t(kvd_byte_length));
++  }
++
++  /* Level-0 index entry immediately follows the 80-byte KTX2 header. */
++  const uint8_t *level0 = data + kKTX2HeaderSize;
++  const uint64_t level0_offset = read_u64_le(level0);
++  const uint64_t level0_byte_length = read_u64_le(level0 + 8);
++  const uint64_t level0_uncompressed_length = read_u64_le(level0 + 16);
++
++  const uint64_t blocks_x = (uint64_t(pixel_width) + uint64_t(kBlockWidth - 1)) /
++                            uint64_t(kBlockWidth);
++  const uint64_t blocks_y = (uint64_t(pixel_height) + uint64_t(kBlockHeight - 1)) /
++                            uint64_t(kBlockHeight);
++  const uint64_t bytes_per_row = blocks_x * uint64_t(kBlockBytes);
++  const uint64_t expected_bytes = bytes_per_row * blocks_y;
++
++  if (expected_bytes == 0 || level0_byte_length != expected_bytes ||
++      level0_uncompressed_length != expected_bytes)
++  {
++    return false;
++  }
++
++  if (level0_offset < min_level_offset || level0_offset > total_file_size ||
++      level0_byte_length > total_file_size - level0_offset)
++  {
++    return false;
++  }
++
++  r_info.vk_format = vk_format;
++  r_info.format = format;
++  r_info.width = pixel_width;
++  r_info.height = pixel_height;
++  r_info.level_count = index_levels;
++  r_info.block_width = kBlockWidth;
++  r_info.block_height = kBlockHeight;
++  r_info.block_bytes = kBlockBytes;
++  r_info.level0_offset = level0_offset;
++  r_info.level0_byte_length = level0_byte_length;
++  r_info.bytes_per_row = bytes_per_row;
++  return true;
++}
++
++bool AlbedoKTX2Loader::probe_file(const std::string &filepath, AlbedoKTX2Info &r_info)
++{
++  r_info = AlbedoKTX2Info{};
++
++  uint64_t file_size = 0;
++  if (!is_regular_file_noexcept(filepath, &file_size) || file_size < kKTX2HeaderSize) {
++    return false;
++  }
++
++  /* Maximum valid level index for <= 16384x16384 is 15 levels: 80 + 15 * 24 = 440 bytes. */
++  constexpr size_t kMaxProbeBytes = kKTX2HeaderSize + 15 * kKTX2LevelEntrySize;
++  const size_t read_bytes = static_cast<size_t>(std::min<uint64_t>(file_size, kMaxProbeBytes));
++
++  std::ifstream file(filepath, std::ios::binary);
++  if (!file.is_open()) {
++    return false;
++  }
++
++  std::array<uint8_t, kMaxProbeBytes> header_buf{};
++  file.read(reinterpret_cast<char *>(header_buf.data()),
++            static_cast<std::streamsize>(read_bytes));
++  if (static_cast<size_t>(file.gcount()) != read_bytes) {
++    return false;
++  }
++
++  return parse_header(header_buf.data(), read_bytes, file_size, r_info);
++}
++
++bool AlbedoKTX2Loader::load_level0_blocks(const std::string &filepath,
++                                          const AlbedoKTX2Info &info,
++                                          void *dst,
++                                          const size_t dst_size)
++{
++  if (dst == nullptr || info.format == AlbedoKTX2Format::UNKNOWN || info.width == 0 ||
++      info.height == 0 || info.level0_byte_length == 0 || dst_size < info.level0_byte_length)
++  {
++    return false;
++  }
++
++  uint64_t file_size = 0;
++  if (!is_regular_file_noexcept(filepath, &file_size)) {
++    return false;
++  }
++  if (info.level0_offset > file_size || info.level0_byte_length > file_size - info.level0_offset) {
++    return false;
++  }
++
++  if (info.level0_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
++      info.level0_byte_length > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()))
++  {
++    return false;
++  }
++
++  std::ifstream file(filepath, std::ios::binary);
++  if (!file.is_open()) {
++    return false;
++  }
++
++  file.seekg(static_cast<std::streamoff>(info.level0_offset), std::ios::beg);
++  if (!file.good()) {
++    return false;
++  }
++
++  file.read(static_cast<char *>(dst), static_cast<std::streamsize>(info.level0_byte_length));
++  return file.good() && static_cast<uint64_t>(file.gcount()) == info.level0_byte_length;
++}
++
++#ifndef ALBEDO_KTX2_STANDALONE
++
++ImageDataType albedo_ktx2_format_to_image_data_type(const AlbedoKTX2Format format)
++{
++  switch (format) {
++    case AlbedoKTX2Format::ASTC_4X4_UNORM:
++      return IMAGE_DATA_TYPE_ASTC_4X4_UNORM;
++    case AlbedoKTX2Format::ASTC_4X4_SRGB:
++      return IMAGE_DATA_TYPE_ASTC_4X4_SRGB;
++    case AlbedoKTX2Format::BC7_UNORM:
++      return IMAGE_DATA_TYPE_BC7_UNORM;
++    case AlbedoKTX2Format::BC7_SRGB:
++      return IMAGE_DATA_TYPE_BC7_SRGB;
++    case AlbedoKTX2Format::UNKNOWN:
++      break;
++  }
++  return IMAGE_DATA_NUM_TYPES;
++}
++
++AlbedoKTX2ImageLoader::AlbedoKTX2ImageLoader(const string &filepath,
++                                             const AlbedoKTX2Info &probed_info,
++                                             const bool allow_astc_4x4,
++                                             const bool allow_bc7)
++    : filepath_(filepath),
++      info_(probed_info),
++      allow_astc_4x4_(allow_astc_4x4),
++      allow_bc7_(allow_bc7)
++{
++}
++
++bool AlbedoKTX2ImageLoader::load_metadata(ImageMetaData &metadata,
++                                          const ImageLoaderParams &params,
++                                          Progress & /*progress*/)
++{
++  AlbedoKTX2Info fresh_info;
++  if (!AlbedoKTX2Loader::probe_file(filepath_, fresh_info)) {
++    params.load_failure_num++;
++    return false;
++  }
++
++  if ((fresh_info.is_astc() && !allow_astc_4x4_) || (fresh_info.is_bc7() && !allow_bc7_)) {
++    params.load_failure_num++;
++    return false;
++  }
++
++  const ImageDataType data_type = albedo_ktx2_format_to_image_data_type(fresh_info.format);
++  if (!is_compressed_image_type(data_type)) {
++    params.load_failure_num++;
++    return false;
++  }
++
++  info_ = fresh_info;
++  metadata.width = info_.width;
++  metadata.height = info_.height;
++  metadata.channels = 4;
++  metadata.type = data_type;
++  metadata.has_tiles_and_mipmaps = false;
++  metadata.tile_size = 0;
++  metadata.is_tx_file = false;
++  metadata.is_unassociated_alpha = false;
++  metadata.colorspace_file_format = "ktx2";
++  metadata.colorspace_file_hint = info_.is_srgb() ? "sRGB" : "";
++
++  LOG_DEBUG << "KTX2 compressed image " << path_filename(filepath_) << ", " << info_.width << "x"
++            << info_.height << ", " << info_.level0_byte_length << " bytes (vkFormat="
++            << info_.vk_format << ")";
++  return true;
++}
++
++bool AlbedoKTX2ImageLoader::load_pixels(const ImageMetaData &metadata, void *pixels)
++{
++  const ImageDataType expected_type = albedo_ktx2_format_to_image_data_type(info_.format);
++  if (metadata.type != expected_type || metadata.width != int64_t(info_.width) ||
++      metadata.height != int64_t(info_.height))
++  {
++    return false;
++  }
++
++  const size_t expected_bytes = image_data_type_compressed_byte_size(
++      metadata.type, size_t(metadata.width), size_t(metadata.height));
++  return AlbedoKTX2Loader::load_level0_blocks(filepath_, info_, pixels, expected_bytes);
++}
++
++string AlbedoKTX2ImageLoader::name() const
++{
++  return path_filename(filepath_);
++}
++
++bool AlbedoKTX2ImageLoader::equals(const ImageLoader &other) const
++{
++  const AlbedoKTX2ImageLoader &other_loader = static_cast<const AlbedoKTX2ImageLoader &>(other);
++  return filepath_ == other_loader.filepath_;
++}
++
++unique_ptr<ImageLoader> make_albedo_ktx2_image_loader_if_supported(const string &filepath,
++                                                                   const ustring colorspace,
++                                                                   const ImageAlphaType alpha_type,
++                                                                   const bool allow_astc_4x4,
++                                                                   const bool allow_bc7)
++{
++  if (!AlbedoKTX2Loader::is_env_enabled() || (!allow_astc_4x4 && !allow_bc7)) {
++    return nullptr;
++  }
++  /* Raw GPU block upload bypasses Cycles' CPU alpha-to-one conversion, so fall back to OIIO
++   * whenever the shader/image requests IMAGE_ALPHA_IGNORE to guarantee exact alpha == 1.0. */
++  if (alpha_type == IMAGE_ALPHA_IGNORE) {
++    return nullptr;
++  }
++
++  bool is_sidecar = false;
++  const std::string resolved_path = AlbedoKTX2Loader::resolve_ktx2_path(filepath, &is_sidecar);
++  if (resolved_path.empty()) {
++    return nullptr;
++  }
++
++  AlbedoKTX2Info info;
++  if (!AlbedoKTX2Loader::probe_file(resolved_path, info)) {
++    return nullptr;
++  }
++
++  if (info.is_astc() && !allow_astc_4x4) {
++    return nullptr;
++  }
++  if (info.is_bc7() && !allow_bc7) {
++    return nullptr;
++  }
++
++  if (is_sidecar) {
++    const ustring known_cs = ColorSpaceManager::detect_known_colorspace(
++        colorspace, info.is_srgb() ? "sRGB" : "", "ktx2", false);
++    if (known_cs == u_colorspace_data && info.is_srgb()) {
++      return nullptr;
++    }
++    if (known_cs != u_colorspace_scene_linear && known_cs != u_colorspace_scene_linear_srgb &&
++        known_cs != u_colorspace_data)
++    {
++      return nullptr;
++    }
++  }
++
++  return make_unique<AlbedoKTX2ImageLoader>(resolved_path, info, allow_astc_4x4, allow_bc7);
++}
++
++#endif /* !ALBEDO_KTX2_STANDALONE */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/scene/albedo_ktx2_loader.h b/intern/cycles/scene/albedo_ktx2_loader.h
+new file mode 100644
+index 00000000..d35184f4
+--- /dev/null
++++ b/intern/cycles/scene/albedo_ktx2_loader.h
+@@ -0,0 +1,151 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++#ifdef ALBEDO_KTX2_STANDALONE
++#  ifndef CCL_NAMESPACE_BEGIN
++#    define CCL_NAMESPACE_BEGIN namespace ccl {
++#    define CCL_NAMESPACE_END }
++#  endif
++#else
++#  include "scene/image_loader.h"
++#  include "util/unique_ptr.h"
++#endif
++
++CCL_NAMESPACE_BEGIN
++
++/* Supported Vulkan block-compressed texture formats in KTX2 containers. */
++enum class AlbedoKTX2Format : uint32_t {
++  UNKNOWN = 0,
++  BC7_UNORM = 145,       /* VK_FORMAT_BC7_UNORM_BLOCK */
++  BC7_SRGB = 146,        /* VK_FORMAT_BC7_SRGB_BLOCK */
++  ASTC_4X4_UNORM = 157,  /* VK_FORMAT_ASTC_4x4_UNORM_BLOCK */
++  ASTC_4X4_SRGB = 158,   /* VK_FORMAT_ASTC_4x4_SRGB_BLOCK */
++};
++
++/* Validated metadata for level-0 GPU block payload of a KTX2 2D texture. */
++struct AlbedoKTX2Info {
++  uint32_t vk_format = 0;
++  AlbedoKTX2Format format = AlbedoKTX2Format::UNKNOWN;
++  uint32_t width = 0;
++  uint32_t height = 0;
++  uint32_t level_count = 0;
++  uint32_t block_width = 4;
++  uint32_t block_height = 4;
++  uint32_t block_bytes = 16;
++  uint64_t level0_offset = 0;
++  uint64_t level0_byte_length = 0;
++  uint64_t bytes_per_row = 0;
++
++  bool is_astc() const
++  {
++    return format == AlbedoKTX2Format::ASTC_4X4_UNORM ||
++           format == AlbedoKTX2Format::ASTC_4X4_SRGB;
++  }
++
++  bool is_bc7() const
++  {
++    return format == AlbedoKTX2Format::BC7_UNORM || format == AlbedoKTX2Format::BC7_SRGB;
++  }
++
++  bool is_srgb() const
++  {
++    return format == AlbedoKTX2Format::ASTC_4X4_SRGB || format == AlbedoKTX2Format::BC7_SRGB;
++  }
++};
++
++/* Zero-dependency KTX2 block-compressed texture parser and direct block reader.
++ * Reads pre-encoded 4x4 ASTC/BC7 16-byte GPU blocks without CPU decompression.
++ * Assets targeting Cycles UV space should be authored in bottom-up row order. */
++class AlbedoKTX2Loader {
++ public:
++  static constexpr uint8_t kKTX2Identifier[12] = {
++      0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A};
++  static constexpr size_t kKTX2HeaderSize = 80;
++  static constexpr size_t kKTX2LevelEntrySize = 24;
++  static constexpr uint32_t kMaxDimension = 16384;
++  static constexpr uint32_t kBlockWidth = 4;
++  static constexpr uint32_t kBlockHeight = 4;
++  static constexpr uint32_t kBlockBytes = 16;
++
++  static constexpr uint32_t kVkFormatBC7Unorm = 145;
++  static constexpr uint32_t kVkFormatBC7Srgb = 146;
++  static constexpr uint32_t kVkFormatASTC4x4Unorm = 157;
++  static constexpr uint32_t kVkFormatASTC4x4Srgb = 158;
++
++  /* Opt-in gate: returns true iff CYCLES_ALBEDO_GPU_COMPRESSED_TEXTURES=1. */
++  static bool is_env_enabled();
++
++  /* Case-insensitive ".ktx2" suffix check. */
++  static bool has_ktx2_extension(const std::string &filepath);
++
++  /* Compute sidecar "<stem>.ktx2" path from an arbitrary image path. */
++  static std::string sidecar_ktx2_path(const std::string &filepath);
++
++  /* Resolve an existing regular KTX2 file (either direct ".ktx2" or sidecar "<stem>.ktx2").
++   * Returns empty string if neither exists. */
++  static std::string resolve_ktx2_path(const std::string &filepath, bool *r_is_sidecar = nullptr);
++
++  /* Parse and strictly validate KTX2 header + level-0 index against total_file_size. */
++  static bool parse_header(const uint8_t *data,
++                           size_t data_size,
++                           uint64_t total_file_size,
++                           AlbedoKTX2Info &r_info);
++
++  /* Probe a KTX2 file on disk, validating header and level-0 layout without loading blocks. */
++  static bool probe_file(const std::string &filepath, AlbedoKTX2Info &r_info);
++
++  /* Read raw level-0 GPU compressed blocks directly into dst with zero CPU decompression. */
++  static bool load_level0_blocks(const std::string &filepath,
++                                 const AlbedoKTX2Info &info,
++                                 void *dst,
++                                 size_t dst_size);
++};
++
++#ifndef ALBEDO_KTX2_STANDALONE
++
++ImageDataType albedo_ktx2_format_to_image_data_type(AlbedoKTX2Format format);
++
++class AlbedoKTX2ImageLoader : public ImageLoader {
++ public:
++  AlbedoKTX2ImageLoader(const string &filepath,
++                        const AlbedoKTX2Info &probed_info,
++                        bool allow_astc_4x4,
++                        bool allow_bc7);
++  ~AlbedoKTX2ImageLoader() override = default;
++
++  bool load_metadata(ImageMetaData &metadata,
++                     const ImageLoaderParams &params,
++                     Progress &progress) override;
++
++  bool load_pixels(const ImageMetaData &metadata, void *pixels) override;
++
++  string name() const override;
++
++  bool equals(const ImageLoader &other) const override;
++
++ private:
++  string filepath_;
++  AlbedoKTX2Info info_;
++  bool allow_astc_4x4_ = false;
++  bool allow_bc7_ = false;
++};
++
++/* Create an AlbedoKTX2ImageLoader if CYCLES_ALBEDO_GPU_COMPRESSED_TEXTURES=1, the backend
++ * supports the KTX2 block format, a valid direct or sidecar KTX2 file exists, and colorspace
++ * semantics are compatible. Otherwise returns nullptr so callers fall back to OIIO. */
++unique_ptr<ImageLoader> make_albedo_ktx2_image_loader_if_supported(const string &filepath,
++                                                                   ustring colorspace,
++                                                                   ImageAlphaType alpha_type,
++                                                                   bool allow_astc_4x4,
++                                                                   bool allow_bc7);
++
++#endif /* !ALBEDO_KTX2_STANDALONE */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/scene/image.cpp b/intern/cycles/scene/image.cpp
+index 6eb79204..11c110cd 100644
+--- a/intern/cycles/scene/image.cpp
++++ b/intern/cycles/scene/image.cpp
+@@ -9,6 +9,7 @@
+ #include "scene/image.h"
+ #include "scene/image_loader.h"
+ #include "scene/image_oiio.h"
++#include "scene/albedo_ktx2_loader.h"
+ #include "scene/image_vdb.h"
+ #include "scene/scene.h"
+ #include "scene/stats.h"
+@@ -215,11 +216,13 @@ ImageSingle::~ImageSingle() = default;
+ 
+ /* Image Manager */
+ 
+-ImageManager::ImageManager(const DeviceInfo & /*info*/, const SceneParams &params)
++ImageManager::ImageManager(const DeviceInfo &info, const SceneParams &params)
+ {
+   use_texture_cache = params.use_texture_cache;
+   auto_texture_cache = params.auto_texture_cache;
+   texture_cache_path = params.texture_cache_path;
++  allow_astc_4x4_textures = info.supports_astc_4x4();
++  allow_bc7_textures = info.supports_bc7();
+ }
+ 
+ ImageManager::~ImageManager()
+@@ -294,7 +297,12 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
+ 
+ ImageHandle ImageManager::add_image(const string &filename, const ImageParams &params)
+ {
+-  ImageSingle *image = add_image_texture(make_unique<OIIOImageLoader>(filename), params, false);
++  unique_ptr<ImageLoader> loader = make_albedo_ktx2_image_loader_if_supported(
++      filename, params.colorspace, params.alpha_type, allow_astc_4x4_textures, allow_bc7_textures);
++  if (!loader) {
++    loader = make_unique<OIIOImageLoader>(filename);
++  }
++  ImageSingle *image = add_image_texture(std::move(loader), params, false);
+   return ImageHandle(image, this);
+ }
+ 
+@@ -318,8 +326,16 @@ ImageHandle ImageManager::add_image(const string &filename,
+     const int v = ((tile - 1001) / 10);
+     string_replace(tile_filename, "<UVTILE>", string_printf("u%d_v%d", u + 1, v + 1));
+ 
+-    ImageSingle *image = add_image_texture(
+-        make_unique<OIIOImageLoader>(tile_filename), params, false);
++    unique_ptr<ImageLoader> loader = make_albedo_ktx2_image_loader_if_supported(
++        tile_filename,
++        params.colorspace,
++        params.alpha_type,
++        allow_astc_4x4_textures,
++        allow_bc7_textures);
++    if (!loader) {
++      loader = make_unique<OIIOImageLoader>(tile_filename);
++    }
++    ImageSingle *image = add_image_texture(std::move(loader), params, false);
+     udim_tiles.emplace_back(tile, ImageHandle(image, this));
+   }
+ 
+diff --git a/intern/cycles/scene/image.h b/intern/cycles/scene/image.h
+index 0b2e8fb1..94d3cf88 100644
+--- a/intern/cycles/scene/image.h
++++ b/intern/cycles/scene/image.h
+@@ -200,6 +200,8 @@ class ImageManager {
+   bool use_texture_cache = true;
+   bool auto_texture_cache = false;
+   std::string texture_cache_path;
++  bool allow_astc_4x4_textures = false;
++  bool allow_bc7_textures = false;
+ 
+   std::atomic<int> load_failure_num = 0;
+   std::atomic<int> tx_failure_num = 0;
+diff --git a/intern/cycles/scene/image_cache.cpp b/intern/cycles/scene/image_cache.cpp
+index 48b92e31..ad7fb20c 100644
+--- a/intern/cycles/scene/image_cache.cpp
++++ b/intern/cycles/scene/image_cache.cpp
+@@ -336,6 +336,27 @@ device_image *ImageCache::load_image_full(Device &device,
+ #endif
+       break;
+     }
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB: {
++      if (metadata.width > 0 && metadata.height > 0) {
++        mem = &alloc_full(device,
++                          type,
++                          interpolation,
++                          extension,
++                          metadata.width,
++                          metadata.height,
++                          image_info_id);
++        uint8_t *pixels = mem->data<uint8_t>();
++        if (pixels == nullptr || !loader.load_pixels(metadata, pixels)) {
++          free_full(image_info_id);
++          image_info_id = KERNEL_IMAGE_NONE;
++          mem = nullptr;
++        }
++      }
++      break;
++    }
+     case IMAGE_DATA_NUM_TYPES:
+       break;
+   }
+diff --git a/intern/cycles/scene/image_oiio.cpp b/intern/cycles/scene/image_oiio.cpp
+index 0f86be19..fe8e3fa3 100644
+--- a/intern/cycles/scene/image_oiio.cpp
++++ b/intern/cycles/scene/image_oiio.cpp
+@@ -238,6 +238,10 @@ static bool oiio_load_pixels_tile(const unique_ptr<ImageInput> &in,
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       return false;
+   }
+diff --git a/intern/cycles/util/image_metadata.cpp b/intern/cycles/util/image_metadata.cpp
+index 6ba7763a..7c7e8eca 100644
+--- a/intern/cycles/util/image_metadata.cpp
++++ b/intern/cycles/util/image_metadata.cpp
+@@ -47,7 +47,8 @@ bool ImageMetaData::is_half() const
+ bool ImageMetaData::is_rgba() const
+ {
+   return (type == IMAGE_DATA_TYPE_BYTE4 || type == IMAGE_DATA_TYPE_USHORT4 ||
+-          type == IMAGE_DATA_TYPE_HALF4 || type == IMAGE_DATA_TYPE_FLOAT4);
++          type == IMAGE_DATA_TYPE_HALF4 || type == IMAGE_DATA_TYPE_FLOAT4 ||
++          is_compressed_image_type(type));
+ }
+ 
+ TypeDesc ImageMetaData::typedesc() const
+@@ -71,6 +72,10 @@ TypeDesc ImageMetaData::typedesc() const
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       assert(!"Unknown data type");
+       break;
+@@ -104,6 +109,10 @@ size_t ImageMetaData::pixel_memory_size() const
+       return sizeof(float) * 4;
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       break;
+   }
+@@ -118,6 +127,13 @@ size_t ImageMetaData::memory_size() const
+     return nanovdb_byte_size;
+   }
+ 
++  if (is_compressed_image_type(type)) {
++    if (width <= 0 || height <= 0) {
++      return 0;
++    }
++    return image_data_type_compressed_byte_size(type, size_t(width), size_t(height));
++  }
++
+   return width * height * pixel_memory_size();
+ }
+ 
+@@ -127,6 +143,17 @@ void ImageMetaData::finalize(const ImageAlphaType alpha_type)
+   colorspace = ColorSpaceManager::detect_known_colorspace(
+       colorspace, colorspace_file_hint.c_str(), colorspace_file_format, is_float());
+ 
++  if (is_compressed_image_type(type)) {
++    /* Hardware sRGB block formats decode sRGB in the texture unit, so only UNORM compressed
++     * textures opt into shader-side sRGB decoding. */
++    is_compressible_as_srgb = (!is_srgb_compressed_image_type(type) &&
++                               colorspace == u_colorspace_scene_linear_srgb);
++    ignore_alpha = alpha_type == IMAGE_ALPHA_IGNORE;
++    is_channel_packed = alpha_type == IMAGE_ALPHA_CHANNEL_PACKED;
++    is_unassociated_alpha = false;
++    return;
++  }
++
+   if (colorspace == u_colorspace_scene_linear || colorspace == u_colorspace_data) {
+     /* Nothing to do. */
+   }
+@@ -204,6 +231,10 @@ void ImageMetaData::make_float()
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       break;
+   }
+@@ -650,6 +681,10 @@ void ImageMetaData::conform_pixels(void *pixels,
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       break;
+   }
+@@ -757,6 +792,10 @@ bool ImageMetaData::oiio_load_pixels(OIIO::string_view filepath,
+     case IMAGE_DATA_TYPE_NANOVDB_FPN:
+     case IMAGE_DATA_TYPE_NANOVDB_FP16:
+     case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
++    case IMAGE_DATA_TYPE_ASTC_4X4_UNORM:
++    case IMAGE_DATA_TYPE_ASTC_4X4_SRGB:
++    case IMAGE_DATA_TYPE_BC7_UNORM:
++    case IMAGE_DATA_TYPE_BC7_SRGB:
+     case IMAGE_DATA_NUM_TYPES:
+       break;
+   }
+diff --git a/intern/cycles/util/types_image.h b/intern/cycles/util/types_image.h
+index 53a7b19e..a42a2cf1 100644
+--- a/intern/cycles/util/types_image.h
++++ b/intern/cycles/util/types_image.h
+@@ -9,6 +9,7 @@
+ 
+ #ifndef __KERNEL_GPU__
+ #  include <climits>
++#  include <cstddef>
+ #  include <functional>
+ #endif
+ 
+@@ -46,6 +47,10 @@ enum ImageDataType {
+   IMAGE_DATA_TYPE_NANOVDB_FPN = 11,
+   IMAGE_DATA_TYPE_NANOVDB_FP16 = 12,
+   IMAGE_DATA_TYPE_NANOVDB_EMPTY = 13,
++  IMAGE_DATA_TYPE_ASTC_4X4_UNORM = 14,
++  IMAGE_DATA_TYPE_ASTC_4X4_SRGB = 15,
++  IMAGE_DATA_TYPE_BC7_UNORM = 16,
++  IMAGE_DATA_TYPE_BC7_SRGB = 17,
+ 
+   IMAGE_DATA_NUM_TYPES
+ };
+@@ -55,6 +60,55 @@ ccl_device_inline bool is_nanovdb_type(int type)
+   return (type >= IMAGE_DATA_TYPE_NANOVDB_FLOAT && type <= IMAGE_DATA_TYPE_NANOVDB_EMPTY);
+ }
+ 
++ccl_device_inline bool is_compressed_image_type(int type)
++{
++  return (type >= IMAGE_DATA_TYPE_ASTC_4X4_UNORM && type <= IMAGE_DATA_TYPE_BC7_SRGB);
++}
++
++ccl_device_inline bool is_srgb_compressed_image_type(int type)
++{
++  return (type == IMAGE_DATA_TYPE_ASTC_4X4_SRGB || type == IMAGE_DATA_TYPE_BC7_SRGB);
++}
++
++#ifndef __KERNEL_GPU__
++inline size_t image_data_type_block_width(const ImageDataType type)
++{
++  return is_compressed_image_type(type) ? 4 : 1;
++}
++
++inline size_t image_data_type_block_height(const ImageDataType type)
++{
++  return is_compressed_image_type(type) ? 4 : 1;
++}
++
++inline size_t image_data_type_block_bytes(const ImageDataType type)
++{
++  return is_compressed_image_type(type) ? 16 : 0;
++}
++
++inline size_t image_data_type_compressed_row_bytes(const ImageDataType type, const size_t width)
++{
++  const size_t block_width = image_data_type_block_width(type);
++  const size_t block_bytes = image_data_type_block_bytes(type);
++  if (block_bytes == 0 || width == 0) {
++    return 0;
++  }
++  return ((width + block_width - 1) / block_width) * block_bytes;
++}
++
++inline size_t image_data_type_compressed_byte_size(const ImageDataType type,
++                                                   const size_t width,
++                                                   const size_t height)
++{
++  const size_t block_height = image_data_type_block_height(type);
++  const size_t row_bytes = image_data_type_compressed_row_bytes(type, width);
++  if (row_bytes == 0 || height == 0) {
++    return 0;
++  }
++  return row_bytes * ((height + block_height - 1) / block_height);
++}
++#endif
++
+ /* Alpha types
+  * How to treat alpha in images. */
+ enum ImageAlphaType {

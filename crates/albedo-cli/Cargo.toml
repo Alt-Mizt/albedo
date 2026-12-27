@@ -14,8 +14,10 @@ path = "src/main.rs"
 albedo-arbiter = { path = "../albedo-arbiter" }
 albedo-proto = { path = "../albedo-proto" }
 albedo-store = { path = "../albedo-store" }
+albedo-sync = { path = "../albedo-sync" }
 clap.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }

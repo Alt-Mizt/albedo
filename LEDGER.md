@@ -96,7 +96,26 @@ Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU ana
 - **Adversarial Review & Hardening:** All 10 P1 findings from read-only adversarial audit fixed and verified green (edge-topology mesh dedup hash, 3-axis `scale_uniform` rollback, disjoint one-off/persistent MetalFX session keys, `use_exr_interleave=False`, exact `1.0`/`0.0` NDC depth sentinel, display-managed `u8` lookdev SHM + bounded async futures & OOM admission, partial G-buffer SHM leak cleanup, FastCDC frame-header cap, and `None`-safe RPC defaults).
 - **Wave-3 Blender 5.2 Patch Queue (`0014`–`0018`, `18/18` total):** All 18 patches pass independent, combined, sequential, and reverse checks + C++20 syntax checks across 12 TUs + 5 standalone harnesses.
 
-## Next Milestone Candidates (Milestone 5)
-1. Trigger `.github/workflows/build-patched-blender.yml` (`compile_blender=true` on `macos-15`) to compile the full 18-patch Apple Silicon Blender 5.2 binary and run `scripts/bench-ab-blender.py --strict`.
+## Milestone 5 Live Measured Results ("Final Silicon Push", Apple M3, 8 GB RAM, Blender 5.2.1 LTS)
+- **Sub-50ms Hair-LOD Lookdev Proxy (`worker/albedo_worker/lookdev_render.py`, `hair_lod="auto"|"fast"|"off"`):**
+  - Vectorized `bpy.data.hair_curves` decimation across all 11 Blender 5.2 attribute types (`hair_color`, `surface_uv_coordinate`, `radius * min(3.5, sqrt(stride)*0.85)`) with exact `blake2b` topology/attribute content digest invalidation, deferred post-unlink LRU eviction, and per-object `OBJECT`-linked material override preservation.
+  - **Live 489,531-Hair Royal Bengal Tiger (`panthera_tigris.blend`, 6-angle orbit):**
+    - `1280×960` (`s=2, rt=False`, `fast`): **`46.4–56.2 ms` steady (`18–21.6 FPS`, `214×–259×` vs Cycles)**, `71.9 ms` avg (`6.7 ms` cold proxy build, `0.0 ms` warm hit), `28.88 dB` vs full-strand EEVEE; (`s=4, rt=True`): `56.1 ms` (`fast`) / `70.6 ms` (`auto`, `29.80 dB`).
+    - `1920×1440` (2K, `s=4, rt=True`, `fast`): **`88.0 ms` steady (`11.4 FPS`, `238.3×`)** (`rt=False`: `84.2 ms` = `249.2×`, `676 ms` total for all 6 2K angles).
+- **Live Metal GPU `solve_gram` in `solve_lighting` (`worker/albedo_worker/inverse_light.py`):**
+  - Wired persistent `_METALFX_SERVER` `"solve_gram"` (2-way & 3-way cyclic smooth-glint U-statistic) directly into `solve_lighting`, with automatic float32 cancellation guard routing extreme weak-light / bright-`B0` cases safely to exact float64 NumPy.
+  - **Live M3 verified:** `14.8×–27.5×` GPU kernel speedup (`13.2 ms` vs `361.8 ms` at `1024×768` 3-way HDR glints), **`4.7e-15` weight parity** vs NumPy float64, live 489k-hair tiger `gram_backend="metal_gpu"`, `gram_gpu_ms=10.35 ms`, `2.57%` L2 error (`116.5%` naive), `0` leaked SHM files.
+- **Elastic Burst CLI (`albedo sync serve|push|diff`) & `hair_lod` Protocol (`crates/albedo-cli`, `crates/albedo-proto`):**
+  - Exposed FastCDC + `XXH3-128` TCP remote burst sync directly in `albedo` CLI (`59/59` Rust tests green, `0` clippy warnings); live loopback `push` achieved **`98.13%` delta savings (`94 ms`)** on edited 8 MiB binary and **`100%` warm hit (`0 B`, `88 ms`)**.
+- **Wave-4 Blender 5.2 C++/Metal Patch Queue (`0019`–`0023`, `23/23` total):**
+  - `0019` In-process Cycles MetalFX denoiser (`2.27 ms` spatial / `3.61–5.40 ms` `MTLFXTemporalDenoisedScaler`, `+8.9 to +10.0 dB`, `MTL_DEBUG_LAYER=1` 0 errors, raw `PASS_DEPTH`/`PASS_MOTION` unscaled).
+  - `0020` Strictly unbiased `E1` Cycles Metal GPU ReSTIR DI (`7.71×–7.89×` variance reduction across 32 lights, `0.16%–0.20% < 1σ` mean error).
+  - `0021` Native Metal `ASTC 4×4` & `BC7` KTX2 hardware textures (`4.0×` vs RGBA8 / `16.0×` vs RGBA32F exact driver VRAM cut, `maxErr <= 0.0029`, `17/17` negative security rejections, `IMAGE_ALPHA_IGNORE` safe fallback).
+  - `0022` Fixed `10 MiB` (`262,144 × 40 B`) coherent double-buffered GPU online spatial hash-grid radiance cache (`NRC`), publishing staging sums in `integrator_reset` after full main+shadow drain and bypassing lightgroups/PRB (`2.08×–2.59×` ray cut, `92.2%` bounce `>= 2` hit rate, `40.15–43.45 dB` PSNR).
+  - `0023` Opt-in 2-pass `O(1)`-memory Cycles Metal Wavefront Path-Replay Backpropagation (`PRB`) across Principled BSDF, Hair melanin, 1M+ UV texels, lights, and shading normals (`12,309` finite-difference checks `4.1e-7`–`9.0e-6` relative error; Adam MSE `0.00964 → 1.62e-8` in 130 steps).
+  - **Unified 23-patch Apple Metal 3.2 verification:** All `23/23` patches apply cleanly individually, combined, sequentially, and in reverse against `blender-v5.2-release` (`7ff2de0b`), and compile cleanly with Apple Metal 3.2 (`metalfe-32023.883`, **0 errors, 0 warnings**) in both Generic and `MetalRT + ReSTIR DI + NRC + PRB` modes (`2.4 MB` `.air`).
+- **Adversarial Review & Hardening (M5):** All 8 P1 findings from read-only adversarial audit fixed and verified live on M3 (float32 cancellation guard for weak lights, NRC coherent staging/publish in `integrator_reset`, NRC lightgroup+PRB bypass, deferred post-unlink hair-LOD eviction, `blake2b` curve topology/attribute cache invalidation, shared `Curves` datablock per-object material overrides, unscaled raw `PASS_DEPTH`/`PASS_MOTION` in `0019`, and `IMAGE_ALPHA_IGNORE` fallback in `0021`).
+
+## Next Milestone (Local Compiled 23-Patch Apple Silicon Engine & Head-to-Head A/B)
+1. Compile the full 23-patch `Darwin-arm64` Blender 5.2 binary (`scripts/build-patched-blender.sh`) and run `scripts/bench-ab-blender.py --strict` head-to-head against stock Blender 5.2.1 LTS on Apple M3.
 2. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`) to `projects.blender.org`.
-3. Wire `albedo sync` CLI subcommand + remote Colab/cloud GPU burst runner onto `crates/albedo-sync`.

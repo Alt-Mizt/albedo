@@ -479,6 +479,7 @@ class AlbedoWorkerServer:
         samples = 8 if params.get("samples") is None else int(params["samples"])
         scale = 1.0 if params.get("scale") is None else float(params["scale"])
         raytracing = True if params.get("raytracing") is None else bool(params["raytracing"])
+        hair_lod = "auto" if params.get("hair_lod") is None else str(params["hair_lod"])
         return render_lookdev(
             sc,
             camera=params.get("camera"),
@@ -490,6 +491,7 @@ class AlbedoWorkerServer:
             output_dir=str(params.get("output_dir") or ""),
             shm_out=bool(params.get("shm_out", False)),
             raytracing=raytracing,
+            hair_lod=hair_lod,
         )
 
     def _handle_scene_memory_audit(self, params: dict[str, Any]) -> dict[str, Any]:

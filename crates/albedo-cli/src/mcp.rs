@@ -582,7 +582,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "output_path": { "type": ["string", "null"], "description": "Destination output image path for a single lookdev frame." },
                     "output_dir": { "type": ["string", "null"], "description": "Destination directory for multi-angle lookdev turntable renders." },
                     "shm_out": { "type": "boolean", "default": false, "description": "Write ALBEDO01 zero-copy binary shared-memory frames alongside output images." },
-                    "raytracing": { "type": "boolean", "default": true, "description": "Enable EEVEE Next screen-space raytracing." }
+                    "raytracing": { "type": "boolean", "default": true, "description": "Enable EEVEE Next screen-space raytracing." },
+                    "hair_lod": { "type": "string", "enum": ["auto", "fast", "off"], "description": "EEVEE Next hair/curves LOD acceleration mode (auto, fast, or off)." }
                 }
             }
         }),
@@ -884,7 +885,8 @@ mod tests {
                         "session": "s1",
                         "output_dir": "/tmp/look",
                         "angles": [0.0, 120.0, 240.0],
-                        "raytracing": false
+                        "raytracing": false,
+                        "hair_lod": "fast"
                     }
                 }),
             ),
@@ -1015,6 +1017,14 @@ mod tests {
                 assert!(props.contains_key("session_history"));
                 assert!(props.contains_key("reset_history"));
             }
+            if name == "albedo_render_lookdev" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("lookdev props");
+                let hair_lod = props.get("hair_lod").expect("lookdev hair_lod property");
+                assert_eq!(hair_lod["type"], json!("string"));
+                assert_eq!(hair_lod["enum"], json!(["auto", "fast", "off"]));
+            }
         }
         for required_new in [
             "albedo_lease_acquire",
@@ -1067,6 +1077,7 @@ mod tests {
         assert_eq!(exec.calls[5].0, METHOD_RENDER_LOOKDEV);
         assert_eq!(exec.calls[5].1["angles"], json!([0.0, 120.0, 240.0]));
         assert_eq!(exec.calls[5].1["raytracing"], json!(false));
+        assert_eq!(exec.calls[5].1["hair_lod"], json!("fast"));
         assert_eq!(exec.calls[6].0, METHOD_SCENE_MEMORY_AUDIT);
         assert_eq!(exec.calls[6].1["session"], json!("s1"));
         assert_eq!(exec.calls[7].0, METHOD_SCENE_COMPRESS);

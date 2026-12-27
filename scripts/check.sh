@@ -37,8 +37,8 @@ fi
 if [[ -n "$BLENDER_SRC" && -d "$BLENDER_SRC/.git" ]]; then
   PATCHES=(patches/blender-5.2/*.patch)
   if [[ -e "${PATCHES[0]}" ]]; then
-    if [[ "${#PATCHES[@]}" -ne 18 ]]; then
-      echo "ERROR: expected 18 patches, found ${#PATCHES[@]}" >&2
+    if [[ "${#PATCHES[@]}" -ne 23 ]]; then
+      echo "ERROR: expected 23 patches, found ${#PATCHES[@]}" >&2
       exit 1
     fi
     for p in "${PATCHES[@]}"; do
@@ -46,7 +46,7 @@ if [[ -n "$BLENDER_SRC" && -d "$BLENDER_SRC/.git" ]]; then
       echo "  OK: $p"
     done
     git -C "$BLENDER_SRC" apply --check "${PATCHES[@]/#/$ROOT/}"
-    echo "  OK: full 18-patch series applies cleanly in sequence"
+    echo "  OK: full 23-patch series applies cleanly in sequence"
   fi
 else
   echo "  SKIP: set BLENDER_SRC=/path/to/blender-5.2-git to dry-run patch series"

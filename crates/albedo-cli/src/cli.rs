@@ -7,6 +7,9 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use albedo_arbiter::memory::{DEFAULT_HARD_WATERMARK_PCT, DEFAULT_SOFT_WATERMARK_PCT};
 use albedo_proto::{DEFAULT_LEASE_TTL_SECS, DEFAULT_SESSION};
 
+/// Default TCP bind address for `albedo sync serve`.
+pub const DEFAULT_SYNC_BIND_ADDR: &str = "127.0.0.1:7447";
+
 /// Albedo — multi-tenant, self-checking agent-native 3D control plane for Blender 5.2.
 #[derive(Debug, Parser)]
 #[command(name = "albedo", version, about)]
@@ -67,6 +70,8 @@ pub enum Commands {
     Memory(MemoryArgs),
     /// Scene branch snapshot, checkout, diff, bisect, and store listing commands.
     Branch(BranchArgs),
+    /// Content-defined FastCDC + XXH3-128 delta sync server, client push, and local diff commands.
+    Sync(SyncArgs),
     /// Export the active session scene to GLB, USDZ, or .blend.
     Export(ExportArgs),
     /// Send a raw JSON-RPC method call directly to the daemon.
@@ -441,6 +446,26 @@ impl SolveDiffMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HairLod {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "fast")]
+    Fast,
+    #[value(name = "off")]
+    Off,
+}
+
+impl HairLod {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RenderArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
@@ -631,6 +656,10 @@ pub struct RenderLookdevArgs {
     /// Disable EEVEE Next screen-space raytracing for maximum lookdev speed.
     #[arg(long)]
     pub no_raytracing: bool,
+
+    /// EEVEE Next hair/curves LOD acceleration mode (`auto`, `fast`, or `off`).
+    #[arg(long, value_enum)]
+    pub hair_lod: Option<HairLod>,
 }
 
 #[derive(Debug, Args)]
@@ -758,6 +787,49 @@ pub enum BranchCommand {
     List {
         #[arg(long)]
         session: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    #[command(subcommand)]
+    pub action: SyncCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCommand {
+    /// Run a content-defined FastCDC + XXH3-128 delta sync TCP server.
+    Serve {
+        /// TCP socket address to bind (default `127.0.0.1:7447`).
+        #[arg(long, default_value = DEFAULT_SYNC_BIND_ADDR, value_name = "ADDR")]
+        bind: String,
+        /// Directory for the content-addressed XXH3-128 chunk cache.
+        #[arg(long, value_name = "DIR")]
+        store_dir: PathBuf,
+        /// Destination directory where synced files are atomically reconstructed.
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+    },
+    /// Push a local file to a remote `albedo sync serve` endpoint via FastCDC delta sync.
+    Push {
+        /// Remote sync server address (`host:port`).
+        #[arg(long, value_name = "ADDR")]
+        addr: String,
+        /// Local file path to chunk and transfer.
+        #[arg(long, value_name = "LOCAL_PATH")]
+        file: PathBuf,
+        /// Relative remote destination path (defaults to local file basename).
+        #[arg(long, value_name = "REL_PATH")]
+        remote_path: Option<String>,
+    },
+    /// Compute an offline FastCDC + XXH3-128 delta diff between a new file and a base file.
+    Diff {
+        /// New local file path.
+        #[arg(long, value_name = "NEW_PATH")]
+        file: PathBuf,
+        /// Old base local file path.
+        #[arg(long, value_name = "OLD_PATH")]
+        base: PathBuf,
     },
 }
 
@@ -1360,6 +1432,7 @@ mod tests {
                 assert_eq!(args.scale, 1.0);
                 assert!(args.angles.is_none());
                 assert!(!args.no_raytracing);
+                assert!(args.hair_lod.is_none());
                 assert!(!args.shm_out);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -1520,5 +1593,171 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_sync_subcommands_and_lookdev_hair_lod() {
+        // 1) albedo sync serve (default bind and custom bind)
+        let serve_def = Cli::try_parse_from([
+            "albedo",
+            "sync",
+            "serve",
+            "--store-dir",
+            "/tmp/sync_store",
+            "--out-dir",
+            "/tmp/sync_out",
+        ])
+        .expect("parse sync serve defaults");
+        match serve_def.command {
+            Commands::Sync(SyncArgs {
+                action:
+                    SyncCommand::Serve {
+                        bind,
+                        store_dir,
+                        out_dir,
+                    },
+            }) => {
+                assert_eq!(bind, DEFAULT_SYNC_BIND_ADDR);
+                assert_eq!(store_dir, PathBuf::from("/tmp/sync_store"));
+                assert_eq!(out_dir, PathBuf::from("/tmp/sync_out"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let serve_custom = Cli::try_parse_from([
+            "albedo",
+            "sync",
+            "serve",
+            "--bind",
+            "0.0.0.0:9001",
+            "--store-dir",
+            "store",
+            "--out-dir",
+            "out",
+        ])
+        .expect("parse sync serve custom bind");
+        match serve_custom.command {
+            Commands::Sync(SyncArgs {
+                action:
+                    SyncCommand::Serve {
+                        bind,
+                        store_dir,
+                        out_dir,
+                    },
+            }) => {
+                assert_eq!(bind, "0.0.0.0:9001");
+                assert_eq!(store_dir, PathBuf::from("store"));
+                assert_eq!(out_dir, PathBuf::from("out"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 2) albedo sync push (default remote_path and explicit remote_path)
+        let push_def = Cli::try_parse_from([
+            "albedo",
+            "sync",
+            "push",
+            "--addr",
+            "127.0.0.1:7447",
+            "--file",
+            "/tmp/hero.blend",
+        ])
+        .expect("parse sync push default remote path");
+        match push_def.command {
+            Commands::Sync(SyncArgs {
+                action:
+                    SyncCommand::Push {
+                        addr,
+                        file,
+                        remote_path,
+                    },
+            }) => {
+                assert_eq!(addr, "127.0.0.1:7447");
+                assert_eq!(file, PathBuf::from("/tmp/hero.blend"));
+                assert!(remote_path.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let push_full = Cli::try_parse_from([
+            "albedo",
+            "--compact",
+            "sync",
+            "push",
+            "--addr",
+            "10.0.0.4:7447",
+            "--file",
+            "local/scene.blend",
+            "--remote-path",
+            "shots/shot01/scene.blend",
+        ])
+        .expect("parse sync push explicit remote path");
+        assert!(push_full.compact);
+        match push_full.command {
+            Commands::Sync(SyncArgs {
+                action:
+                    SyncCommand::Push {
+                        addr,
+                        file,
+                        remote_path,
+                    },
+            }) => {
+                assert_eq!(addr, "10.0.0.4:7447");
+                assert_eq!(file, PathBuf::from("local/scene.blend"));
+                assert_eq!(remote_path.as_deref(), Some("shots/shot01/scene.blend"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 3) albedo sync diff
+        let diff = Cli::try_parse_from([
+            "albedo",
+            "sync",
+            "diff",
+            "--file",
+            "scene_v2.blend",
+            "--base",
+            "scene_v1.blend",
+        ])
+        .expect("parse sync diff");
+        match diff.command {
+            Commands::Sync(SyncArgs {
+                action: SyncCommand::Diff { file, base },
+            }) => {
+                assert_eq!(file, PathBuf::from("scene_v2.blend"));
+                assert_eq!(base, PathBuf::from("scene_v1.blend"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 4) albedo lookdev --hair-lod <auto|fast|off>
+        for (raw, expected) in [
+            ("auto", HairLod::Auto),
+            ("fast", HairLod::Fast),
+            ("off", HairLod::Off),
+        ] {
+            let look =
+                Cli::try_parse_from(["albedo", "lookdev", "--out", "look.png", "--hair-lod", raw])
+                    .expect("parse lookdev --hair-lod");
+            match look.command {
+                Commands::Lookdev(args) => {
+                    assert_eq!(args.hair_lod, Some(expected));
+                    assert_eq!(expected.as_protocol_str(), raw);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "albedo",
+                "lookdev",
+                "--out",
+                "look.png",
+                "--hair-lod",
+                "invalid",
+            ])
+            .is_err()
+        );
     }
 }

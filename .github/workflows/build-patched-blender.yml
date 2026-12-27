@@ -38,7 +38,7 @@ jobs:
           src="$RUNNER_TEMP/blender"
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
           patches=("$PWD"/patches/blender-5.2/*.patch)
-          test "${#patches[@]}" -eq 18
+          test "${#patches[@]}" -eq 23
           for patch in "${patches[@]}"; do
             git -C "$src" apply --check "$patch"
           done

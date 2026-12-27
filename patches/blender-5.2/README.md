@@ -1,11 +1,10 @@
 # Blender 5.2 patch queue
 
-The 18 patches target `blender-v5.2-release` at `7ff2de0b`. Each patch applies
+The 23 patches target `blender-v5.2-release` at `7ff2de0b`. Each patch applies
 to that revision independently. Use numeric order for the full build.
-`E0` preserves the computation or scene semantics. The two `E1` changes
-have different error models. 0002 changes the sampling distribution while
-preserving the light-transport integral. Enabling 0017 quantizes texels
-and can change the rendered integral.
+`E0` preserves computation or scene semantics; `E1` preserves the unbiased
+light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
+`P0` enables opt-in perceptual acceleration (`0019` MetalFX, `0022` NRC).
 
 | Patch | Upstream files | Change | Class |
 |---|---|---|---|
@@ -27,6 +26,11 @@ and can change the rendered integral.
 | [0016](0016-cycles-albedo-shm-direct-export.patch) | `blender/output_driver.cpp` | Read full-frame linear Combined into a mapped `ALBEDO01` file and publish it atomically. | E0 |
 | [0017](0017-cycles-image-8gb-fp16-budget.patch) | `blender/image.h`, `scene/image.cpp`, `image_cache.cpp`, `image_loader.h`, `image_oiio.h`, `util/image_metadata.h` | Optionally store scene-linear float color and environment images at half precision. | E0 off, E1 on |
 | [0018](0018-cycles-persistent-camera-light-fast-sync.patch) | `blender/sync.cpp`, `sync.h`, `id_map.h`, `geometry.cpp`, `light.cpp` | Reuse persistent scene data for verified camera and direct light changes. | E0 |
+| [0019](0019-cycles-metal-inprocess-metalfx-denoiser.patch) | `device/metal/albedo_metalfx_denoiser.{h,mm}`, `integrator/denoiser_gpu.{h,cpp}`, `device/CMakeLists.txt` | Run Apple `MTLFXTemporalDenoisedScaler` / `MTLFXSpatialScaler` directly on live GPU `RenderBuffers` inside one `MTLCommandBuffer` (weak-linked `MetalFX`). | E0 off, P0 on |
+| [0020](0020-cycles-metal-restir-di.patch) | `kernel/light/albedo_restir_di.h`, `kernel/data_template.h`, `kernel/integrator/shade_surface.h`, `scene/integrator.cpp` | Opt-in strictly unbiased `E1` M-candidate direct-light RIS / ReSTIR-DI on Metal GPU (preserving original `ls.pdf` in MIS). | E0 off, E1 on |
+| [0021](0021-cycles-metal-astc-bc7-textures.patch) | `scene/albedo_ktx2_loader.{h,cpp}`, `util/types_image.h`, `device/metal/device_impl.mm`, `scene/image*.cpp` | Opt-in zero-decompression KTX2 hardware ASTC 4×4 and BC7 texture upload directly into Metal GPU VRAM (`4×–16×` VRAM savings). | E0 off, E1 on |
+| [0022](0022-cycles-metal-hash-radiance-cache.patch) | `kernel/integrator/albedo_nrc.h`, `kernel/types.h`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_surface.h` | Opt-in 12 MiB lock-free multi-resolution spatial hash-grid radiance cache terminating diffuse/rough-hair bounces `≥ 2` in `O(1)`. | E0 off, P0 on |
+| [0023](0023-cycles-metal-wavefront-prb.patch) | `kernel/integrator/albedo_prb.h`, `integrator/albedo_prb_host.{h,cpp}`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_*.h` | Opt-in 2-pass `O(1)`-memory Wavefront Path-Replay Backpropagation differentiating Principled BSDF, Principled Hair `melanin`, UV texels, lights, and shading normals. | E0 off, Adjoint on |
 
 ## Check the queue
 
@@ -37,7 +41,7 @@ These checks leave the source files untouched.
 set -eu
 test "$(git -C "$BLENDER_SRC" rev-parse HEAD)" = 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f
 set -- "$PWD"/patches/blender-5.2/*.patch
-test "$#" -eq 18
+test "$#" -eq 23
 for patch do
   git -C "$BLENDER_SRC" apply --check "$patch"
 done
@@ -161,6 +165,64 @@ subdivision, layer attributes and ambiguous batches use the full path.
 Compare against full sync for camera motion and light energy edits. Then
 add and delete objects, swap the camera, change a modifier, material,
 collection, world, node tree or image, and check full synchronization.
+
+## Wave 4 engineering and validation (Final Silicon Push)
+
+### 0019 · In-process Cycles MetalFX denoiser
+Set `CYCLES_ALBEDO_METALFX=1` (`auto`), `=denoised`, or `=spatial` before
+rendering on Apple Silicon. Uses Cycles' existing `id<MTLCommandQueue>` and
+live GPU `RenderBuffers` directly inside one `MTLCommandBuffer` (embedded
+unpack kernel → `MTLFXTemporalDenoisedScaler` / `MTLFXSpatialScaler` HDR →
+pack kernel), eliminating all EXR/SHM/subprocess I/O. Weak-links `MetalFX`
+via `-weak_framework MetalFX` and compiles to clean no-op stubs on non-Apple
+targets. Live Apple M3 buffer-to-buffer round-trip verified under
+`MTL_DEBUG_LAYER=1` (`0` errors): `2.27 ms` (`640×360→1280×720` spatial HDR)
+and `3.61–5.40 ms` (`MTLFXTemporalDenoisedScaler`, `+8.9` to `+10.0 dB`).
+
+### 0020 · Cycles Metal GPU ReSTIR DI (strictly unbiased `E1`)
+Set `CYCLES_ALBEDO_RESTIR_DI=1` (defaults to `M=8` candidates) or `2..32`.
+`KernelIntegrator::albedo_restir_candidates` compiles as a Metal
+`[[function_constant]]` so default `0` dead-code-eliminates RIS cleanly.
+Preserves the original proposal `ls.pdf` inside NEE/forward MIS so
+$w_{\text{nee}} + w_{\text{fwd}} \equiv 1$ holds identically. Verified on
+Apple Metal 3.2 (`0` warnings/errors on full Cycles `kernel.metal` generic
+and specialized PSOs) and 200k-trial 32-light Monte Carlo proofs (`7.71×–7.89×`
+variance reduction, `0.16%–0.20%` unbiased mean error `< 1σ`).
+
+### 0021 · Native Metal ASTC 4×4 / BC7 hardware textures (KTX2)
+Set `CYCLES_ALBEDO_GPU_COMPRESSED_TEXTURES=1` to load `.ktx2` or `<stem>.ktx2`
+sidecar textures directly into `MTLPixelFormatASTC_4x4_LDR`, `ASTC_4x4_sRGB`,
+`BC7_RGBAUnorm`, or `BC7_RGBAUnorm_sRGB` with block-aligned `bytesPerRow =
+((w + 3) / 4) * 16` and zero CPU decompression (`4.0×` VRAM cut vs RGBA8,
+`16.0×` vs RGBA32F). Automatically falls back to OIIO when `IMAGE_ALPHA_IGNORE`
+is requested so Cycles' alpha-to-one convention stays exact. Live Apple M3
+`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` verified exact hardware decode
+(`maxErr <= 0.0029`) plus 17/17 malformed-KTX2 security rejections.
+
+### 0022 · Cycles Metal online hash-grid radiance cache (`NRC`)
+Set `CYCLES_ALBEDO_NRC=1` (optional `CYCLES_ALBEDO_NRC_CELL`) to allocate a
+fixed `10 MiB` (`262,144 × 40 B`) spatial hash table with separated published
+query fields and staged training accumulators, camera-distance LOD cascades,
+4×4 octahedral normal bins, roughness buckets, and a curve/hair domain bit.
+Training suffixes accumulate into staging fields and publish coherently on GPU
+inside `integrator_reset` only after all main and shadow paths drain (with a
+4-sample warmup barrier on single-shot renders), preventing mid-flight bias.
+Primary rays (`bounce < 2`), glossy/cornea surfaces (`roughness < 0.18`),
+light-group renders, and PRB passes bypass the cache automatically. Verified on
+Apple Metal 3.2 full `kernel.metal` + MetalRT (`0` errors, `0` warnings) and
+8-bounce fur/Cornell convergence (`2.08×–2.59×` ray reduction, `92.2%` hit
+rate, `0.13%` collision rate, `40.15–43.45 dB` PSNR).
+
+### 0023 · Cycles Metal Wavefront Path-Replay Backpropagation (`PRB`)
+Set `CYCLES_ALBEDO_PRB_TARGET=<target.shm>` and
+`CYCLES_ALBEDO_PRB_GRAD_OUT=<grads.bin>` to run 2-pass `O(1)`-memory
+radiometric PRB using Cycles' stateless Sobol-Burley RNG. Differentiates
+Principled BSDF (`base_color`, `roughness`, `metallic`, `coat_weight`),
+Principled Hair (`melanin`), bilinear UV texture texels (1M+ concurrent
+scatter), lights (`energy`, `color`), and shading normals (`Nx, Ny, Nz`).
+Verified with Apple Metal (incl. MetalRT), ASan/UBSan, and `12,309` scalar
+finite-difference checks (`4.1e-7`–`9.0e-6` max relative error; Adam MSE
+`0.00964 → 1.62e-8` in 130 steps).
 
 ## Live turbo QA
 

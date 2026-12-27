@@ -356,6 +356,8 @@ pub struct RenderLookdevParams {
     pub shm_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raytracing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hair_lod: Option<String>,
 }
 
 /// Parameters for `scene.memory_audit` (scene datablock memory breakdown).
@@ -710,6 +712,10 @@ mod tests {
         assert!(lookdev_min.output_dir.is_none());
         assert!(lookdev_min.angles.is_none());
         assert!(lookdev_min.raytracing.is_none());
+        assert!(lookdev_min.hair_lod.is_none());
+
+        let lookdev_min_val = serde_json::to_value(&lookdev_min).expect("serialize min lookdev");
+        assert!(lookdev_min_val.get("hair_lod").is_none());
 
         let lookdev_full = RenderLookdevParams {
             session: "look".into(),
@@ -722,6 +728,7 @@ mod tests {
             output_dir: Some("/tmp/lookdev_turn".into()),
             shm_out: true,
             raytracing: Some(false),
+            hair_lod: Some("fast".into()),
         };
         let lookdev_enc = serde_json::to_string(&lookdev_full).expect("serialize lookdev");
         let lookdev_dec: RenderLookdevParams =
@@ -813,5 +820,36 @@ mod tests {
         assert_eq!(val["pressure"], "normal");
         let back: MemoryStatus = serde_json::from_value(val).expect("from_value");
         assert_eq!(back, status);
+    }
+
+    #[test]
+    fn render_lookdev_hair_lod_round_trip() {
+        for mode in ["auto", "fast", "off"] {
+            let params = RenderLookdevParams {
+                session: "fur_scene".into(),
+                camera: Some("HeroCam".into()),
+                res: Some([1280, 960]),
+                samples: Some(8),
+                angles: None,
+                scale: Some(1.0),
+                output_path: Some("/tmp/lookdev.png".into()),
+                output_dir: None,
+                shm_out: false,
+                raytracing: Some(true),
+                hair_lod: Some(mode.into()),
+            };
+            let json_val = serde_json::to_value(&params).expect("serialize lookdev hair_lod");
+            assert_eq!(json_val["hair_lod"], serde_json::json!(mode));
+            let decoded: RenderLookdevParams =
+                serde_json::from_value(json_val).expect("deserialize lookdev hair_lod");
+            assert_eq!(decoded, params);
+        }
+
+        let without_hair_lod: RenderLookdevParams =
+            serde_json::from_str(r#"{"output_path":"/tmp/lookdev.png"}"#)
+                .expect("deserialize lookdev without hair_lod");
+        assert!(without_hair_lod.hair_lod.is_none());
+        let encoded = serde_json::to_value(&without_hair_lod).expect("serialize without hair_lod");
+        assert!(encoded.get("hair_lod").is_none());
     }
 }

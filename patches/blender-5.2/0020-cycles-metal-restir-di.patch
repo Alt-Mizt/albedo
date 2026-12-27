@@ -1,0 +1,442 @@
+Subject: [PATCH] Cycles: Add opt-in unbiased direct-light RIS (ReSTIR-DI)
+
+E1. CYCLES_ALBEDO_RESTIR_DI enables single-pass direct-light Resampled
+Importance Sampling (RIS) in surface shading (unset or 0 = disabled,
+1 = default M=8 candidates, >=2 = explicit M clamped to [2, 32]).
+
+When disabled, kernel_data.integrator.albedo_restir_candidates is 0 and
+specializes away via Metal function constants with zero runtime overhead
+and bit-identical output to upstream Cycles.
+
+When enabled, albedo_restir_sample_direct_light draws M candidates from
+light_sample_from_position using disjoint stateless RNG sub-dimensions
+preserving Sobol/PMJ stratification, weights each candidate by
+w_i = target_pdf(y_i) / p(y_i) using an unshadowed radiance proxy with
+strict support (including HDRI importance-map luminance recovery and
+signed-light magnitude handling), selects one sample via streaming
+weighted reservoir sampling, and returns W = (w_sum / M) / target_pdf.
+The selected LightSample retains its original proposal PDF ls.pdf so
+downstream NEE/forward MIS weights maintain partition of unity while
+scaling the estimator by W instead of 1 / ls.pdf.
+
+diff --git a/intern/cycles/kernel/CMakeLists.txt b/intern/cycles/kernel/CMakeLists.txt
+index 43eae1e8e507..caf2b036fe7e 100644
+--- a/intern/cycles/kernel/CMakeLists.txt
++++ b/intern/cycles/kernel/CMakeLists.txt
+@@ -214,6 +214,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
+ )
+ 
+ set(SRC_KERNEL_LIGHT_HEADERS
++  light/albedo_restir_di.h
+   light/area.h
+   light/background.h
+   light/common.h
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 24e094df38b8..555d6e08c048 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -235,7 +235,8 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_surface_guiding)
+ KERNEL_STRUCT_MEMBER(integrator, int, use_volume_guiding)
+ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
+ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
+-KERNEL_STRUCT_MEMBER(integrator, int, pad1)
++/* Direct-light RIS candidate count (0 or 1 = disabled). */
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_candidates)
+ 
+ KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
+ KERNEL_STRUCT_END(KernelIntegrator)
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index 8857cb63fca9..6691b54f6818 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -11,6 +11,7 @@
+ #include "kernel/film/denoising_passes.h"
+ #include "kernel/film/light_passes.h"
+ 
++#include "kernel/light/albedo_restir_di.h"
+ #include "kernel/light/sample.h"
+ 
+ #include "kernel/geom/motion_triangle.h"
+@@ -328,6 +329,8 @@ ccl_device
+ 
+   LightSample ls ccl_optional_struct_init;
+   int mnee_vertex_count = 0;  // NOLINT
++  bool use_restir = false;
++  float restir_weight = 0.0f;
+ 
+ #ifdef __MNEE__
+   if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+@@ -342,20 +345,40 @@ ccl_device
+     /* Sample position on a light. */
+     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
+-    const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
+-
+-    if (!light_sample_from_position(kg,
+-                                    rand_light,
+-                                    sd->time,
+-                                    sd->P,
+-                                    sd->N,
+-                                    light_link_receiver_nee(kg, sd),
+-                                    sd->flag,
+-                                    bounce,
+-                                    path_flag,
+-                                    &ls))
+-    {
+-      return SHADER_EVAL_EMPTY;
++    const int restir_candidates = kernel_data.integrator.albedo_restir_candidates;
++
++    if (restir_candidates > 1) {
++      if (!albedo_restir_sample_direct_light(kg,
++                                             state,
++                                             sd,
++                                             rng_state,
++                                             light_link_receiver_nee(kg, sd),
++                                             bounce,
++                                             path_flag,
++                                             restir_candidates,
++                                             &ls,
++                                             &restir_weight))
++      {
++        return SHADER_EVAL_EMPTY;
++      }
++      use_restir = true;
++    }
++    else {
++      const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
++
++      if (!light_sample_from_position(kg,
++                                      rand_light,
++                                      sd->time,
++                                      sd->P,
++                                      sd->N,
++                                      light_link_receiver_nee(kg, sd),
++                                      sd->flag,
++                                      bounce,
++                                      path_flag,
++                                      &ls))
++      {
++        return SHADER_EVAL_EMPTY;
++      }
+     }
+   }
+ 
+@@ -412,7 +435,12 @@ ccl_device
+ #endif /* __MNEE__ */
+   {
+     const float mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, bsdf_pdf);
+-    bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
++    if (use_restir) {
++      bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac * restir_weight * mis_weight);
++    }
++    else {
++      bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
++    }
+ 
+     /* Path termination for constant light shader. */
+     if (is_constant_light_shader && !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
+diff --git a/intern/cycles/kernel/light/albedo_restir_di.h b/intern/cycles/kernel/light/albedo_restir_di.h
+new file mode 100644
+index 000000000000..1bd83b928c02
+--- /dev/null
++++ b/intern/cycles/kernel/light/albedo_restir_di.h
+@@ -0,0 +1,248 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "kernel/integrator/path_state.h"
++#include "kernel/integrator/surface_shader.h"
++
++#include "kernel/light/sample.h"
++
++#include "kernel/util/colorspace.h"
++
++#include "util/hash.h"
++
++CCL_NAMESPACE_BEGIN
++
++/* Strictly unbiased (E1) direct-light Resampled Importance Sampling (RIS / ReSTIR-DI).
++ *
++ * Draws M candidate light samples y_1..y_M from Cycles' existing direct-light proposal p(y)
++ * (light tree or flat light distribution) using deterministic, stateless RNG sub-dimensions so
++ * Sobol/PMJ stratification across samples is preserved.
++ *
++ * Each candidate receives resampling weight w_i = target_pdf(y_i) / p(y_i), where target_pdf(y)
++ * is a strictly-supported unshadowed direct-radiance proxy matching Cycles' solid-angle/NEE
++ * measure. Streaming weighted reservoir sampling selects one candidate y_s with exact probability
++ * w_s / w_sum and returns the exact unbiased contribution weight:
++ *
++ *   W = (1 / target_pdf(y_s)) * (w_sum / M)
++ *
++ * The selected LightSample retains its original proposal PDF ls.pdf = p(y_s) so that downstream
++ * NEE/forward MIS weights satisfy w_nee(p(y), p_bsdf(y)) + w_fwd(p_bsdf(y), p(y)) == 1
++ * identically, while the estimator scales by W instead of 1 / ls.pdf. */
++
++struct AlbedoLightReservoir {
++  LightSample ls;
++  float w_sum;
++  float target_pdf;
++  int M;
++};
++
++ccl_device_inline void albedo_restir_reservoir_init(ccl_private AlbedoLightReservoir *r)
++{
++  r->w_sum = 0.0f;
++  r->target_pdf = 0.0f;
++  r->M = 0;
++}
++
++ccl_device_inline float albedo_restir_candidate_weight(const float target_pdf,
++                                                       const float proposal_pdf)
++{
++  if (!(proposal_pdf > 0.0f) || !(target_pdf > 0.0f) || !isfinite_safe(proposal_pdf) ||
++      !isfinite_safe(target_pdf))
++  {
++    return 0.0f;
++  }
++  const float w = target_pdf / proposal_pdf;
++  return (w > 0.0f && isfinite_safe(w)) ? w : 0.0f;
++}
++
++ccl_device_inline bool albedo_restir_reservoir_update(ccl_private AlbedoLightReservoir *r,
++                                                      const ccl_private LightSample *cand,
++                                                      const float weight,
++                                                      const float cand_target_pdf,
++                                                      const float u)
++{
++  r->M += 1;
++  if (!(weight > 0.0f) || !isfinite_safe(weight) || !(cand_target_pdf > 0.0f) ||
++      !isfinite_safe(cand_target_pdf))
++  {
++    return false;
++  }
++
++  const float prev_w_sum = r->w_sum;
++  const float next_w_sum = prev_w_sum + weight;
++  if (!isfinite_safe(next_w_sum)) {
++    return false;
++  }
++
++  r->w_sum = next_w_sum;
++  if (prev_w_sum == 0.0f || (u * next_w_sum < weight)) {
++    r->ls = *cand;
++    r->target_pdf = cand_target_pdf;
++    return true;
++  }
++
++  return false;
++}
++
++ccl_device_inline float albedo_restir_reservoir_weight(const ccl_private AlbedoLightReservoir *r)
++{
++  if (r->M <= 0 || !(r->target_pdf > 0.0f) || !(r->w_sum > 0.0f)) {
++    return 0.0f;
++  }
++  const float w = (r->w_sum / (float)r->M) / r->target_pdf;
++  return (w > 0.0f && isfinite_safe(w)) ? w : 0.0f;
++}
++
++/* Deterministic stateless sub-dimensions disjoint from Cycles' per-bounce PRNG range [0, 2^16).
++ * Candidate 3D draws occupy [0x40000000, 0x5fffffff]; reservoir selection 1D draws occupy
++ * [0x60000000, 0x7fffffff]. */
++ccl_device_inline int albedo_restir_candidate_dim(const uint base_dim, const int candidate_index)
++{
++  const uint h = hash_hp_seeded_uint(base_dim, 0x51a7c3d1u + (uint)candidate_index * 0x9e3779b9u);
++  return (int)(0x40000000u | (h & 0x1fffffffu));
++}
++
++ccl_device_inline int albedo_restir_select_dim(const uint base_dim, const int candidate_index)
++{
++  const uint h = hash_hp_seeded_uint(base_dim, 0x9e3779b9u + (uint)candidate_index * 0x85ebca6bu);
++  return (int)(0x60000000u | (h & 0x1fffffffu));
++}
++
++/* Target function p_hat(y): strictly-supported luminance of the unshadowed direct-radiance
++ * integrand (L_e * eval_fac * f_r * cos_theta * mis_weight) in the same measure as ls.pdf. */
++ccl_device_inline float albedo_restir_target_pdf(KernelGlobals kg,
++                                                 const Spectrum unshadowed_radiance)
++{
++  const Spectrum abs_rad = fabs(unshadowed_radiance);
++  const float max_channel = reduce_max(abs_rad);
++  if (!(max_channel > 0.0f) || !isfinite_safe(max_channel)) {
++    return 0.0f;
++  }
++  const float lum = linear_rgb_to_gray(kg, abs_rad);
++  /* Guarantee p_hat(y) > 0 whenever any spectral channel is nonzero (strict RIS support). */
++  return max(lum, max_channel * 1e-6f);
++}
++
++ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
++                                                         IntegratorState state,
++                                                         ccl_private ShaderData *sd,
++                                                         const ccl_private RNGState *rng_state,
++                                                         const int object_receiver,
++                                                         const uint bounce,
++                                                         const uint32_t path_flag,
++                                                         const int num_candidates,
++                                                         ccl_private LightSample *r_ls,
++                                                         ccl_private float *r_weight)
++{
++  AlbedoLightReservoir reservoir;
++  albedo_restir_reservoir_init(&reservoir);
++
++  const uint base_dim = rng_state->rng_offset + PRNG_LIGHT;
++
++  for (int i = 0; i < num_candidates; i++) {
++    const float3 rand_light = (i == 0) ?
++                                  path_state_rng_3D(kg, rng_state, PRNG_LIGHT) :
++                                  path_rng_3D(kg,
++                                              rng_state->rng_pixel,
++                                              rng_state->sample,
++                                              albedo_restir_candidate_dim(base_dim, i));
++
++    LightSample cand_ls ccl_optional_struct_init;
++    if (!light_sample_from_position(kg,
++                                    rand_light,
++                                    sd->time,
++                                    sd->P,
++                                    sd->N,
++                                    object_receiver,
++                                    sd->flag,
++                                    bounce,
++                                    path_flag,
++                                    &cand_ls))
++    {
++      reservoir.M += 1;
++      continue;
++    }
++
++    if (!(cand_ls.pdf > 0.0f) || !isfinite_safe(cand_ls.pdf)) {
++      reservoir.M += 1;
++      continue;
++    }
++
++    const bool is_transmission = dot(cand_ls.D, sd->N) < 0.0f;
++
++    if (cand_ls.prim != PRIM_NONE && cand_ls.prim == sd->prim && cand_ls.object == sd->object) {
++      if (dot(cand_ls.D, is_transmission ? -sd->Ng : sd->Ng) > 0.0f) {
++        reservoir.M += 1;
++        continue;
++      }
++    }
++
++#ifdef __MNEE__
++    if (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) {
++      if (is_transmission && (sd->object_flag & SD_OBJECT_CAUSTICS_CASTER) &&
++          cand_ls.type != LIGHT_TRIANGLE && kernel_data_fetch(lights, cand_ls.prim).use_caustics)
++      {
++        reservoir.M += 1;
++        continue;
++      }
++    }
++#endif
++
++    Spectrum light_shader_eval ccl_optional_struct_init;
++    const bool is_constant_light_shader = light_sample_shader_eval_nee_constant(
++        kg, cand_ls.shader, cand_ls.prim, cand_ls.type != LIGHT_TRIANGLE, light_shader_eval);
++
++    /* For non-constant environment maps with an importance map, recover the map's luminance
++     * estimate from the background PDF so environment peaks compare against analytic/mesh lights
++     * in consistent physical units instead of inverting the importance map. */
++    if (!is_constant_light_shader && cand_ls.type == LIGHT_BACKGROUND &&
++        kernel_data.background.map_weight > 0.0f && kernel_data.background.map_res_y > 0 &&
++        cand_ls.pdf_selection > 0.0f)
++    {
++      const float cdf_total =
++          kernel_data_fetch(light_background_marginal_cdf, kernel_data.background.map_res_y).x;
++      if (cdf_total > 0.0f) {
++        const float bg_pdf = cand_ls.pdf / cand_ls.pdf_selection;
++        const float bg_rad_est = bg_pdf * (2.0f * M_PI_F * M_PI_F * cdf_total);
++        if (bg_rad_est > 0.0f && isfinite_safe(bg_rad_est)) {
++          light_shader_eval *= bg_rad_est;
++        }
++      }
++    }
++
++    BsdfEval cand_bsdf_eval ccl_optional_struct_init;
++    float cand_avg_roughness_squared = 0.0f;
++    const float cand_bsdf_pdf = surface_shader_bsdf_eval(
++        kg, state, sd, cand_ls.D, &cand_bsdf_eval, cand_ls.shader, cand_avg_roughness_squared);
++
++    const float cand_mis_weight = light_sample_mis_weight_nee(kg, cand_ls.pdf, cand_bsdf_pdf);
++    const Spectrum unshadowed_radiance = light_shader_eval * cand_ls.eval_fac *
++                                         bsdf_eval_sum(&cand_bsdf_eval) * cand_mis_weight;
++
++    const float cand_target_pdf = albedo_restir_target_pdf(kg, unshadowed_radiance);
++    const float cand_weight = albedo_restir_candidate_weight(cand_target_pdf, cand_ls.pdf);
++
++    const float u = (cand_weight > 0.0f && reservoir.w_sum > 0.0f) ?
++                        path_rng_1D(kg,
++                                    rng_state->rng_pixel,
++                                    rng_state->sample,
++                                    albedo_restir_select_dim(base_dim, i)) :
++                        0.0f;
++
++    albedo_restir_reservoir_update(&reservoir, &cand_ls, cand_weight, cand_target_pdf, u);
++  }
++
++  const float ris_weight = albedo_restir_reservoir_weight(&reservoir);
++  if (!(ris_weight > 0.0f)) {
++    return false;
++  }
++
++  *r_ls = reservoir.ls;
++  *r_weight = ris_weight;
++  return true;
++}
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index f5bc6391b570..564961722b6d 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -2,6 +2,8 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdlib>
++
+ #include "device/device.h"
+ 
+ #include "scene/background.h"
+@@ -26,6 +28,29 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++/* Parse opt-in direct-light RIS candidate count from CYCLES_ALBEDO_RESTIR_DI.
++ * Unset or <= 0 disables RIS (0); 1 selects the default M = 8; values >= 2 are clamped to [2, 32].
++ */
++static int albedo_restir_di_candidates_from_env()
++{
++  const char *env = std::getenv("CYCLES_ALBEDO_RESTIR_DI");
++  if (!env || env[0] == '\0') {
++    return 0;
++  }
++  char *end = nullptr;
++  const long value = std::strtol(env, &end, 10);
++  if (end == env || *end != '\0' || value <= 0) {
++    return 0;
++  }
++  if (value == 1) {
++    return 8;
++  }
++  if (value >= 32) {
++    return 32;
++  }
++  return static_cast<int>(value);
++}
++
+ /* Halton sequence generator using only integer numbers.
+  * See https://doi.org/10.1016/0010-4655(91)90064-R for details. */
+ static float halton(int &a, int &b, int base)
+@@ -387,6 +412,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+   }
+ 
+   kintegrator->has_shadow_catcher = scene->has_shadow_catcher();
++  kintegrator->albedo_restir_candidates = albedo_restir_di_candidates_from_env();
+ 
+   if (use_pixel_jitter) {
+     if (use_custom_pixel_jitter_sample) {
