@@ -46,6 +46,8 @@ pub const METHOD_MEMORY_EVICT: &str = "memory.evict";
 pub const DEFAULT_SESSION: &str = "default";
 /// Default collaborative lease TTL in seconds.
 pub const DEFAULT_LEASE_TTL_SECS: f64 = 60.0;
+/// Default ASTC block footprint for `scene.compress` KTX2 sidecar generation.
+pub const DEFAULT_ASTC_BLOCK_SIZE: &str = "4x4";
 
 /// Memory pressure tier determined by the arbiter watermarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +58,14 @@ pub enum MemoryPressure {
     HardExceeded,
 }
 
-/// Real-time physical memory telemetry for the daemon and supervised worker.
+/// Real-time physical memory telemetry for the daemon, supervised worker, and active child helpers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryStatus {
     pub daemon_phys_footprint_bytes: u64,
     pub worker_phys_footprint_bytes: u64,
+    /// Sum of physical footprints of active child helper processes (e.g. `albedo-metalfx serve`).
+    #[serde(default)]
+    pub helper_phys_footprint_bytes: u64,
     pub total_phys_footprint_bytes: u64,
     pub system_total_ram_bytes: u64,
     pub usage_pct: f64,
@@ -80,6 +85,14 @@ pub struct LatencyStats {
     pub max_ms: f64,
 }
 
+/// Per-RPC timing breakdown from enqueue to completion in milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RpcTimingTelemetry {
+    pub queue_wait_ms: f64,
+    pub exec_ms: f64,
+    pub total_ms: f64,
+}
+
 /// Combined status snapshot returned by `arbiter.status` / `albedo.status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterStatus {
@@ -95,7 +108,41 @@ pub struct ArbiterStatus {
     pub evictions_triggered: u64,
     pub active_sessions: Vec<String>,
     pub memory: MemoryStatus,
+    /// End-to-end (`enqueued_at -> completed_at`) latency percentiles.
     pub latency: LatencyStats,
+    /// Rolling p95 queue wait delay (`enqueued_at -> dequeued_at`) in milliseconds.
+    #[serde(default)]
+    pub queue_wait_p95_ms: f64,
+    /// Most recently completed RPC's queue wait delay in milliseconds.
+    #[serde(default)]
+    pub queue_wait_ms: f64,
+    /// Most recently completed RPC's worker execution duration in milliseconds.
+    #[serde(default)]
+    pub exec_ms: f64,
+    /// Most recently completed RPC's end-to-end total duration in milliseconds.
+    #[serde(default)]
+    pub total_ms: f64,
+    /// Rolling queue wait latency distribution (`enqueued_at -> dequeued_at`).
+    #[serde(default)]
+    pub queue_wait_latency: LatencyStats,
+    /// Rolling worker execution latency distribution (`dequeued_at -> completed_at`).
+    #[serde(default)]
+    pub exec_latency: LatencyStats,
+    /// Total read-only arbiter cache hits (`scene.skeleton` / `scene.inspect`) that bypassed Blender.
+    #[serde(default)]
+    pub read_cache_hits: u64,
+    /// Total RPC requests enqueued through the fair per-session scheduler.
+    #[serde(default)]
+    pub scheduler_fair_enqueued: u64,
+    /// Total superseded `render.lookdev` preview requests coalesced before dispatch.
+    #[serde(default)]
+    pub coalesced_requests: u64,
+    /// Current number of requests waiting in the fair scheduler queues.
+    #[serde(default)]
+    pub queued_requests: usize,
+    /// Total times an interruptible `render.sequence` yielded between frame chunks for another session.
+    #[serde(default)]
+    pub interrupted_sequences: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_health: Option<Value>,
     pub store_commits: usize,
@@ -252,6 +299,12 @@ pub struct RenderParams {
     pub curve_shape: Option<String>,
     #[serde(default)]
     pub shm_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_metalfx: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_direct: Option<bool>,
 }
 
 /// Parameters for `render_roi`.
@@ -301,6 +354,12 @@ pub struct RenderTurboParams {
     pub session_history: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_metalfx: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_direct: Option<bool>,
 }
 
 /// Parameters for `render.sequence` (multi-frame temporal MetalFX orbit sequence).
@@ -331,6 +390,8 @@ pub struct RenderSequenceParams {
     pub color_pipeline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_frames: Option<u32>,
 }
 
 /// Parameters for `render.lookdev` (fast EEVEE Next Metal lookdev frame or multi-angle turntable).
@@ -382,6 +443,20 @@ pub struct SceneCompressParams {
     pub purge_orphans: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve_shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astc_sidecars: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astc_block_size: Option<String>,
+}
+
+impl SceneCompressParams {
+    /// Return the configured ASTC block size, defaulting to `"4x4"`.
+    pub fn resolved_astc_block_size(&self) -> &str {
+        self.astc_block_size
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_ASTC_BLOCK_SIZE)
+    }
 }
 
 /// Parameters for `solve.differentiable` (visual inverse rendering parameter solver).
@@ -405,6 +480,10 @@ pub struct SolveDifferentiableParams {
     pub camera: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prb_max_mem_mb: Option<u32>,
 }
 
 /// Parameters for `branch.snapshot`.
@@ -659,6 +738,9 @@ mod tests {
             color_pipeline: Some("fast_agx".into()),
             session_history: Some(true),
             reset_history: Some(false),
+            upscale_factor: Some(2.0),
+            inprocess_metalfx: Some(true),
+            shm_direct: Some(true),
         };
         let encoded = serde_json::to_string(&full).expect("serialize render turbo");
         let decoded: RenderTurboParams =
@@ -682,6 +764,7 @@ mod tests {
         assert!(!seq_min.shm_out);
         assert!(seq_min.frames.is_none());
         assert!(seq_min.color_pipeline.is_none());
+        assert!(seq_min.checkpoint_frames.is_none());
 
         let seq_full = RenderSequenceParams {
             session: "orbit".into(),
@@ -697,6 +780,7 @@ mod tests {
             shm_out: true,
             color_pipeline: Some("fast_agx".into()),
             curve_shape: Some("RIBBONS".into()),
+            checkpoint_frames: Some(1),
         };
         let seq_enc = serde_json::to_string(&seq_full).expect("serialize sequence");
         let seq_dec: RenderSequenceParams =
@@ -756,6 +840,9 @@ mod tests {
         assert!(comp_min.max_tex_res.is_none());
         assert!(comp_min.purge_orphans.is_none());
         assert!(comp_min.curve_shape.is_none());
+        assert!(comp_min.astc_sidecars.is_none());
+        assert!(comp_min.astc_block_size.is_none());
+        assert_eq!(comp_min.resolved_astc_block_size(), DEFAULT_ASTC_BLOCK_SIZE);
 
         let comp_full = SceneCompressParams {
             session: "heavy".into(),
@@ -764,6 +851,8 @@ mod tests {
             max_tex_res: Some(2048),
             purge_orphans: Some(true),
             curve_shape: Some("RIBBONS".into()),
+            astc_sidecars: Some(true),
+            astc_block_size: Some("4x4".into()),
         };
         let comp_enc = serde_json::to_string(&comp_full).expect("serialize compress");
         let comp_dec: SceneCompressParams =
@@ -780,6 +869,8 @@ mod tests {
         assert!(diff_min.parameters.is_array());
         assert!(diff_min.apply.is_none());
         assert!(diff_min.seed.is_none());
+        assert!(diff_min.backend.is_none());
+        assert!(diff_min.prb_max_mem_mb.is_none());
 
         let diff_full = SolveDifferentiableParams {
             session: "inv".into(),
@@ -795,6 +886,8 @@ mod tests {
             apply: Some(true),
             camera: Some("HeroCam".into()),
             seed: Some(42),
+            backend: Some("prb".into()),
+            prb_max_mem_mb: Some(256),
         };
         let diff_enc = serde_json::to_string(&diff_full).expect("serialize solve diff");
         let diff_dec: SolveDifferentiableParams =
@@ -807,9 +900,10 @@ mod tests {
         let status = MemoryStatus {
             daemon_phys_footprint_bytes: 10_000_000,
             worker_phys_footprint_bytes: 400_000_000,
-            total_phys_footprint_bytes: 410_000_000,
+            helper_phys_footprint_bytes: 25_000_000,
+            total_phys_footprint_bytes: 435_000_000,
             system_total_ram_bytes: 8_589_934_592,
-            usage_pct: 4.77,
+            usage_pct: 5.06,
             soft_watermark_pct: 55.0,
             hard_watermark_pct: 72.0,
             soft_limit_bytes: 4_724_464_025,
@@ -818,8 +912,92 @@ mod tests {
         };
         let val = serde_json::to_value(&status).expect("to_value");
         assert_eq!(val["pressure"], "normal");
+        assert_eq!(val["helper_phys_footprint_bytes"], 25_000_000);
         let back: MemoryStatus = serde_json::from_value(val).expect("from_value");
         assert_eq!(back, status);
+
+        // Legacy MemoryStatus JSON without helper_phys_footprint_bytes deserializes cleanly.
+        let legacy: MemoryStatus = serde_json::from_value(serde_json::json!({
+            "daemon_phys_footprint_bytes": 10_000_000,
+            "worker_phys_footprint_bytes": 400_000_000,
+            "total_phys_footprint_bytes": 410_000_000,
+            "system_total_ram_bytes": 8_589_934_592u64,
+            "usage_pct": 4.77,
+            "soft_watermark_pct": 55.0,
+            "hard_watermark_pct": 72.0,
+            "soft_limit_bytes": 4_724_464_025u64,
+            "hard_limit_bytes": 6_184_752_906u64,
+            "pressure": "normal"
+        }))
+        .expect("legacy memory status deserializes");
+        assert_eq!(legacy.helper_phys_footprint_bytes, 0);
+    }
+
+    #[test]
+    fn wave5_proto_extensions_backwards_compatible() {
+        // Legacy RenderParams without Wave 5 optional fields omits them on serialization.
+        let legacy_render: RenderParams =
+            serde_json::from_str(r#"{"output_path":"frame.png"}"#).expect("legacy render");
+        assert!(legacy_render.upscale_factor.is_none());
+        assert!(legacy_render.inprocess_metalfx.is_none());
+        assert!(legacy_render.shm_direct.is_none());
+        let legacy_render_val = serde_json::to_value(&legacy_render).expect("ser legacy render");
+        assert!(legacy_render_val.get("upscale_factor").is_none());
+        assert!(legacy_render_val.get("inprocess_metalfx").is_none());
+        assert!(legacy_render_val.get("shm_direct").is_none());
+
+        // Full Wave 5 RenderParams round-trip.
+        let full_render = RenderParams {
+            session: "tiger".into(),
+            camera: Some("MainCam".into()),
+            res: Some([1920, 1440]),
+            samples: Some(16),
+            output_path: "/tmp/tiger.png".into(),
+            engine: Some("CYCLES".into()),
+            curve_shape: Some("RIBBONS".into()),
+            shm_out: true,
+            upscale_factor: Some(2.0),
+            inprocess_metalfx: Some(true),
+            shm_direct: Some(true),
+        };
+        let encoded = serde_json::to_string(&full_render).expect("ser full render");
+        let decoded: RenderParams = serde_json::from_str(&encoded).expect("de full render");
+        assert_eq!(decoded, full_render);
+
+        // Legacy ArbiterStatus without Wave 5 telemetry fields deserializes with 0 defaults.
+        let legacy_status: ArbiterStatus = serde_json::from_value(serde_json::json!({
+            "ok": true,
+            "daemon_pid": 100,
+            "worker_pid": 101,
+            "worker_restarts": 0,
+            "socket_path": "/tmp/albedo.sock",
+            "uptime_secs": 12.5,
+            "total_requests": 10,
+            "active_requests": 0,
+            "rejected_memory_requests": 0,
+            "evictions_triggered": 0,
+            "active_sessions": ["default"],
+            "memory": {
+                "daemon_phys_footprint_bytes": 1024,
+                "worker_phys_footprint_bytes": 2048,
+                "total_phys_footprint_bytes": 3072,
+                "system_total_ram_bytes": 8_589_934_592u64,
+                "usage_pct": 0.01,
+                "soft_watermark_pct": 55.0,
+                "hard_watermark_pct": 72.0,
+                "soft_limit_bytes": 4_724_464_025u64,
+                "hard_limit_bytes": 6_184_752_906u64,
+                "pressure": "normal"
+            },
+            "latency": { "count": 10, "p50_ms": 1.0, "p95_ms": 2.0, "max_ms": 3.0 },
+            "store_commits": 1
+        }))
+        .expect("legacy arbiter status");
+        assert_eq!(legacy_status.queue_wait_p95_ms, 0.0);
+        assert_eq!(legacy_status.read_cache_hits, 0);
+        assert_eq!(legacy_status.scheduler_fair_enqueued, 0);
+        assert_eq!(legacy_status.coalesced_requests, 0);
+        assert_eq!(legacy_status.interrupted_sequences, 0);
     }
 
     #[test]

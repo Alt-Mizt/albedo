@@ -1,0 +1,2229 @@
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 45fab842..283c6410 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -420,14 +420,50 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+                              sample_offset,
+                              device_scene_->data.integrator.scrambling_distance);
+ 
+-  const bool nrc_active = (albedo_nrc_table_.data_size != 0);
+-  if (start_sample == 0 && nrc_active) {
++  const bool nrc_allocated = (albedo_nrc_table_.data_size != 0);
++  const char *nrc_force_env = getenv("CYCLES_ALBEDO_NRC_FORCE");
++  const bool nrc_force = (nrc_force_env != nullptr && nrc_force_env[0] != '\0' &&
++                          nrc_force_env[0] != '0');
++  /* Auto-disable NRC on low-spp renders (<= 16 samples) unless CYCLES_ALBEDO_NRC_FORCE=1 so
++   * low-spp renders never pay warmup or atomic contention overhead. */
++  const int end_sample = start_sample + samples_num;
++  const bool nrc_active = nrc_allocated && (nrc_force || end_sample > 16 || samples_num > 16);
++
++  auto set_nrc_bindings = [&](const bool enable_table, const bool enable_training) {
++    AlbedoNrcSlot *want_table = enable_table ? (AlbedoNrcSlot *)albedo_nrc_table_.device_pointer :
++                                               nullptr;
++    AlbedoNrcPathAnchor *want_path = (enable_table && enable_training) ?
++                                         (AlbedoNrcPathAnchor *)
++                                             albedo_nrc_path_state_.device_pointer :
++                                         nullptr;
++    AlbedoNrcPathAnchor *want_shadow = (enable_table && enable_training) ?
++                                           (AlbedoNrcPathAnchor *)
++                                               albedo_nrc_shadow_state_.device_pointer :
++                                           nullptr;
++    if (integrator_state_gpu_.albedo_nrc_table != want_table ||
++        integrator_state_gpu_.albedo_nrc_path_state != want_path ||
++        integrator_state_gpu_.albedo_nrc_shadow_state != want_shadow)
++    {
++      queue_->synchronize();
++      integrator_state_gpu_.albedo_nrc_table = want_table;
++      integrator_state_gpu_.albedo_nrc_path_state = want_path;
++      integrator_state_gpu_.albedo_nrc_shadow_state = want_shadow;
++      device_->const_copy_to(
++          "integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
++    }
++  };
++
++  /* Track whether the NRC cache is cold (start of a new render or first batch activating NRC). */
++  const bool nrc_needs_warmup = nrc_active &&
++                                (start_sample == 0 ||
++                                 integrator_state_gpu_.albedo_nrc_table == nullptr);
++  if (nrc_allocated && (start_sample == 0 || nrc_needs_warmup)) {
+     queue_->zero_to_device(albedo_nrc_table_);
+   }
+ 
+-  /* When NRC is active on a single-shot multi-sample render, warm up 4 samples first,
+-   * drain all main and shadow paths, and coherently publish before the remaining samples. */
+-  const int nrc_warmup = (nrc_active && start_sample == 0 && samples_num > 4) ? 4 : 0;
++  /* Use a clean 2-sample warmup boundary only when warming up a cold cache with > 2 samples,
++   * then run the remaining batch in query-only mode (0% training atomics, 0 final publish). */
++  const int nrc_warmup = (nrc_needs_warmup && samples_num > 2) ? 2 : 0;
+   const int batch_starts[2] = {start_sample, start_sample + nrc_warmup};
+   const int batch_counts[2] = {(nrc_warmup > 0) ? nrc_warmup : samples_num,
+                                samples_num - nrc_warmup};
+@@ -437,6 +473,13 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+   uint64_t num_busy_accum = 0;
+ 
+   for (int batch = 0; batch < num_batches; ++batch) {
++    /* Only enable training during a cold warmup batch; subsequent / final batches run
++     * query-only so the cache is never trained right before being discarded. */
++    const bool batch_train = nrc_needs_warmup && (batch == 0);
++    if (nrc_allocated) {
++      set_nrc_bindings(nrc_active, batch_train);
++    }
++
+     if (nrc_warmup > 0) {
+       work_tile_scheduler_.reset(effective_buffer_params_,
+                                  batch_starts[batch],
+@@ -445,7 +488,32 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+                                  device_scene_->data.integrator.scrambling_distance);
+     }
+ 
+-    enqueue_reset();
++    if (batch == 0) {
++      enqueue_reset();
++    }
++    else {
++      /* Batch 0 fully drained (all main and shadow queued_kernel == 0); avoid redundant
++       * 4M-thread integrator_reset and just clear queue/sort counters. */
++      queue_->zero_to_device(integrator_queue_counter_);
++      if (integrator_shader_sort_counter_.size() != 0) {
++        queue_->zero_to_device(integrator_shader_sort_counter_);
++      }
++      if ((device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) &&
++          integrator_shader_raytrace_sort_counter_.size() != 0)
++      {
++        queue_->zero_to_device(integrator_shader_raytrace_sort_counter_);
++      }
++      if (integrator_queue_counter_.host_pointer) {
++        memset(integrator_queue_counter_.data(), 0, integrator_queue_counter_.memory_size());
++      }
++      if (integrator_next_shadow_path_index_.size() != 0 &&
++          integrator_next_shadow_path_index_.data()[0] != 0)
++      {
++        integrator_next_shadow_path_index_.data()[0] = 0;
++        queue_->copy_to_device(integrator_next_shadow_path_index_);
++      }
++      max_active_main_path_index_ = 0;
++    }
+ 
+     /* TODO: set a hard limit in case of undetected kernel failures? */
+     while (true) {
+@@ -485,15 +553,19 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+     if (is_cancel_requested()) {
+       if (nrc_active) {
+         /* Discard partially staged training sums from a cancelled wavefront batch. */
++        queue_->synchronize();
+         queue_->zero_to_device(albedo_nrc_table_);
++        set_nrc_bindings(false, false);
+       }
+       break;
+     }
+ 
+-    if (nrc_active) {
+-      /* All main and shadow paths for this batch have drained; publish coherent NRC slots. */
+-      const DeviceKernelArguments reset_args(&max_num_paths_);
+-      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, max_num_paths_, reset_args);
++    if (batch_train) {
++      /* All main and shadow paths for the warmup batch have drained; publish coherent NRC slots
++       * via lightweight publish-only pass (kAlbedoNrcTableSize threads, no full state reset). */
++      const int publish_arg = -int(kAlbedoNrcTableSize);
++      const DeviceKernelArguments publish_args(&publish_arg);
++      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RESET, int(kAlbedoNrcTableSize), publish_args);
+     }
+   }
+ 
+@@ -702,7 +774,24 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
+       break;
+     }
+ 
+-    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW:
++    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW: {
++      /* Pass render_buffer for fused unoccluded direct-light writeback on backends using
++       * kernel/device/gpu/kernel.h (Metal, CUDA, OneAPI, non-HIPRT HIP). */
++      const BVHLayoutMask layout = device_->get_bvh_layout_mask(
++          device_scene_->data.kernel_features);
++      if ((layout & (BVH_LAYOUT_HIPRT | BVH_LAYOUT_MULTI_HIPRT | BVH_LAYOUT_MULTI_HIPRT_EMBREE)) ==
++          0)
++      {
++        const DeviceKernelArguments args(
++            &d_path_index, &buffers_->buffer.device_pointer, &work_size);
++        queue_->enqueue(kernel, work_size, args);
++      }
++      else {
++        const DeviceKernelArguments args(&d_path_index, &work_size);
++        queue_->enqueue(kernel, work_size, args);
++      }
++      break;
++    }
+     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE:
+     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK:
+     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT:
+@@ -1076,6 +1165,34 @@ void PathTraceWorkGPU::enqueue_work_tiles(DeviceKernel kernel,
+   queue_->enqueue(kernel, max_tile_work_size * num_work_tiles, args);
+ 
+   max_active_main_path_index_ = path_index_offset + num_predicted_splits;
++
++  /* When launching INIT_FROM_CAMERA into an empty active queue without volumes, adaptive
++   * sampling, shadow catchers, PRB replay, or panorama/custom cameras, every initialized state
++   * 0..path_index_offset-1 deterministically transitions to INTERSECT_CLOSEST. Chain
++   * INTERSECT_CLOSEST in the same command buffer (with a tiny blit encoder transition to enforce
++   * strict GPU ordering across Metal concurrent compute encoders) to avoid a full CPU-GPU drain. */
++  const bool can_chain_intersect_closest =
++      (kernel == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA) && (num_active_paths == 0) &&
++      (num_predicted_splits == 0) && (path_index_offset > 0) &&
++      !device_scene_->data.cam.is_inside_volume && !device_scene_->data.integrator.use_volumes &&
++      (device_scene_->data.film.pass_adaptive_aux_buffer == PASS_UNUSED) &&
++      (device_scene_->data.cam.type == CAMERA_PERSPECTIVE ||
++       device_scene_->data.cam.type == CAMERA_ORTHOGRAPHIC)
++#ifdef WITH_ALBEDO_PRB
++      && (integrator_state_gpu_.albedo_prb == nullptr)
++#endif
++      ;
++
++  if (can_chain_intersect_closest) {
++    /* Force compute->blit->compute encoder boundary on Metal without stalling the CPU. */
++    queue_->zero_to_device(num_queued_paths_);
++    device_ptr null_path_index = 0;
++    int intersect_work_size = path_index_offset;
++    const DeviceKernelArguments intersect_args(
++        &null_path_index, &d_render_buffer, &intersect_work_size);
++    queue_->enqueue(
++        DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST, intersect_work_size, intersect_args);
++  }
+ }
+ 
+ int PathTraceWorkGPU::num_active_main_paths_paths()
+diff --git a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+index 2814e921..06c8310a 100644
+--- a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
++++ b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+@@ -72,25 +72,38 @@ ccl_device_inline float logistic_cdf(const float x, const float s)
+   return 1.0f / (1.0f + expf(arg));
+ }
+ 
++/* Abramowitz & Stegun (9.8.1 & 9.8.2) minimax polynomials for I0(x), < 4e-8 relative error
++ * across [0, 12] with zero 64-bit integer arithmetic and zero loop branches. */
++ccl_device_inline float bessel_I0_poly_lo(const float ax)
++{
++  const float u = ax * (1.0f / 3.75f);
++  const float t = u * u;
++  return 1.0f +
++         t * (3.5156229f +
++              t * (3.0899424f +
++                   t * (1.2067492f + t * (0.2659732f + t * (0.0360768f + t * 0.0045813f)))));
++}
++
++ccl_device_inline float bessel_I0_poly_hi(const float t)
++{
++  return 0.39894228f +
++         t * (0.01328592f +
++              t * (0.00225319f +
++                   t * (-0.00157565f +
++                        t * (0.00916281f +
++                             t * (-0.02057706f +
++                                  t * (0.02635537f + t * (-0.01647633f + t * 0.00392377f)))))));
++}
++
+ /* Numerical approximation to the Bessel function of the first kind. */
+ ccl_device_inline float bessel_I0(float x)
+ {
+-  x = sqr(x);
+-  float val = 1.0f + 0.25f * x;
+-  float pow_x_2i = sqr(x);
+-  uint64_t i_fac_2 = 1;
+-  int pow_4_i = 16;
+-  for (int i = 2; i < 10; i++) {
+-    i_fac_2 *= i * i;
+-    const float newval = val + pow_x_2i / (pow_4_i * i_fac_2);
+-    if (val == newval) {
+-      return val;
+-    }
+-    val = newval;
+-    pow_x_2i *= x;
+-    pow_4_i *= 4;
++  const float ax = fabsf(x);
++  if (ax <= 3.75f) {
++    return bessel_I0_poly_lo(ax);
+   }
+-  return val;
++  const float t = 3.75f / ax;
++  return (expf(ax) / sqrtf(ax)) * bessel_I0_poly_hi(t);
+ }
+ 
+ /* Logarithm of the Bessel function of the first kind. */
+@@ -101,7 +114,22 @@ ccl_device_inline float log_bessel_I0(const float x)
+      * This is only used with positive cosines. */
+     return x + 0.5f * (1.f / (8.0f * x) - M_LN_2PI_F - logf(x));
+   }
+-  return logf(bessel_I0(x));
++  const float ax = fabsf(x);
++  if (ax <= 3.75f) {
++    return logf(bessel_I0_poly_lo(ax));
++  }
++  const float t = 3.75f / ax;
++  return ax - 0.5f * logf(ax) + logf(bessel_I0_poly_hi(t));
++}
++
++/* Logistic distribution limited to the interval [-pi, pi], using precomputed
++ * inv_s = 1 / s and inv_scaling_fac = safe_divide(1, 1 - 2 * logistic_cdf(-pi, s)). */
++ccl_device_inline float trimmed_logistic_precomputed(const float x,
++                                                     const float inv_s,
++                                                     const float inv_scaling_fac)
++{
++  const float v = expf(-fabsf(x) * inv_s);
++  return (v * inv_s * inv_scaling_fac) / sqr(1.0f + v);
+ }
+ 
+ /* Logistic distribution limited to the interval [-pi, pi]. */
+@@ -115,14 +143,33 @@ ccl_device_inline float trimmed_logistic(const float x, const float s)
+   return safe_divide(val, scaling_fac);
+ }
+ 
+-/* Sampling function for the trimmed logistic function. */
+-ccl_device_inline float sample_trimmed_logistic(const float u, const float s)
++/* Sampling function for the trimmed logistic function using precomputed cdf(-pi, s). */
++ccl_device_inline float sample_trimmed_logistic_cdf(const float u,
++                                                    const float s,
++                                                    const float cdf_minuspi)
+ {
+-  const float cdf_minuspi = logistic_cdf(-M_PI_F, s);
+   const float x = -s * logf(1.0f / (u * (1.0f - 2.0f * cdf_minuspi) + cdf_minuspi) - 1.0f);
+   return clamp(x, -M_PI_F, M_PI_F);
+ }
+ 
++/* Sampling function for the trimmed logistic function. */
++ccl_device_inline float sample_trimmed_logistic(const float u, const float s)
++{
++  return sample_trimmed_logistic_cdf(u, s, logistic_cdf(-M_PI_F, s));
++}
++
++/* Azimuthal scattering function Np using hoisted logistic normalization. */
++ccl_device_inline float azimuthal_scattering_precomputed(const float phi,
++                                                         const int p,
++                                                         const float inv_s,
++                                                         const float inv_scaling_fac,
++                                                         const float gamma_o,
++                                                         const float gamma_t)
++{
++  const float phi_o = wrap_angle(phi - delta_phi(p, gamma_o, gamma_t));
++  return trimmed_logistic_precomputed(phi_o, inv_s, inv_scaling_fac);
++}
++
+ /* Azimuthal scattering function Np. */
+ ccl_device_inline float azimuthal_scattering(
+     float phi, const int p, const float s, float gamma_o, const float gamma_t)
+@@ -302,31 +349,32 @@ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+   float angles[6];
+   hair_alpha_angles(sin_theta_o, cos_theta_o, bsdf->alpha, angles);
+ 
++  const float inv_s = 1.0f / bsdf->s;
++  const float inv_scaling_fac = safe_divide(1.0f, 1.0f - 2.0f * logistic_cdf(-M_PI_F, bsdf->s));
++  const float v_lobes[3] = {bsdf->m0_roughness, 0.25f * bsdf->v, 4.0f * bsdf->v};
++
+   Spectrum F = zero_spectrum();
+   float F_energy = 0.0f;
+ 
+   /* Primary specular (R), Transmission (TT) and Secondary Specular (TRT). */
+   for (int i = 0; i < 3; i++) {
+-    const float Mp = longitudinal_scattering(sin_theta_i,
+-                                             cos_theta_i,
+-                                             angles[2 * i],
+-                                             angles[2 * i + 1],
+-                                             (i == 0) ? bsdf->m0_roughness :
+-                                             (i == 1) ? 0.25f * bsdf->v :
+-                                                        4.0f * bsdf->v);
+-    const float Np = azimuthal_scattering(phi, i, bsdf->s, gamma_o, gamma_t);
+-    F += Ap[i] * Mp * Np;
+-    F_energy += Ap_energy[i] * Mp * Np;
++    const float Mp = longitudinal_scattering(
++        sin_theta_i, cos_theta_i, angles[2 * i], angles[2 * i + 1], v_lobes[i]);
++    const float Np = azimuthal_scattering_precomputed(
++        phi, i, inv_s, inv_scaling_fac, gamma_o, gamma_t);
++    const float w = Mp * Np;
++    F += Ap[i] * w;
++    F_energy += Ap_energy[i] * w;
+     kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+   }
+ 
+   /* Residual component (TRRT+). */
+   {
+     const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, 4.0f * bsdf->v);
+-    const float Np = M_1_2PI_F;
+-    F += Ap[3] * Mp * Np;
+-    F_energy += Ap_energy[3] * Mp * Np;
++        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v_lobes[2]);
++    const float w = Mp * M_1_2PI_F;
++    F += Ap[3] * w;
++    F_energy += Ap_energy[3] * w;
+     kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+   }
+ 
+@@ -405,40 +453,44 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
+                             sin_from_cos(fac) * cosf(M_2PI_F * rand.y) * cos_theta_o_tilted;
+   const float cos_theta_i = cos_from_sin(sin_theta_i);
+ 
++  const float cdf_minuspi = logistic_cdf(-M_PI_F, bsdf->s);
++  const float inv_s = 1.0f / bsdf->s;
++  const float inv_scaling_fac = safe_divide(1.0f, 1.0f - 2.0f * cdf_minuspi);
++
+   float phi;
+   if (p < 3) {
+-    phi = delta_phi(p, gamma_o, gamma_t) + sample_trimmed_logistic(rand.x, bsdf->s);
++    phi = delta_phi(p, gamma_o, gamma_t) +
++          sample_trimmed_logistic_cdf(rand.x, bsdf->s, cdf_minuspi);
+   }
+   else {
+     phi = M_2PI_F * rand.x;
+   }
+   const float phi_i = phi_o + phi;
+ 
++  const float v_lobes[3] = {bsdf->m0_roughness, 0.25f * bsdf->v, 4.0f * bsdf->v};
++
+   Spectrum F = zero_spectrum();
+   float F_energy = 0.0f;
+ 
+   /* Primary specular (R), Transmission (TT) and Secondary Specular (TRT). */
+   for (int i = 0; i < 3; i++) {
+-    const float Mp = longitudinal_scattering(sin_theta_i,
+-                                             cos_theta_i,
+-                                             angles[2 * i],
+-                                             angles[2 * i + 1],
+-                                             (i == 0) ? bsdf->m0_roughness :
+-                                             (i == 1) ? 0.25f * bsdf->v :
+-                                                        4.0f * bsdf->v);
+-    const float Np = azimuthal_scattering(phi, i, bsdf->s, gamma_o, gamma_t);
+-    F += Ap[i] * Mp * Np;
+-    F_energy += Ap_energy[i] * Mp * Np;
++    const float Mp = longitudinal_scattering(
++        sin_theta_i, cos_theta_i, angles[2 * i], angles[2 * i + 1], v_lobes[i]);
++    const float Np = azimuthal_scattering_precomputed(
++        phi, i, inv_s, inv_scaling_fac, gamma_o, gamma_t);
++    const float w = Mp * Np;
++    F += Ap[i] * w;
++    F_energy += Ap_energy[i] * w;
+     kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+   }
+ 
+   /* Residual component (TRRT+). */
+   {
+     const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, 4.0f * bsdf->v);
+-    const float Np = M_1_2PI_F;
+-    F += Ap[3] * Mp * Np;
+-    F_energy += Ap_energy[3] * Mp * Np;
++        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v_lobes[2]);
++    const float w = Mp * M_1_2PI_F;
++    F += Ap[3] * w;
++    F_energy += Ap_energy[3] * w;
+     kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+   }
+ 
+diff --git a/intern/cycles/kernel/device/gpu/kernel.h b/intern/cycles/kernel/device/gpu/kernel.h
+index 9200bdc9..aa567ee4 100644
+--- a/intern/cycles/kernel/device/gpu/kernel.h
++++ b/intern/cycles/kernel/device/gpu/kernel.h
+@@ -63,10 +63,19 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+ {
+   const int state = ccl_gpu_global_id_x();
+ 
++  if (num_states < 0) {
++    /* Publish-only NRC mode: launch with work_size = kAlbedoNrcTableSize and
++     * num_states = -int(kAlbedoNrcTableSize) without touching path/shadow states. */
++    const int table_size = -num_states;
++    if (state < table_size) {
++      ccl_gpu_kernel_call(albedo_nrc_publish_slots(nullptr, state, table_size));
++    }
++    return;
++  }
++
+   if (state < num_states) {
+     INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+     INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+-    ccl_gpu_kernel_call(albedo_nrc_publish_slots(nullptr, state, num_states));
+   }
+ }
+ ccl_gpu_kernel_postfix
+@@ -175,13 +184,14 @@ ccl_gpu_kernel_postfix
+ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+     ccl_gpu_kernel_signature(integrator_intersect_shadow,
+                              const ccl_global int *path_index_array,
++                             ccl_global float *render_buffer,
+                              const int work_size)
+ {
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+-    ccl_gpu_kernel_call(integrator_intersect_shadow(nullptr, state));
++    ccl_gpu_kernel_call(integrator_intersect_shadow(nullptr, state, render_buffer));
+   }
+ }
+ ccl_gpu_kernel_postfix
+diff --git a/intern/cycles/kernel/device/metal/bvh.h b/intern/cycles/kernel/device/metal/bvh.h
+index 2cea9f49..dfac3120 100644
+--- a/intern/cycles/kernel/device/metal/bvh.h
++++ b/intern/cycles/kernel/device/metal/bvh.h
+@@ -100,69 +100,6 @@ ccl_device_forceinline bool curve_ribbon_accept(KernelGlobals kg,
+   const float avoidance_factor = 2.0f;
+   return t * len(ray_D) > avoidance_factor * r;
+ }
+-
+-ccl_device_forceinline float curve_ribbon_v(KernelGlobals kg,
+-                                            const float u,
+-                                            float t,
+-                                            const ccl_private Ray *ray,
+-                                            const int object,
+-                                            const int prim,
+-                                            const int type)
+-{
+-#  if defined(__METALRT_MOTION__)
+-  float time = ray->time;
+-#  else
+-  float time = 0.0f;
+-#  endif
+-
+-  const bool is_motion = (type & PRIMITIVE_MOTION);
+-
+-  KernelCurve kcurve = kernel_data_fetch(curves, prim);
+-
+-  int k0 = kcurve.first_key + PRIMITIVE_UNPACK_SEGMENT(type);
+-  int k1 = k0 + 1;
+-  int ka = max(k0 - 1, kcurve.first_key);
+-  int kb = min(k1 + 1, kcurve.first_key + kcurve.num_keys - 1);
+-
+-  float4 curve[4];
+-  if (!is_motion) {
+-    const int position_offset = kernel_data_fetch(objects, object).position_offset;
+-    /* Clamping duplicates the first and last keys, including both on a single segment. */
+-    curve[1] = kernel_data_fetch(curve_keys, position_offset + k0);
+-    curve[2] = kernel_data_fetch(curve_keys, position_offset + k1);
+-    curve[0] = (ka == k0) ? curve[1] : kernel_data_fetch(curve_keys, position_offset + ka);
+-    curve[3] = (kb == k1) ? curve[2] : kernel_data_fetch(curve_keys, position_offset + kb);
+-  }
+-  else {
+-    motion_curve_keys(kg, object, time, ka, k0, k1, kb, curve);
+-  }
+-
+-  float3 ray_P = ray->P;
+-  float3 ray_D = ray->D;
+-  if (!(kernel_data_fetch(object_flag, object) & SD_OBJECT_TRANSFORM_APPLIED)) {
+-    float3 idir;
+-#  if defined(__METALRT_MOTION__)
+-    bvh_instance_motion_push(nullptr, object, ray, &ray_P, &ray_D, &idir);
+-#  else
+-    bvh_instance_push(nullptr, object, ray, &ray_P, &ray_D, &idir);
+-#  endif
+-  }
+-
+-  const float4 P_curve4 = metal::catmull_rom(u, curve[0], curve[1], curve[2], curve[3]);
+-  const float r_curve = P_curve4.w;
+-
+-  float3 P = ray_P + ray_D * t;
+-  const float3 P_curve = make_float3(P_curve4);
+-
+-  const float4 dPdu4 = metal::catmull_rom_derivative(u, curve[0], curve[1], curve[2], curve[3]);
+-  const float3 dPdu = make_float3(dPdu4);
+-
+-  const float3 tangent = normalize(dPdu);
+-  const float3 bitangent = normalize(cross(tangent, -ray_D));
+-
+-  float v = dot(P - P_curve, bitangent) / r_curve;
+-  return clamp(v, -1.0, 1.0f);
+-}
+ #endif /* __HAIR__ */
+ 
+ /* Scene intersection. */
+@@ -228,19 +165,9 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
+     isect->prim = segment.prim;
+     isect->type = segment.type;
+     isect->u = intersection.curve_parameter;
+-
+-    if ((segment.type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
+-      isect->v = curve_ribbon_v(kg,
+-                                intersection.curve_parameter,
+-                                intersection.distance,
+-                                ray,
+-                                intersection.instance_id,
+-                                segment.prim,
+-                                segment.type);
+-    }
+-    else {
+-      isect->v = 0.0f;
+-    }
++    /* Ribbon v is deferred to curve_shader_setup() where curve_keys, local P, tangent and
++     * bitangent are already in registers. */
++    isect->v = 0.0f;
+   }
+ #endif /* __HAIR__ */
+ #ifdef __POINTCLOUD__
+diff --git a/intern/cycles/kernel/device/metal/kernel.metal b/intern/cycles/kernel/device/metal/kernel.metal
+index 65207fd5..42e27a88 100644
+--- a/intern/cycles/kernel/device/metal/kernel.metal
++++ b/intern/cycles/kernel/device/metal/kernel.metal
+@@ -173,6 +173,14 @@ inline bool metalrt_curve_skip_end_cap(const int type, const float u)
+   return ((u == 0.0f || u == 1.0f) && (type & PRIMITIVE_CURVE) != PRIMITIVE_CURVE_THICK_LINEAR);
+ }
+ 
++inline bool metalrt_curve_ribbon_distance_safe(constant KernelParamsMetal &launch_params_metal,
++                                               const float t,
++                                               const float3 ray_D)
++{
++  const float skip_dist_sq = kernel_data.curve_ribbon_skip_dist_sq;
++  return (skip_dist_sq >= 0.0f) && (t * t * dot(ray_D, ray_D) > skip_dist_sq);
++}
++
+ inline Intersection get_intersection(constant KernelParamsMetal &launch_params_metal,
+                                      const float t,
+                                      const float2 uv,
+@@ -213,35 +221,86 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
+                             const ccl_private Ray *ray = nullptr)
+ {
+ #  if defined(__TRANSPARENT_SHADOWS__)
+-  MetalKernelContext context(launch_params_metal);
++#    if defined(__VISIBILITY_FLAG__)
++  if ((kernel_data_fetch(objects, object).visibility & payload.base.ray_visibility) == 0) {
++    return true;
++  }
++#    endif
+ 
++  MetalKernelContext context(launch_params_metal);
+   KernelGlobals kg = nullptr;
+ 
+-  const Intersection isect = get_intersection(launch_params_metal, t, uv, object, prim);
++#    if defined(__SHADOW_LINKING__)
++  if (context.intersection_skip_shadow_link(kg, payload.base.ray_self, object)) {
++    return true;
++  }
++#    endif
++
++  const bool is_opaque_object = (kernel_data_fetch(object_flag, object) &
++                                 SD_OBJECT_HAS_TRANSPARENT_SHADOW) == 0;
+ 
+ #    ifdef __HAIR__
+   if constexpr (intersection_type == METALRT_HIT_CURVE) {
++    const bool distance_safe = metalrt_curve_ribbon_distance_safe(launch_params_metal, t, ray->D);
++    if (is_opaque_object && payload.base.ray_self.object != (int)object &&
++        payload.base.ray_self.light_object != (int)object && uv.x != 0.0f && uv.x != 1.0f &&
++        distance_safe)
++    {
++      payload.throughput = 0.0f;
++      return false;
++    }
++
++    const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
++    const int seg_type = segment.type;
++    const uint curve_prim = segment.prim;
++
++    if (context.intersection_skip_self_shadow(payload.base.ray_self, object, curve_prim)) {
++      return true;
++    }
++
+     /* Filter out curve end-caps. */
+-    if (metalrt_curve_skip_end_cap(isect.type, isect.u)) {
++    if (metalrt_curve_skip_end_cap(seg_type, uv.x)) {
+       return true;
+     }
+ 
+-    if ((isect.type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
+-      if (!context.curve_ribbon_accept(
+-              nullptr, isect.u, isect.t, ray, object, isect.prim, isect.type))
+-      {
++    if ((seg_type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON && !distance_safe) {
++      if (!context.curve_ribbon_accept(nullptr, uv.x, t, ray, object, curve_prim, seg_type)) {
+         return true;
+       }
+     }
++
++    if (is_opaque_object) {
++      payload.throughput = 0.0f;
++      return false;
++    }
++
++    Intersection isect;
++    isect.t = t;
++    isect.u = uv.x;
++    isect.v = uv.y;
++    isect.prim = curve_prim;
++    isect.object = object;
++    isect.type = seg_type;
++    return context.bvh_shadow_all_anyhit_filter<MetalKernelContext::ISECT_TEST_NONE,
++                                                PRIMITIVE_CURVE>(
++        kg, payload.state, payload, payload.base.ray_self, payload.base.ray_visibility, isect);
+   }
+ #    endif /* __HAIR__ */
+ 
+-  constexpr uint enabled_primitive_types = (intersection_type == METALRT_HIT_CURVE) ?
+-                                               PRIMITIVE_CURVE :
+-                                               (PRIMITIVE_ALL & ~PRIMITIVE_CURVE);
+-  return context
+-      .bvh_shadow_all_anyhit_filter<MetalKernelContext::ISECT_TEST_ALL, enabled_primitive_types>(
+-          kg, payload.state, payload, payload.base.ray_self, payload.base.ray_visibility, isect);
++  if (context.intersection_skip_self_shadow(payload.base.ray_self, object, prim)) {
++    return true;
++  }
++
++  if (is_opaque_object) {
++    payload.throughput = 0.0f;
++    return false;
++  }
++
++  const Intersection isect = get_intersection(launch_params_metal, t, uv, object, prim);
++  constexpr uint enabled_primitive_types = (PRIMITIVE_ALL & ~PRIMITIVE_CURVE);
++  return context.bvh_shadow_all_anyhit_filter<MetalKernelContext::ISECT_TEST_NONE,
++                                              enabled_primitive_types>(
++      kg, payload.state, payload, payload.base.ray_self, payload.base.ray_visibility, isect);
+ 
+ #  else  /* __TRANSPARENT_SHADOWS__ */
+   payload.throughput = 0.0f;
+@@ -317,10 +376,23 @@ inline TReturnType metalrt_visibility_test(
+ 
+ #  ifdef __HAIR__
+   if constexpr (intersection_type == METALRT_HIT_CURVE) {
++    const bool distance_safe = metalrt_curve_ribbon_distance_safe(launch_params_metal, t, ray->D);
++    if (payload.self_object != (int)object && u != 0.0f && u != 1.0f && distance_safe) {
++      result.accept = true;
++      result.continue_search = true;
++      return result;
++    }
++
+     const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
+     int type = segment.type;
+     prim = segment.prim;
+ 
++    if (payload.self_object == (int)object && payload.self_prim == (int)prim) {
++      result.accept = false;
++      result.continue_search = true;
++      return result;
++    }
++
+     /* Filter out curve end-caps. */
+     if (metalrt_curve_skip_end_cap(type, u)) {
+       result.accept = false;
+@@ -328,7 +400,7 @@ inline TReturnType metalrt_visibility_test(
+       return result;
+     }
+ 
+-    if ((type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
++    if ((type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON && !distance_safe) {
+       MetalKernelContext context(launch_params_metal);
+       if (!context.curve_ribbon_accept(nullptr, u, t, ray, object, prim, type)) {
+         result.accept = false;
+@@ -336,10 +408,14 @@ inline TReturnType metalrt_visibility_test(
+         return result;
+       }
+     }
++
++    result.accept = true;
++    result.continue_search = true;
++    return result;
+   }
+ #  endif
+ 
+-  if (payload.self_object == object && payload.self_prim == prim) {
++  if (payload.self_object == (int)object && payload.self_prim == (int)prim) {
+     result.accept = false;
+     result.continue_search = true;
+     return result;
+@@ -363,15 +439,42 @@ inline TReturnType metalrt_visibility_test_shadow(
+ 
+   if ((kernel_data_fetch(objects, object).visibility & payload.visibility) == 0) {
+     result.accept = false;
++    result.continue_search = true;
+     return result;
+   }
+ 
++  MetalKernelContext context(launch_params_metal);
++
++  /* Shadow ray early termination. */
++#  ifdef __SHADOW_LINKING__
++  if (context.intersection_skip_shadow_link(nullptr, payload.self, object)) {
++    result.accept = false;
++    result.continue_search = true;
++    return result;
++  }
++#  endif
++
+ #  ifdef __HAIR__
+   if constexpr (intersection_type == METALRT_HIT_CURVE) {
++    const bool distance_safe = metalrt_curve_ribbon_distance_safe(launch_params_metal, t, ray->D);
++    if (payload.self.object != (int)object && payload.self.light_object != (int)object &&
++        u != 0.0f && u != 1.0f && distance_safe)
++    {
++      result.accept = true;
++      result.continue_search = false;
++      return result;
++    }
++
+     const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
+     int type = segment.type;
+     prim = segment.prim;
+ 
++    if (context.intersection_skip_self_shadow(payload.self, object, prim)) {
++      result.accept = false;
++      result.continue_search = true;
++      return result;
++    }
++
+     /* Filter out curve end-caps. */
+     if (metalrt_curve_skip_end_cap(type, u)) {
+       result.accept = false;
+@@ -379,24 +482,16 @@ inline TReturnType metalrt_visibility_test_shadow(
+       return result;
+     }
+ 
+-    if ((type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
+-      MetalKernelContext context(launch_params_metal);
++    if ((type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON && !distance_safe) {
+       if (!context.curve_ribbon_accept(nullptr, u, t, ray, object, prim, type)) {
+         result.accept = false;
+         result.continue_search = true;
+         return result;
+       }
+     }
+-  }
+-#  endif
+ 
+-  MetalKernelContext context(launch_params_metal);
+-
+-  /* Shadow ray early termination. */
+-#  ifdef __SHADOW_LINKING__
+-  if (context.intersection_skip_shadow_link(nullptr, payload.self, object)) {
+-    result.accept = false;
+-    result.continue_search = true;
++    result.accept = true;
++    result.continue_search = false;
+     return result;
+   }
+ #  endif
+@@ -406,14 +501,9 @@ inline TReturnType metalrt_visibility_test_shadow(
+     result.continue_search = true;
+     return result;
+   }
+-  else {
+-    result.accept = true;
+-    result.continue_search = false;
+-    return result;
+-  }
+ 
+   result.accept = true;
+-  result.continue_search = true;
++  result.continue_search = false;
+   return result;
+ }
+ 
+diff --git a/intern/cycles/kernel/geom/curve_intersect.h b/intern/cycles/kernel/geom/curve_intersect.h
+index 264be685..da3e3644 100644
+--- a/intern/cycles/kernel/geom/curve_intersect.h
++++ b/intern/cycles/kernel/geom/curve_intersect.h
+@@ -888,10 +888,11 @@ ccl_device_inline void curve_shader_setup(KernelGlobals kg,
+ 
+   if (!(sd->type & PRIMITIVE_MOTION)) {
+     const int position_offset = kernel_data_fetch(objects, sd->object).position_offset;
+-    P_curve[0] = kernel_data_fetch(curve_keys, position_offset + ka);
++    /* Clamping duplicates the first and last keys, including both on a single segment. */
+     P_curve[1] = kernel_data_fetch(curve_keys, position_offset + k0);
+     P_curve[2] = kernel_data_fetch(curve_keys, position_offset + k1);
+-    P_curve[3] = kernel_data_fetch(curve_keys, position_offset + kb);
++    P_curve[0] = (ka == k0) ? P_curve[1] : kernel_data_fetch(curve_keys, position_offset + ka);
++    P_curve[3] = (kb == k1) ? P_curve[2] : kernel_data_fetch(curve_keys, position_offset + kb);
+   }
+   else {
+     motion_curve_keys(kg, sd->object, sd->time, ka, k0, k1, kb, P_curve);
+@@ -908,6 +909,15 @@ ccl_device_inline void curve_shader_setup(KernelGlobals kg,
+     /* Rounded smooth normals for ribbons, to approximate thick curve shape. */
+     const float3 tangent = normalize(dPdu);
+     const float3 bitangent = normalize(cross(tangent, -D));
++#  ifdef __KERNEL_METALRT__
++    /* Compute ribbon cross-section coordinate v here using already-loaded curve_keys,
++     * avoiding redundant curve_ribbon_v() loads in MetalRT scene_intersect(). */
++    const float4 P_curve4 = catmull_rom_basis_eval(P_curve, sd->u);
++    const float r_curve = P_curve4.w;
++    sd->v = (r_curve > 0.0f) ?
++                clamp(dot(P - make_float3(P_curve4), bitangent) / r_curve, -1.0f, 1.0f) :
++                0.0f;
++#  endif
+     const float sine = sd->v;
+     const float cosine = cos_from_sin(sine);
+ 
+diff --git a/intern/cycles/kernel/integrator/albedo_nrc.h b/intern/cycles/kernel/integrator/albedo_nrc.h
+index 8edaf580..f43ddcbc 100644
+--- a/intern/cycles/kernel/integrator/albedo_nrc.h
++++ b/intern/cycles/kernel/integrator/albedo_nrc.h
+@@ -137,30 +137,29 @@ CCL_NAMESPACE_BEGIN
+ #  define CYCLES_ALBEDO_NRC_TYPES_DEFINED
+ 
+ enum : uint32_t {
+-  kAlbedoNrcTableLog2 = 18u,
+-  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 262,144 slots * 40 B = 10 MiB */
++  kAlbedoNrcTableLog2 = 17u,
++  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 131,072 slots * 32 B = 4 MiB */
+   kAlbedoNrcTableMask = (kAlbedoNrcTableSize - 1u),
+   kAlbedoNrcProbeLen = 4u,
+-  kAlbedoNrcMinCount = 8u,
++  kAlbedoNrcMinCount = 4u,
+   kAlbedoNrcMaxCount = 256u,
+   kAlbedoNrcMinBounce = 2u,
+   kAlbedoNrcTrainMask = 15u,
++  kAlbedoNrcMissTrainMask = 3u,
+   kAlbedoNrcInvalidSlot = 0xFFFFFFFFu,
+ };
+ 
+ struct AlbedoNrcSlot {
+   uint32_t key_lo;
+   uint32_t key_hi;
+-  uint32_t count;       /* Published coherent count (read-only during wavefront queries). */
++  uint32_t pub_rg;      /* Published coherent fp16 mean (rad_r, rad_g). */
++  uint32_t pub_bc;      /* Published coherent fp16 mean rad_b (low 16) + uint16 count (high 16). */
+   uint32_t stage_count; /* Staged count incremented on training path termination. */
+-  float rad_r;          /* Published coherent RGB sums (read-only during wavefront queries). */
+-  float rad_g;
+-  float rad_b;
+   float stage_r;        /* Staged RGB sums accumulated by in-flight main & shadow training paths. */
+   float stage_g;
+   float stage_b;
+ };
+-static_assert(sizeof(AlbedoNrcSlot) == 40, "AlbedoNrcSlot must be 40 bytes (10 MiB table)");
++static_assert(sizeof(AlbedoNrcSlot) == 32, "AlbedoNrcSlot must be 32 bytes (4 MiB table)");
+ 
+ struct ccl_align(16) AlbedoNrcPathAnchor {
+   uint32_t slot_index;
+@@ -331,7 +330,96 @@ ccl_device_forceinline float albedo_nrc_atomic_load_f32(ccl_global float *ptr)
+ }
+ 
+ /* --------------------------------------------------------------------
+- * Spatial multi-resolution hash, 4x4 octahedral normal encoding, and key mixing.
++ * Portable non-negative fp16 packing for coherent published cache means.
++ */
++
++ccl_device_forceinline uint16_t albedo_nrc_f32_to_f16_bits(const float f)
++{
++  const float clamped = fminf(fmaxf(f, 0.0f), 65504.0f);
++#if defined(__KERNEL_METAL__)
++  return as_type<uint16_t>(half(clamped));
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return __half_as_ushort(__float2half(clamped));
++#elif defined(__KERNEL_ONEAPI__)
++  return sycl::bit_cast<uint16_t>(sycl::half(clamped));
++#else
++  union {
++    float f;
++    uint32_t u;
++  } v;
++  v.f = clamped;
++  const uint32_t abs_i = v.u & 0x7FFFFFFFu;
++  if (abs_i < 0x38800000u) {
++    /* Subnormal or zero (exp < -14). */
++    union {
++      float f;
++      uint32_t u;
++    } d;
++    d.f = clamped + 0.5f;
++    return uint16_t(d.u - 0x3F000000u);
++  }
++  const uint32_t mant_odd = (abs_i >> 13u) & 1u;
++  return uint16_t((abs_i + (0xFFFu - (112u << 23u)) + mant_odd) >> 13u);
++#endif
++}
++
++ccl_device_forceinline float albedo_nrc_f16_bits_to_f32(const uint16_t bits)
++{
++#if defined(__KERNEL_METAL__)
++  return float(as_type<half>(bits));
++#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
++  return __half2float(__ushort_as_half(bits));
++#elif defined(__KERNEL_ONEAPI__)
++  return float(sycl::bit_cast<sycl::half>(bits));
++#else
++  union {
++    uint32_t u;
++    float f;
++  } em, scale;
++  em.u = uint32_t(bits & 0x7FFFu) << 13u;
++  scale.u = 0x77800000u; /* 2^112 */
++  return em.f * scale.f;
++#endif
++}
++
++ccl_device_forceinline uint32_t albedo_nrc_pack_half2(const float a, const float b)
++{
++#if defined(__KERNEL_METAL__)
++  return as_type<uint32_t>(
++      half2(half(fminf(fmaxf(a, 0.0f), 65504.0f)), half(fminf(fmaxf(b, 0.0f), 65504.0f))));
++#else
++  return uint32_t(albedo_nrc_f32_to_f16_bits(a)) |
++         (uint32_t(albedo_nrc_f32_to_f16_bits(b)) << 16u);
++#endif
++}
++
++ccl_device_forceinline void albedo_nrc_unpack_half2(const uint32_t packed,
++                                                    ccl_private float *out_a,
++                                                    ccl_private float *out_b)
++{
++#if defined(__KERNEL_METAL__)
++  const float2 v = float2(as_type<half2>(packed));
++  *out_a = v.x;
++  *out_b = v.y;
++#else
++  *out_a = albedo_nrc_f16_bits_to_f32(uint16_t(packed & 0xFFFFu));
++  *out_b = albedo_nrc_f16_bits_to_f32(uint16_t(packed >> 16u));
++#endif
++}
++
++ccl_device_forceinline uint32_t albedo_nrc_pack_half_lo_u16_hi(const float b, const uint32_t cnt)
++{
++  const uint32_t clamped_cnt = (cnt <= 0xFFFFu) ? cnt : 0xFFFFu;
++  return uint32_t(albedo_nrc_f32_to_f16_bits(b)) | (clamped_cnt << 16u);
++}
++
++ccl_device_forceinline float albedo_nrc_unpack_half_lo(const uint32_t packed)
++{
++  return albedo_nrc_f16_bits_to_f32(uint16_t(packed & 0xFFFFu));
++}
++
++/* --------------------------------------------------------------------
++ * Spatial multi-resolution hash, directional encoding, and key mixing.
+  */
+ 
+ ccl_device_forceinline uint32_t albedo_nrc_mix32(uint32_t x)
+@@ -414,10 +502,40 @@ ccl_device_forceinline uint32_t albedo_nrc_encode_oct_normal_4x4(const float3 n)
+   return (by << 2u) | bx;
+ }
+ 
+-/* Quantize linear roughness in [0.18, 1.0] into 4 bins plus a curve/hair domain bit. */
++/* Quantize undirected hair fiber tangent (T and -T map identically) into coarse 2x2 oct bins
++ * (0..3) so ribbon curve hits do not fragment across view-dependent shading normals. */
++ccl_device_forceinline uint32_t albedo_nrc_encode_hair_tangent_2x2(const float3 t_in)
++{
++  const float ax = fabsf(t_in.x);
++  const float ay = fabsf(t_in.y);
++  const float az = fabsf(t_in.z);
++  const float l1 = ax + ay + az;
++  if (l1 < 1e-8f) {
++    return 0u;
++  }
++  const bool flip = (t_in.z < -1e-4f) ||
++                    (az <= 1e-4f && ((t_in.y < -1e-4f) || (ay <= 1e-4f && t_in.x < 0.0f)));
++  const float inv_l1 = (flip ? -1.0f : 1.0f) / l1;
++  float ox = t_in.x * inv_l1;
++  float oy = t_in.y * inv_l1;
++  if (fabsf(ox) < 1e-3f) {
++    ox = 0.0f;
++  }
++  if (fabsf(oy) < 1e-3f) {
++    oy = 0.0f;
++  }
++  const uint32_t bx = (ox >= 0.0f) ? 1u : 0u;
++  const uint32_t by = (oy >= 0.0f) ? 1u : 0u;
++  return (by << 1u) | bx;
++}
++
++/* Quantize linear roughness in [0.18, 1.0] into 4 surface bins or 2 hair bins plus hair bit. */
+ ccl_device_forceinline uint32_t albedo_nrc_roughness_bucket(const float min_roughness,
+                                                             const bool is_hair)
+ {
++  if (is_hair) {
++    return ((min_roughness >= 0.45f) ? 1u : 0u) | 4u;
++  }
+   uint32_t rbin;
+   if (min_roughness < 0.35f) {
+     rbin = 0u;
+@@ -431,11 +549,11 @@ ccl_device_forceinline uint32_t albedo_nrc_roughness_bucket(const float min_roug
+   else {
+     rbin = 3u;
+   }
+-  return rbin | (is_hair ? 4u : 0u);
++  return rbin;
+ }
+ 
+ ccl_device_forceinline uint64_t albedo_nrc_compute_hash(const float3 P,
+-                                                        const float3 N,
++                                                        const float3 dir,
+                                                         const float3 cam_P,
+                                                         const float min_roughness,
+                                                         const bool is_hair,
+@@ -450,9 +568,10 @@ ccl_device_forceinline uint64_t albedo_nrc_compute_hash(const float3 P,
+   const int cy = int(floorf(P.y * inv_cell));
+   const int cz = int(floorf(P.z * inv_cell));
+ 
+-  const uint32_t oct_bin = albedo_nrc_encode_oct_normal_4x4(N);
++  const uint32_t dir_bin = is_hair ? albedo_nrc_encode_hair_tangent_2x2(dir) :
++                                     albedo_nrc_encode_oct_normal_4x4(dir);
+   const uint32_t rbucket = albedo_nrc_roughness_bucket(min_roughness, is_hair);
+-  const uint64_t attr = uint64_t((level & 0xFu) | ((oct_bin & 0xFu) << 4u) |
++  const uint64_t attr = uint64_t((level & 0xFu) | ((dir_bin & 0xFu) << 4u) |
+                                  ((rbucket & 0x7u) << 8u));
+ 
+   uint64_t h = 0x9e3779b97f4a7c15ULL;
+@@ -485,27 +604,39 @@ ccl_device_forceinline void albedo_nrc_split_hash(const uint64_t h,
+  * Core Lock-Free Hash-Grid Query & Online Training Operations.
+  */
+ 
+-/* Query the spatial hash-grid radiance cache.
+- * Enforces the policy: never triggers for bounce < 2 or min_roughness < 0.18f.
+- * Returns true and writes cached radiance (rad / count) when a matching slot has count >= 8. */
+-ccl_device_inline bool albedo_nrc_query(ccl_global AlbedoNrcSlot *table,
+-                                        const float3 P,
+-                                        const float3 N,
+-                                        const float3 cam_P,
+-                                        const uint32_t bounce,
+-                                        const float min_roughness,
+-                                        const bool is_hair,
+-                                        const float base_cell,
+-                                        const float dist_scale,
+-                                        ccl_private float3 *out_radiance)
++enum AlbedoNrcLookupResult : uint32_t {
++  ALBEDO_NRC_MISS = 0u,
++  ALBEDO_NRC_HIT = 1u,
++  ALBEDO_NRC_TRAIN = 2u,
++};
++
++/* Fused single-probe query + wait-free training slot claim.
++ * Computes the 64-bit hash and probes the 4-way slot chain ONCE per vertex.
++ * - Returns ALBEDO_NRC_HIT (writing *out_radiance) when !force_train and count >= MinCount.
++ * - Returns ALBEDO_NRC_TRAIN (writing *out_slot_index) when force_train or (cold miss &&
++ *   allow_miss_train) and a slot matches or is claimed.
++ * - Returns ALBEDO_NRC_MISS otherwise. */
++ccl_device_inline uint32_t albedo_nrc_query_or_train_begin(ccl_global AlbedoNrcSlot *table,
++                                                           const float3 P,
++                                                           const float3 dir,
++                                                           const float3 cam_P,
++                                                           const uint32_t bounce,
++                                                           const float min_roughness,
++                                                           const bool is_hair,
++                                                           const float base_cell,
++                                                           const float dist_scale,
++                                                           const bool force_train,
++                                                           const bool allow_miss_train,
++                                                           ccl_private float3 *out_radiance,
++                                                           ccl_private uint32_t *out_slot_index)
+ {
+   if (table == nullptr || bounce < kAlbedoNrcMinBounce || min_roughness < ALBEDO_NRC_MIN_ROUGHNESS)
+   {
+-    return false;
++    return ALBEDO_NRC_MISS;
+   }
+ 
+   const uint64_t h = albedo_nrc_compute_hash(
+-      P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++      P, dir, cam_P, min_roughness, is_hair, base_cell, dist_scale);
+   uint32_t base_idx = 0u;
+   uint32_t tag_lo = 0u;
+   uint32_t tag_hi = 0u;
+@@ -516,79 +647,108 @@ ccl_device_inline bool albedo_nrc_query(ccl_global AlbedoNrcSlot *table,
+     ccl_global AlbedoNrcSlot *slot = &table[idx];
+ 
+     const uint32_t cur_lo = albedo_nrc_atomic_load_u32(&slot->key_lo);
+-    if (cur_lo == 0u) {
+-      return false;
+-    }
+     if (cur_lo == tag_lo) {
+       const uint32_t cur_hi = albedo_nrc_atomic_load_u32(&slot->key_hi);
+       if (cur_hi == tag_hi) {
+-        const uint32_t cnt = albedo_nrc_atomic_load_u32(&slot->count);
+-        if (cnt >= kAlbedoNrcMinCount) {
+-          const uint32_t denom = (cnt <= kAlbedoNrcMaxCount) ? cnt : kAlbedoNrcMaxCount;
+-          const float inv_cnt = 1.0f / float(denom);
+-          const float r = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_r) * inv_cnt, 0.0f);
+-          const float g = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_g) * inv_cnt, 0.0f);
+-          const float b = fmaxf(albedo_nrc_atomic_load_f32(&slot->rad_b) * inv_cnt, 0.0f);
+-          *out_radiance = make_float3(r, g, b);
+-          return true;
++        if (!force_train) {
++          const uint32_t pub_bc = albedo_nrc_atomic_load_u32(&slot->pub_bc);
++          const uint32_t cnt = pub_bc >> 16u;
++          if (cnt >= kAlbedoNrcMinCount) {
++            const uint32_t pub_rg = albedo_nrc_atomic_load_u32(&slot->pub_rg);
++            float r = 0.0f;
++            float g = 0.0f;
++            albedo_nrc_unpack_half2(pub_rg, &r, &g);
++            const float b = albedo_nrc_unpack_half_lo(pub_bc);
++            *out_radiance = make_float3(fmaxf(r, 0.0f), fmaxf(g, 0.0f), fmaxf(b, 0.0f));
++            return ALBEDO_NRC_HIT;
++          }
++        }
++        if (force_train || allow_miss_train) {
++          *out_slot_index = idx;
++          return ALBEDO_NRC_TRAIN;
+         }
+-        return false;
++        return ALBEDO_NRC_MISS;
++      }
++      continue;
++    }
++    if (cur_lo == 0u) {
++      if (!force_train && !allow_miss_train) {
++        return ALBEDO_NRC_MISS;
++      }
++      if (albedo_nrc_atomic_cas_u32(&slot->key_lo, 0u, tag_lo)) {
++        albedo_nrc_atomic_store_u32(&slot->key_hi, tag_hi);
++        *out_slot_index = idx;
++        return ALBEDO_NRC_TRAIN;
++      }
++      /* Lost race on this empty slot: check if winner inserted the exact same key. */
++      if (albedo_nrc_atomic_load_u32(&slot->key_lo) == tag_lo &&
++          albedo_nrc_atomic_load_u32(&slot->key_hi) == tag_hi)
++      {
++        *out_slot_index = idx;
++        return ALBEDO_NRC_TRAIN;
+       }
+     }
+   }
+ 
+-  return false;
++  return ALBEDO_NRC_MISS;
++}
++
++/* Query the spatial hash-grid radiance cache.
++ * Enforces the policy: never triggers for bounce < 2 or min_roughness < 0.18f. */
++ccl_device_inline bool albedo_nrc_query(ccl_global AlbedoNrcSlot *table,
++                                        const float3 P,
++                                        const float3 dir,
++                                        const float3 cam_P,
++                                        const uint32_t bounce,
++                                        const float min_roughness,
++                                        const bool is_hair,
++                                        const float base_cell,
++                                        const float dist_scale,
++                                        ccl_private float3 *out_radiance)
++{
++  uint32_t unused_slot = kAlbedoNrcInvalidSlot;
++  return albedo_nrc_query_or_train_begin(table,
++                                         P,
++                                         dir,
++                                         cam_P,
++                                         bounce,
++                                         min_roughness,
++                                         is_hair,
++                                         base_cell,
++                                         dist_scale,
++                                         false,
++                                         false,
++                                         out_radiance,
++                                         &unused_slot) == ALBEDO_NRC_HIT;
+ }
+ 
+ /* Locate or wait-free claim a hash slot for online training.
+  * Returns the table slot index, or kAlbedoNrcInvalidSlot if all probe slots collided. */
+ ccl_device_inline uint32_t albedo_nrc_train_begin(ccl_global AlbedoNrcSlot *table,
+                                                   const float3 P,
+-                                                  const float3 N,
++                                                  const float3 dir,
+                                                   const float3 cam_P,
+                                                   const float min_roughness,
+                                                   const bool is_hair,
+                                                   const float base_cell,
+                                                   const float dist_scale)
+ {
+-  if (table == nullptr || min_roughness < ALBEDO_NRC_MIN_ROUGHNESS) {
+-    return kAlbedoNrcInvalidSlot;
+-  }
+-
+-  const uint64_t h = albedo_nrc_compute_hash(
+-      P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
+-  uint32_t base_idx = 0u;
+-  uint32_t tag_lo = 0u;
+-  uint32_t tag_hi = 0u;
+-  albedo_nrc_split_hash(h, &base_idx, &tag_lo, &tag_hi);
+-
+-  for (uint32_t probe = 0u; probe < kAlbedoNrcProbeLen; ++probe) {
+-    const uint32_t idx = (base_idx + probe) & kAlbedoNrcTableMask;
+-    ccl_global AlbedoNrcSlot *slot = &table[idx];
+-
+-    const uint32_t cur_lo = albedo_nrc_atomic_load_u32(&slot->key_lo);
+-    if (cur_lo == tag_lo) {
+-      const uint32_t cur_hi = albedo_nrc_atomic_load_u32(&slot->key_hi);
+-      if (cur_hi == tag_hi) {
+-        return idx;
+-      }
+-      continue;
+-    }
+-    if (cur_lo == 0u) {
+-      if (albedo_nrc_atomic_cas_u32(&slot->key_lo, 0u, tag_lo)) {
+-        albedo_nrc_atomic_store_u32(&slot->key_hi, tag_hi);
+-        return idx;
+-      }
+-      /* Lost race on this empty slot: check if winner inserted the exact same key. */
+-      if (albedo_nrc_atomic_load_u32(&slot->key_lo) == tag_lo &&
+-          albedo_nrc_atomic_load_u32(&slot->key_hi) == tag_hi)
+-      {
+-        return idx;
+-      }
+-    }
+-  }
+-
+-  return kAlbedoNrcInvalidSlot;
++  float3 unused_rad = make_float3(0.0f, 0.0f, 0.0f);
++  uint32_t slot_idx = kAlbedoNrcInvalidSlot;
++  const uint32_t res = albedo_nrc_query_or_train_begin(table,
++                                                       P,
++                                                       dir,
++                                                       cam_P,
++                                                       kAlbedoNrcMinBounce,
++                                                       min_roughness,
++                                                       is_hair,
++                                                       base_cell,
++                                                       dist_scale,
++                                                       true,
++                                                       true,
++                                                       &unused_rad,
++                                                       &slot_idx);
++  return (res == ALBEDO_NRC_TRAIN) ? slot_idx : kAlbedoNrcInvalidSlot;
+ }
+ 
+ /* Atomically stage demodulated suffix radiance without mutating published query fields. */
+@@ -612,7 +772,7 @@ ccl_device_forceinline void albedo_nrc_train_accum(ccl_global AlbedoNrcSlot *tab
+ }
+ 
+ /* Record completion of one training suffix in the staging counter.
+- * Published (count, rad_*) are updated coherently only after all main and shadow paths drain. */
++ * Published (pub_rg, pub_bc) are updated coherently only after all main and shadow paths drain. */
+ ccl_device_inline void albedo_nrc_train_commit_slot(ccl_global AlbedoNrcSlot *table,
+                                                     const uint32_t slot_index)
+ {
+@@ -640,28 +800,31 @@ ccl_device_inline void albedo_nrc_publish_slot(ccl_global AlbedoNrcSlot *slot)
+     return;
+   }
+ 
+-  const uint32_t pc = slot->count;
++  const uint32_t prev_pub_rg = slot->pub_rg;
++  const uint32_t prev_pub_bc = slot->pub_bc;
++  const uint32_t pc = prev_pub_bc >> 16u;
++  float prev_r = 0.0f;
++  float prev_g = 0.0f;
++  albedo_nrc_unpack_half2(prev_pub_rg, &prev_r, &prev_g);
++  const float prev_b = albedo_nrc_unpack_half_lo(prev_pub_bc);
++  const float pf = float(pc);
++
+   const uint32_t total = pc + sc;
+-  if (total <= kAlbedoNrcMaxCount) {
+-    slot->rad_r += sr;
+-    slot->rad_g += sg;
+-    slot->rad_b += sb;
+-    slot->count = total;
+-  }
+-  else {
+-    const float keep = float(kAlbedoNrcMaxCount) / float(total);
+-    slot->rad_r = (slot->rad_r + sr) * keep;
+-    slot->rad_g = (slot->rad_g + sg) * keep;
+-    slot->rad_b = (slot->rad_b + sb) * keep;
+-    slot->count = kAlbedoNrcMaxCount;
+-  }
++  const float inv_total = 1.0f / float(total);
++  const float mean_r = fmaxf((prev_r * pf + sr) * inv_total, 0.0f);
++  const float mean_g = fmaxf((prev_g * pf + sg) * inv_total, 0.0f);
++  const float mean_b = fmaxf((prev_b * pf + sb) * inv_total, 0.0f);
++  const uint32_t new_cnt = (total <= kAlbedoNrcMaxCount) ? total : kAlbedoNrcMaxCount;
++
++  slot->pub_rg = albedo_nrc_pack_half2(mean_r, mean_g);
++  slot->pub_bc = albedo_nrc_pack_half_lo_u16_hi(mean_b, new_cnt);
+ }
+ 
+-/* Single-shot atomic cache update for a complete radiance sample (L, +1) with EMA cap <= 256.
++/* Single-shot cache update helper for standalone tests (stage + publish).
+  * Returns true if the sample was inserted/updated, false on 4-way probe table collision. */
+ ccl_device_inline bool albedo_nrc_update(ccl_global AlbedoNrcSlot *table,
+                                          const float3 P,
+-                                         const float3 N,
++                                         const float3 dir,
+                                          const float3 cam_P,
+                                          const float min_roughness,
+                                          const bool is_hair,
+@@ -670,37 +833,14 @@ ccl_device_inline bool albedo_nrc_update(ccl_global AlbedoNrcSlot *table,
+                                          const float3 radiance)
+ {
+   const uint32_t slot_index = albedo_nrc_train_begin(
+-      table, P, N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
++      table, P, dir, cam_P, min_roughness, is_hair, base_cell, dist_scale);
+   if (slot_index == kAlbedoNrcInvalidSlot) {
+     return false;
+   }
+ 
+-  ccl_global AlbedoNrcSlot *slot = &table[slot_index];
+-  const float lr = fmaxf(radiance.x, 0.0f);
+-  const float lg = fmaxf(radiance.y, 0.0f);
+-  const float lb = fmaxf(radiance.z, 0.0f);
+-
+-  uint32_t cur_cnt = albedo_nrc_atomic_load_u32(&slot->count);
+-  for (uint32_t tries = 0u; tries < 4u && cur_cnt < kAlbedoNrcMaxCount; ++tries) {
+-    if (albedo_nrc_atomic_cas_u32(&slot->count, cur_cnt, cur_cnt + 1u)) {
+-      albedo_nrc_atomic_add_f32(&slot->rad_r, lr);
+-      albedo_nrc_atomic_add_f32(&slot->rad_g, lg);
+-      albedo_nrc_atomic_add_f32(&slot->rad_b, lb);
+-      return true;
+-    }
+-    cur_cnt = albedo_nrc_atomic_load_u32(&slot->count);
+-  }
+-
+-  /* Steady-state lock-free EMA at count == kAlbedoNrcMaxCount:
+-   * rad += (L - rad / N) => mean_new = (1 - 1/N) * mean + (1/N) * L. */
+-  const uint32_t denom = (cur_cnt > 0u) ? cur_cnt : kAlbedoNrcMaxCount;
+-  const float inv_n = 1.0f / float(denom);
+-  const float mean_r = albedo_nrc_atomic_load_f32(&slot->rad_r) * inv_n;
+-  const float mean_g = albedo_nrc_atomic_load_f32(&slot->rad_g) * inv_n;
+-  const float mean_b = albedo_nrc_atomic_load_f32(&slot->rad_b) * inv_n;
+-  albedo_nrc_atomic_add_f32(&slot->rad_r, lr - mean_r);
+-  albedo_nrc_atomic_add_f32(&slot->rad_g, lg - mean_g);
+-  albedo_nrc_atomic_add_f32(&slot->rad_b, lb - mean_b);
++  albedo_nrc_train_accum(table, slot_index, radiance);
++  albedo_nrc_train_commit_slot(table, slot_index);
++  albedo_nrc_publish_slot(&table[slot_index]);
+   return true;
+ }
+ 
+diff --git a/intern/cycles/kernel/integrator/intersect_shadow.h b/intern/cycles/kernel/integrator/intersect_shadow.h
+index f86795ab..a448e116 100644
+--- a/intern/cycles/kernel/integrator/intersect_shadow.h
++++ b/intern/cycles/kernel/integrator/intersect_shadow.h
+@@ -8,6 +8,7 @@
+ #include "kernel/types.h"
+ 
+ #include "kernel/bvh/bvh.h"
++#include "kernel/film/light_passes.h"
+ 
+ #include "kernel/integrator/state.h"
+ #include "kernel/integrator/state_flow.h"
+@@ -29,9 +30,10 @@ ccl_device_forceinline uint integrate_intersect_shadow_visibility(ConstIntegrato
+ }
+ 
+ ccl_device bool integrate_intersect_shadow_opaque(KernelGlobals kg,
+-                                                  IntegratorShadowState state,
++                                                  IntegratorShadowState /*state*/,
+                                                   const ccl_private Ray *ray,
+-                                                  const uint visibility)
++                                                  const uint visibility,
++                                                  ccl_private uint &r_num_hits)
+ {
+   /* Mask which will pick only opaque visibility bits from the `visibility`.
+    * Calculate the mask at compile time: the visibility will either be a high bits for the shadow
+@@ -41,16 +43,8 @@ ccl_device bool integrate_intersect_shadow_opaque(KernelGlobals kg,
+                                          PATH_RAY_VISIBILITY_SHADOW_OPAQUE) |
+                                      PATH_RAY_VISIBILITY_SHADOW_OPAQUE;
+ 
+-  const bool opaque_hit = scene_intersect_shadow(kg, ray, visibility & opaque_mask);
+-
+-  /* Only record the number of hits if nothing was hit, so that the shadow shading kernel does not
+-   * consider any intersections. There is no need to write anything to the state if the hit is
+-   * opaque because in this case the path is terminated. */
+-  if (!opaque_hit) {
+-    INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = 0;
+-  }
+-
+-  return opaque_hit;
++  r_num_hits = 0u;
++  return scene_intersect_shadow(kg, ray, visibility & opaque_mask);
+ }
+ 
+ ccl_device_forceinline int integrate_shadow_max_transparent_hits(KernelGlobals kg,
+@@ -112,7 +106,8 @@ ccl_device_inline void sort_shadow_intersections(IntegratorShadowState state, ui
+ ccl_device bool integrate_intersect_shadow_transparent(KernelGlobals kg,
+                                                        IntegratorShadowState state,
+                                                        const ccl_private Ray *ray,
+-                                                       const uint visibility)
++                                                       const uint visibility,
++                                                       ccl_private uint &r_num_hits)
+ {
+   /* Limit the number hits to the max transparent bounces allowed and the size that we
+    * have available in the integrator state. */
+@@ -137,9 +132,10 @@ ccl_device bool integrate_intersect_shadow_transparent(KernelGlobals kg,
+       sort_shadow_intersections(state, num_recorded_hits);
+     }
+ 
+-    INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = num_hits;
++    r_num_hits = num_hits;
+   }
+   else {
++    r_num_hits = 0u;
+     INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = 0;
+   }
+ 
+@@ -147,7 +143,9 @@ ccl_device bool integrate_intersect_shadow_transparent(KernelGlobals kg,
+ }
+ #endif
+ 
+-ccl_device void integrator_intersect_shadow(KernelGlobals kg, IntegratorShadowState state)
++ccl_device void integrator_intersect_shadow(KernelGlobals kg,
++                                            IntegratorShadowState state,
++                                            ccl_global float *ccl_restrict render_buffer = nullptr)
+ {
+   PROFILING_INIT(kg, PROFILING_INTERSECT_SHADOW);
+ 
+@@ -158,14 +156,16 @@ ccl_device void integrator_intersect_shadow(KernelGlobals kg, IntegratorShadowSt
+   /* Compute visibility. */
+   const uint visibility = integrate_intersect_shadow_visibility(state);
+ 
++  uint num_hits = 0u;
+ #ifdef __TRANSPARENT_SHADOWS__
+   /* TODO: compile different kernels depending on this? Especially for OptiX
+    * conditional trace calls are bad. */
+-  const bool opaque_hit = (kernel_data.integrator.transparent_shadows) ?
+-                              integrate_intersect_shadow_transparent(kg, state, &ray, visibility) :
+-                              integrate_intersect_shadow_opaque(kg, state, &ray, visibility);
++  const bool opaque_hit =
++      (kernel_data.integrator.transparent_shadows) ?
++          integrate_intersect_shadow_transparent(kg, state, &ray, visibility, num_hits) :
++          integrate_intersect_shadow_opaque(kg, state, &ray, visibility, num_hits);
+ #else
+-  const bool opaque_hit = integrate_intersect_shadow_opaque(kg, state, &ray, visibility);
++  const bool opaque_hit = integrate_intersect_shadow_opaque(kg, state, &ray, visibility, num_hits);
+ #endif
+ 
+   if (opaque_hit) {
+@@ -174,11 +174,55 @@ ccl_device void integrator_intersect_shadow(KernelGlobals kg, IntegratorShadowSt
+     return;
+   }
+ 
+-  /* Hit nothing or transparent surfaces, continue to shadow kernel
+-   * for shading and render buffer output.
+-   *
+-   * TODO: could also write to render buffer directly if no transparent shadows?
+-   * Could save a kernel execution for the common case. */
++  /* Fast-path: when no transparent surface intersections need shading and no active shadow
++   * volume, path guiding, PRB replay, or NRC training requires shade_shadow, fuse
++   * film_write_direct_light directly into intersect_shadow and terminate.
++   * (Shadow catchers are handled identically inside film_write_direct_light.) */
++  if (render_buffer != nullptr && num_hits == 0u) {
++    bool can_fuse_write = true;
++
++#ifdef __VOLUME__
++    if (can_fuse_write && kernel_data.integrator.use_volumes) {
++      if (!integrator_state_shadow_volume_stack_is_empty(kg, state) ||
++          INTEGRATOR_STATE(state, shadow_path, volume_bounds_bounce) > VOLUME_BOUNDS_MAX)
++      {
++        can_fuse_write = false;
++      }
++    }
++#endif
++
++#if defined(__PATH_GUIDING__)
++    if (can_fuse_write && (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
++      can_fuse_write = false;
++    }
++#endif
++
++#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++    if (can_fuse_write && kernel_data.integrator.albedo_prb_active != 0) {
++      can_fuse_write = false;
++    }
++#endif
++
++    if (can_fuse_write && kernel_data.integrator.use_albedo_nrc) {
++      const uint32_t shadow_flag = INTEGRATOR_STATE(state, shadow_path, flag);
++      if ((shadow_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_FOR_AO)) ==
++          PATH_RAY_ALBEDO_NRC_TRAIN)
++      {
++        can_fuse_write = false;
++      }
++    }
++
++    if (can_fuse_write) {
++      film_write_direct_light(kg, state, render_buffer);
++      integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
++      return;
++    }
++  }
++
++  /* Record number of transparent hits for shade_shadow. */
++  INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = num_hits;
++
++  /* Hit transparent surfaces or needs shade_shadow fallback (volumes / NRC train / PRB / etc.). */
+   integrator_shadow_path_next(
+       state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+ }
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index d68c1b9b..ace12a31 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -338,6 +338,12 @@ ccl_device
+   bool use_restir = false;
+   float restir_weight = 0.0f;
+ 
++  Spectrum light_shader_eval ccl_optional_struct_init;
++  bool is_constant_light_shader = false;
++  BsdfEval bsdf_eval ccl_optional_struct_init;
++  float avg_roughness_squared = 0.0f;
++  float bsdf_pdf = 0.0f;
++
+ #ifdef __MNEE__
+   if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+       (INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_SAMPLED))
+@@ -351,9 +357,12 @@ ccl_device
+     /* Sample position on a light. */
+     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
+-    const int restir_candidates = kernel_data.integrator.albedo_restir_candidates;
++    const int restir_candidates_base = kernel_data.integrator.albedo_restir_candidates;
++    const int restir_candidates = (bounce > 0 && restir_candidates_base > 2) ?
++                                      2 :
++                                      restir_candidates_base;
+ 
+-    if (restir_candidates > 1) {
++    if (restir_candidates > 1 && !albedo_restir_is_single_emitter(kg)) {
+       if (!albedo_restir_sample_direct_light(kg,
+                                              state,
+                                              sd,
+@@ -363,7 +372,12 @@ ccl_device
+                                              path_flag,
+                                              restir_candidates,
+                                              &ls,
+-                                             &restir_weight))
++                                             &restir_weight,
++                                             &light_shader_eval,
++                                             &is_constant_light_shader,
++                                             &bsdf_eval,
++                                             &bsdf_pdf,
++                                             &avg_roughness_squared))
+       {
+         return SHADER_EVAL_EMPTY;
+       }
+@@ -392,37 +406,36 @@ ccl_device
+ 
+   const bool is_transmission = dot(ls.D, sd->N) < 0.0f;
+ 
+-  if (ls.prim != PRIM_NONE && ls.prim == sd->prim && ls.object == sd->object) {
+-    /* Skip self intersection if light direction lies in the same hemisphere as the geometric
+-     * normal. */
+-    if (dot(ls.D, is_transmission ? -sd->Ng : sd->Ng) > 0.0f) {
+-      return SHADER_EVAL_EMPTY;
++  if (!use_restir) {
++    if (ls.prim != PRIM_NONE && ls.prim == sd->prim && ls.object == sd->object) {
++      /* Skip self intersection if light direction lies in the same hemisphere as the geometric
++       * normal. */
++      if (dot(ls.D, is_transmission ? -sd->Ng : sd->Ng) > 0.0f) {
++        return SHADER_EVAL_EMPTY;
++      }
+     }
+-  }
+ 
+ #ifdef __MNEE__
+-  /* On a caustic caster, a caustic light's contribution is delivered to receivers by
+-   * MNEE and does not need to be computed again here. */
+-  if (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) {
+-    if (mnee_vertex_count == 0 && is_transmission &&
+-        (sd->object_flag & SD_OBJECT_CAUSTICS_CASTER) && ls.type != LIGHT_TRIANGLE &&
+-        kernel_data_fetch(lights, ls.prim).use_caustics)
+-    {
+-      return SHADER_EVAL_EMPTY;
++    /* On a caustic caster, a caustic light's contribution is delivered to receivers by
++     * MNEE and does not need to be computed again here. */
++    if (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) {
++      if (mnee_vertex_count == 0 && is_transmission &&
++          (sd->object_flag & SD_OBJECT_CAUSTICS_CASTER) && ls.type != LIGHT_TRIANGLE &&
++          kernel_data_fetch(lights, ls.prim).use_caustics)
++      {
++        return SHADER_EVAL_EMPTY;
++      }
+     }
+-  }
+ #endif
+ 
+-  /* Evaluate constant part of light shader, rest will optionally be done in another kernel. */
+-  Spectrum light_shader_eval ccl_optional_struct_init;
+-  const bool is_constant_light_shader = light_sample_shader_eval_nee_constant(
+-      kg, ls.shader, ls.prim, ls.type != LIGHT_TRIANGLE, light_shader_eval);
++    /* Evaluate constant part of light shader, rest will optionally be done in another kernel. */
++    is_constant_light_shader = light_sample_shader_eval_nee_constant(
++        kg, ls.shader, ls.prim, ls.type != LIGHT_TRIANGLE, light_shader_eval);
+ 
+-  /* Evaluate BSDF. */
+-  BsdfEval bsdf_eval ccl_optional_struct_init;
+-  float avg_roughness_squared = 0.0f;
+-  const float bsdf_pdf = surface_shader_bsdf_eval(
+-      kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared);
++    /* Evaluate BSDF. */
++    bsdf_pdf = surface_shader_bsdf_eval(
++        kg, state, sd, ls.D, &bsdf_eval, ls.shader, avg_roughness_squared);
++  }
+ #if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
+   if (kernel_data.integrator.albedo_prb_active == 2) {
+     prb_unlit = bsdf_eval_sum(&bsdf_eval);
+@@ -912,77 +925,91 @@ ccl_device_inline bool integrate_surface_albedo_nrc(KernelGlobals kg,
+   const float base_cell = kernel_data.integrator.albedo_nrc_base_cell;
+   const float dist_scale = kernel_data.integrator.albedo_nrc_distance_scale;
+ 
++  /* On hair ribbons, hash view-independent undirected fiber tangent sd->dPdu instead of sd->N. */
++#  ifdef __DPDU__
++  const float3 nrc_dir = is_hair ? sd->dPdu : sd->N;
++#  else
++  const float3 nrc_dir = sd->N;
++#  endif
++
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
++  const bool training_enabled = (anchors != nullptr);
++
+   const uint32_t rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
+   const uint32_t sample = INTEGRATOR_STATE(state, path, sample);
+-  const bool is_train_path = albedo_nrc_is_training_path(rng_pixel, sample);
+-
+-  if (!is_train_path) {
+-    float3 cached_rgb = zero_float3();
+-    if (albedo_nrc_query(table,
+-                         sd->P,
+-                         sd->N,
+-                         cam_P,
+-                         bounce,
+-                         min_roughness,
+-                         is_hair,
+-                         base_cell,
+-                         dist_scale,
+-                         &cached_rgb))
+-    {
+-      const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+-      Spectrum contribution = throughput * rgb_to_spectrum(cached_rgb);
+-      film_clamp_light(kg, &contribution, int(bounce));
++  const uint32_t train_hash = training_enabled ?
++                                  albedo_nrc_mix32(rng_pixel ^ albedo_nrc_mix32(sample + 1u)) :
++                                  1u;
++  /* Steady-state online updates: 1-in-16. Warmup miss training: deterministic 1-in-4.
++   * Query-only final batch (anchors == nullptr): 0% training atomics, 100% cache query. */
++  const bool force_train = training_enabled && ((train_hash & kAlbedoNrcTrainMask) == 0u);
++  const bool allow_miss_train = training_enabled && ((train_hash & kAlbedoNrcMissTrainMask) == 0u);
++
++  const float3 tp = training_enabled ? spectrum_to_rgb(INTEGRATOR_STATE(state, path, throughput)) :
++                                       zero_float3();
++  const float t_max = fmaxf(tp.x, fmaxf(tp.y, tp.z));
++  const bool can_demodulate = training_enabled && (t_max > 1e-4f);
++
++  float3 cached_rgb = zero_float3();
++  uint32_t slot_idx = kAlbedoNrcInvalidSlot;
++  const uint32_t lookup = albedo_nrc_query_or_train_begin(table,
++                                                          sd->P,
++                                                          nrc_dir,
++                                                          cam_P,
++                                                          bounce,
++                                                          min_roughness,
++                                                          is_hair,
++                                                          base_cell,
++                                                          dist_scale,
++                                                          force_train && can_demodulate,
++                                                          allow_miss_train && can_demodulate,
++                                                          &cached_rgb,
++                                                          &slot_idx);
++
++  if (lookup == ALBEDO_NRC_HIT) {
++    const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
++    Spectrum contribution = throughput * rgb_to_spectrum(cached_rgb);
++    film_clamp_light(kg, &contribution, int(bounce));
+ 
+-      ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+-      const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+-      film_write_combined_pass(
+-          kg, path_visibility, path_flag, int(sample), contribution, buffer);
++    ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
++    const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
++    film_write_combined_pass(kg, path_visibility, path_flag, int(sample), contribution, buffer);
+ 
+ #  ifdef __PASSES__
+-      if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) &&
+-          (path_flag & PATH_RAY_SURFACE_PASS))
+-      {
+-        const Spectrum diffuse_weight = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+-        const Spectrum glossy_weight = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+-        if (kernel_data.film.pass_diffuse_indirect != PASS_UNUSED) {
+-          film_write_pass_spectrum(buffer + kernel_data.film.pass_diffuse_indirect,
+-                                   diffuse_weight * contribution);
+-        }
+-        if (kernel_data.film.pass_glossy_indirect != PASS_UNUSED) {
+-          film_write_pass_spectrum(buffer + kernel_data.film.pass_glossy_indirect,
+-                                   glossy_weight * contribution);
+-        }
+-        if (kernel_data.film.pass_transmission_indirect != PASS_UNUSED) {
+-          const Spectrum transmission_weight = one_spectrum() - diffuse_weight - glossy_weight;
+-          film_write_pass_spectrum(buffer + kernel_data.film.pass_transmission_indirect,
+-                                   transmission_weight * contribution);
+-        }
++    if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) &&
++        (path_flag & PATH_RAY_SURFACE_PASS))
++    {
++      const Spectrum diffuse_weight = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
++      const Spectrum glossy_weight = INTEGRATOR_STATE(state, path, pass_glossy_weight);
++      if (kernel_data.film.pass_diffuse_indirect != PASS_UNUSED) {
++        film_write_pass_spectrum(buffer + kernel_data.film.pass_diffuse_indirect,
++                                 diffuse_weight * contribution);
++      }
++      if (kernel_data.film.pass_glossy_indirect != PASS_UNUSED) {
++        film_write_pass_spectrum(buffer + kernel_data.film.pass_glossy_indirect,
++                                 glossy_weight * contribution);
++      }
++      if (kernel_data.film.pass_transmission_indirect != PASS_UNUSED) {
++        const Spectrum transmission_weight = one_spectrum() - diffuse_weight - glossy_weight;
++        film_write_pass_spectrum(buffer + kernel_data.film.pass_transmission_indirect,
++                                 transmission_weight * contribution);
+       }
+-#  endif
+-      return true;
+     }
++#  endif
++    return true;
+   }
+ 
+-  /* Deterministic 1-in-16 training path or cold-cell miss: anchor suffix training so bounces
+-   * 2..max_bounce populate the hash slot with unbiased radiance. */
+-  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
+-  if (anchors != nullptr) {
+-    const float3 tp = spectrum_to_rgb(INTEGRATOR_STATE(state, path, throughput));
+-    const float t_max = fmaxf(tp.x, fmaxf(tp.y, tp.z));
+-    const float t_min = fminf(tp.x, fminf(tp.y, tp.z));
+-    if (t_max > 1e-4f && t_min >= 0.02f * t_max) {
+-      const uint32_t slot_idx = albedo_nrc_train_begin(
+-          table, sd->P, sd->N, cam_P, min_roughness, is_hair, base_cell, dist_scale);
+-      if (slot_idx < kAlbedoNrcTableSize) {
+-        AlbedoNrcPathAnchor anchor;
+-        anchor.slot_index = slot_idx;
+-        anchor.inv_throughput_r = 1.0f / tp.x;
+-        anchor.inv_throughput_g = 1.0f / tp.y;
+-        anchor.inv_throughput_b = 1.0f / tp.z;
+-        anchors[state] = anchor;
+-        INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_ALBEDO_NRC_TRAIN;
+-      }
+-    }
++  /* Per-channel guarded demodulation so saturated orange/brown fur trains cleanly without
++   * firefly amplification on near-zero channels. */
++  if (lookup == ALBEDO_NRC_TRAIN && slot_idx < kAlbedoNrcTableSize) {
++    const float ch_floor = 1e-3f * t_max;
++    AlbedoNrcPathAnchor anchor;
++    anchor.slot_index = slot_idx;
++    anchor.inv_throughput_r = (tp.x > ch_floor) ? (1.0f / tp.x) : 0.0f;
++    anchor.inv_throughput_g = (tp.y > ch_floor) ? (1.0f / tp.y) : 0.0f;
++    anchor.inv_throughput_b = (tp.z > ch_floor) ? (1.0f / tp.z) : 0.0f;
++    anchors[state] = anchor;
++    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_ALBEDO_NRC_TRAIN;
+   }
+ 
+   return false;
+diff --git a/intern/cycles/kernel/light/albedo_restir_di.h b/intern/cycles/kernel/light/albedo_restir_di.h
+index 1bd83b92..10af93e7 100644
+--- a/intern/cycles/kernel/light/albedo_restir_di.h
++++ b/intern/cycles/kernel/light/albedo_restir_di.h
+@@ -126,16 +126,38 @@ ccl_device_inline float albedo_restir_target_pdf(KernelGlobals kg,
+   return max(lum, max_channel * 1e-6f);
+ }
+ 
+-ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
+-                                                         IntegratorState state,
+-                                                         ccl_private ShaderData *sd,
+-                                                         const ccl_private RNGState *rng_state,
+-                                                         const int object_receiver,
+-                                                         const uint bounce,
+-                                                         const uint32_t path_flag,
+-                                                         const int num_candidates,
+-                                                         ccl_private LightSample *r_ls,
+-                                                         ccl_private float *r_weight)
++ccl_device_inline bool albedo_restir_is_single_emitter(KernelGlobals kg)
++{
++  if (!kernel_data.integrator.use_light_tree) {
++    return kernel_data.integrator.num_distribution <= 1;
++  }
++#ifdef __LIGHT_TREE__
++  if (kernel_data.integrator.num_lights <= 1) {
++    const ccl_global KernelLightTreeNode *root = &kernel_data_fetch(light_tree_nodes, 0);
++    return (root->type == LIGHT_TREE_LEAF && root->num_emitters <= 1);
++  }
++  return false;
++#else
++  return kernel_data.integrator.num_lights <= 1;
++#endif
++}
++
++ccl_device_inline bool albedo_restir_sample_direct_light(
++    KernelGlobals kg,
++    IntegratorState state,
++    ccl_private ShaderData *sd,
++    const ccl_private RNGState *rng_state,
++    const int object_receiver,
++    const uint bounce,
++    const uint32_t path_flag,
++    const int num_candidates,
++    ccl_private LightSample *r_ls,
++    ccl_private float *r_weight,
++    ccl_private Spectrum *r_light_shader_eval,
++    ccl_private bool *r_is_constant_light_shader,
++    ccl_private BsdfEval *r_bsdf_eval,
++    ccl_private float *r_bsdf_pdf,
++    ccl_private float *r_avg_roughness_squared)
+ {
+   AlbedoLightReservoir reservoir;
+   albedo_restir_reservoir_init(&reservoir);
+@@ -191,14 +213,15 @@ ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
+     }
+ #endif
+ 
+-    Spectrum light_shader_eval ccl_optional_struct_init;
+-    const bool is_constant_light_shader = light_sample_shader_eval_nee_constant(
+-        kg, cand_ls.shader, cand_ls.prim, cand_ls.type != LIGHT_TRIANGLE, light_shader_eval);
++    Spectrum cand_light_shader_eval ccl_optional_struct_init;
++    const bool cand_is_constant_light_shader = light_sample_shader_eval_nee_constant(
++        kg, cand_ls.shader, cand_ls.prim, cand_ls.type != LIGHT_TRIANGLE, cand_light_shader_eval);
+ 
+-    /* For non-constant environment maps with an importance map, recover the map's luminance
+-     * estimate from the background PDF so environment peaks compare against analytic/mesh lights
+-     * in consistent physical units instead of inverting the importance map. */
+-    if (!is_constant_light_shader && cand_ls.type == LIGHT_BACKGROUND &&
++    /* Keep the unmodified constant light eval for downstream shading, while scaling the target
++     * proxy for non-constant environment maps with an importance map so environment peaks compare
++     * against analytic/mesh lights in consistent physical units. */
++    Spectrum cand_target_light_eval = cand_light_shader_eval;
++    if (!cand_is_constant_light_shader && cand_ls.type == LIGHT_BACKGROUND &&
+         kernel_data.background.map_weight > 0.0f && kernel_data.background.map_res_y > 0 &&
+         cand_ls.pdf_selection > 0.0f)
+     {
+@@ -208,7 +231,7 @@ ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
+         const float bg_pdf = cand_ls.pdf / cand_ls.pdf_selection;
+         const float bg_rad_est = bg_pdf * (2.0f * M_PI_F * M_PI_F * cdf_total);
+         if (bg_rad_est > 0.0f && isfinite_safe(bg_rad_est)) {
+-          light_shader_eval *= bg_rad_est;
++          cand_target_light_eval *= bg_rad_est;
+         }
+       }
+     }
+@@ -219,7 +242,7 @@ ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
+         kg, state, sd, cand_ls.D, &cand_bsdf_eval, cand_ls.shader, cand_avg_roughness_squared);
+ 
+     const float cand_mis_weight = light_sample_mis_weight_nee(kg, cand_ls.pdf, cand_bsdf_pdf);
+-    const Spectrum unshadowed_radiance = light_shader_eval * cand_ls.eval_fac *
++    const Spectrum unshadowed_radiance = cand_target_light_eval * cand_ls.eval_fac *
+                                          bsdf_eval_sum(&cand_bsdf_eval) * cand_mis_weight;
+ 
+     const float cand_target_pdf = albedo_restir_target_pdf(kg, unshadowed_radiance);
+@@ -232,7 +255,13 @@ ccl_device_inline bool albedo_restir_sample_direct_light(KernelGlobals kg,
+                                     albedo_restir_select_dim(base_dim, i)) :
+                         0.0f;
+ 
+-    albedo_restir_reservoir_update(&reservoir, &cand_ls, cand_weight, cand_target_pdf, u);
++    if (albedo_restir_reservoir_update(&reservoir, &cand_ls, cand_weight, cand_target_pdf, u)) {
++      *r_light_shader_eval = cand_light_shader_eval;
++      *r_is_constant_light_shader = cand_is_constant_light_shader;
++      *r_bsdf_eval = cand_bsdf_eval;
++      *r_bsdf_pdf = cand_bsdf_pdf;
++      *r_avg_roughness_squared = cand_avg_roughness_squared;
++    }
+   }
+ 
+   const float ris_weight = albedo_restir_reservoir_weight(&reservoir);
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index 47996932..54f3f4a8 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -1008,6 +1008,8 @@ enum ShaderDataObjectFlag : uint {
+   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
+   /* Geometry has per-corner normals instead of per-vertex. */
+   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
++  /* Object has at least one shader with SD_HAS_TRANSPARENT_SHADOW. */
++  SD_OBJECT_HAS_TRANSPARENT_SHADOW = (1u << 13),
+ 
+   /* object is using caustics */
+   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
+@@ -1016,7 +1018,8 @@ enum ShaderDataObjectFlag : uint {
+                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
+                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
+                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
+-                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
++                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
++                     SD_OBJECT_HAS_TRANSPARENT_SHADOW)
+ };
+ 
+ struct ccl_align(16) ShaderData {
+@@ -1406,39 +1409,41 @@ struct ccl_align(16) KernelData {
+   int device_bvh, pad1;
+ #  endif
+ #endif
+-  int pad2, pad3;
++  /* Conservative world-space squared distance threshold above which MetalRT
++   * curve_ribbon_accept() is guaranteed to return true. Negative disables bypass. */
++  float curve_ribbon_skip_dist_sq;
++  int pad3;
+ };
+ static_assert_align(KernelData, 16);
+ 
+-/* Online spatial hash-grid radiance cache types (12 MiB fixed table when enabled). */
++/* Online spatial hash-grid radiance cache types (4 MiB L2-hot table when enabled). */
+ #ifndef CYCLES_ALBEDO_NRC_TYPES_DEFINED
+ #  define CYCLES_ALBEDO_NRC_TYPES_DEFINED
+ 
+ enum : uint32_t {
+-  kAlbedoNrcTableLog2 = 18u,
+-  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 262,144 slots * 40 B = 10 MiB */
++  kAlbedoNrcTableLog2 = 17u,
++  kAlbedoNrcTableSize = (1u << kAlbedoNrcTableLog2), /* 131,072 slots * 32 B = 4 MiB */
+   kAlbedoNrcTableMask = (kAlbedoNrcTableSize - 1u),
+   kAlbedoNrcProbeLen = 4u,
+-  kAlbedoNrcMinCount = 8u,
++  kAlbedoNrcMinCount = 4u,
+   kAlbedoNrcMaxCount = 256u,
+   kAlbedoNrcMinBounce = 2u,
+   kAlbedoNrcTrainMask = 15u,
++  kAlbedoNrcMissTrainMask = 3u,
+   kAlbedoNrcInvalidSlot = 0xFFFFFFFFu,
+ };
+ 
+ struct AlbedoNrcSlot {
+   uint32_t key_lo;
+   uint32_t key_hi;
+-  uint32_t count;       /* Published coherent count (read-only during wavefront queries). */
++  uint32_t pub_rg;      /* Published coherent fp16 mean (rad_r, rad_g). */
++  uint32_t pub_bc;      /* Published coherent fp16 mean rad_b (low 16) + uint16 count (high 16). */
+   uint32_t stage_count; /* Staged count incremented on training path termination. */
+-  float rad_r;          /* Published coherent RGB sums (read-only during wavefront queries). */
+-  float rad_g;
+-  float rad_b;
+   float stage_r;        /* Staged RGB sums accumulated by in-flight main & shadow training paths. */
+   float stage_g;
+   float stage_b;
+ };
+-static_assert(sizeof(AlbedoNrcSlot) == 40, "AlbedoNrcSlot must be 40 bytes (10 MiB table)");
++static_assert(sizeof(AlbedoNrcSlot) == 32, "AlbedoNrcSlot must be 32 bytes (4 MiB table)");
+ 
+ struct ccl_align(16) AlbedoNrcPathAnchor {
+   uint32_t slot_index;
+diff --git a/intern/cycles/scene/object.cpp b/intern/cycles/scene/object.cpp
+index 99c212d4..25a765bf 100644
+--- a/intern/cycles/scene/object.cpp
++++ b/intern/cycles/scene/object.cpp
+@@ -728,7 +728,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
+     flag |= SD_OBJECT_CAUSTICS_RECEIVER;
+   }
+ 
+-  /* Object flag. */
++  /* Object flag. Conservatively assume transparent shadow until device_update_flags() refines it.
++   */
++  flag |= SD_OBJECT_HAS_TRANSPARENT_SHADOW;
+   if (ob->use_holdout) {
+     flag |= SD_OBJECT_HOLDOUT_MASK;
+   }
+@@ -868,6 +870,8 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene,
+   dscene->data.bvh.have_curves = state.have_curves;
+   dscene->data.bvh.have_points = state.have_points;
+   dscene->data.bvh.have_volumes = state.have_volumes;
++  /* Conservative default until device_update_flags(bounds_valid=true) computes exact bound. */
++  dscene->data.curve_ribbon_skip_dist_sq = -1.0f;
+ 
+   dscene->objects.clear_modified();
+   dscene->object_motion_pass.clear_modified();
+@@ -963,6 +967,58 @@ void ObjectManager::device_update(Device *device,
+   }
+ }
+ 
++static float transform_linear_scale_upper_bound(const Transform &tfm, bool &r_valid)
++{
++  const float3 c0 = transform_get_column(&tfm, 0);
++  const float3 c1 = transform_get_column(&tfm, 1);
++  const float3 c2 = transform_get_column(&tfm, 2);
++
++  const float n0_sq = dot(c0, c0);
++  const float n1_sq = dot(c1, c1);
++  const float n2_sq = dot(c2, c2);
++  const float frob_sq = n0_sq + n1_sq + n2_sq;
++  const float det = dot(c0, cross(c1, c2));
++
++  if (!isfinite(frob_sq) || !isfinite(det) || fabsf(det) <= 1e-12f) {
++    r_valid = false;
++    return 0.0f;
++  }
++
++  /* For orthogonal columns (rigid + axis scale), exact spectral norm is max axis length.
++   * Otherwise fall back to the Frobenius norm, which strictly upper-bounds sigma_max(M) =
++   * 1 / sigma_min(M^-1) for any invertible 3x3 matrix. */
++  const float off_diag = fabsf(dot(c0, c1)) + fabsf(dot(c1, c2)) + fabsf(dot(c2, c0));
++  if (off_diag <= 1e-5f * frob_sq) {
++    return sqrtf(max(n0_sq, max(n1_sq, n2_sq))) * 1.001f;
++  }
++  return sqrtf(frob_sq);
++}
++
++static bool shader_has_transparent_shadow(const Shader *shader)
++{
++  return shader != nullptr &&
++         ((shader->has_surface_transparent && shader->get_use_transparent_shadow()) ||
++          shader->has_volume);
++}
++
++static bool object_has_transparent_shadow(const Object *object,
++                                          const bool default_surface_has_transparent_shadow)
++{
++  const Geometry *geometry = object->get_geometry();
++  if (geometry == nullptr || geometry->has_volume || default_surface_has_transparent_shadow) {
++    return true;
++  }
++
++  const array<Node *> &used_shaders = geometry->get_used_shaders();
++  for (const Node *node : used_shaders) {
++    const Shader *shader = static_cast<const Shader *>(node);
++    if (shader == nullptr || shader_has_transparent_shadow(shader)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ void ObjectManager::device_update_flags(Device * /*unused*/,
+                                         DeviceScene *dscene,
+                                         Scene *scene,
+@@ -970,6 +1026,37 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
+                                         bool bounds_valid)
+ {
+   if (!need_update() && !need_flags_update) {
++    /* Shader-only edits (e.g. toggling transparent shadows or editing a material graph) clear
++     * ShaderManager::update_flags before this stage without flagging ObjectManager. Always keep
++     * the per-object transparent-shadow bit synchronized in O(num_objects), uploading only if a
++     * bit actually changed. */
++    if (!scene->objects.empty() && dscene->object_flag.size() >= scene->objects.size()) {
++      uint *object_flag = dscene->object_flag.data();
++      if (object_flag != nullptr) {
++        const bool default_surface_has_transparent_shadow = shader_has_transparent_shadow(
++            scene->default_surface);
++        bool flags_changed = false;
++        for (Object *object : scene->objects) {
++          if (object->index < 0 || size_t(object->index) >= dscene->object_flag.size()) {
++            continue;
++          }
++          const bool has_transparent_shadow = object_has_transparent_shadow(
++              object, default_surface_has_transparent_shadow);
++          const uint old_flag = object_flag[object->index];
++          const uint new_flag = has_transparent_shadow ?
++                                    (old_flag | SD_OBJECT_HAS_TRANSPARENT_SHADOW) :
++                                    (old_flag & ~SD_OBJECT_HAS_TRANSPARENT_SHADOW);
++          if (new_flag != old_flag) {
++            object_flag[object->index] = new_flag;
++            flags_changed = true;
++          }
++        }
++        if (flags_changed) {
++          dscene->object_flag.copy_to_device();
++          dscene->object_flag.clear_modified();
++        }
++      }
++    }
+     return;
+   }
+ 
+@@ -990,6 +1077,7 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
+   }
+ 
+   if (scene->objects.empty()) {
++    dscene->data.curve_ribbon_skip_dist_sq = -1.0f;
+     return;
+   }
+ 
+@@ -1011,6 +1099,12 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
+     }
+   }
+ 
++  const bool default_surface_has_transparent_shadow = shader_has_transparent_shadow(
++      scene->default_surface);
++  map<const Hair *, std::pair<float, bool>> hair_radius_cache;
++  float max_curve_ribbon_skip_dist = 0.0f;
++  bool disable_curve_ribbon_skip = !bounds_valid;
++
+   for (Object *object : scene->objects) {
+     if (object->geometry->has_volume) {
+       object_flag[object->index] |= SD_OBJECT_HAS_VOLUME;
+@@ -1041,6 +1135,86 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
+       object_flag[object->index] &= ~SD_OBJECT_HAS_CORNER_NORMALS;
+     }
+ 
++    /* Per-object opaque-shadow fast-path flag: matches SD_HAS_TRANSPARENT_SHADOW in shader.cpp. */
++    const bool has_transparent_shadow = object_has_transparent_shadow(
++        object, default_surface_has_transparent_shadow);
++    if (has_transparent_shadow) {
++      object_flag[object->index] |= SD_OBJECT_HAS_TRANSPARENT_SHADOW;
++    }
++    else {
++      object_flag[object->index] &= ~SD_OBJECT_HAS_TRANSPARENT_SHADOW;
++    }
++
++    /* Conservative world-space upper bound for MetalRT curve_ribbon_accept() bypass.
++     * Catmull-Rom basis max is 9/8 = 1.125 for non-negative radii (5/4 = 1.25 if negative). */
++    if (!disable_curve_ribbon_skip && object->geometry && object->geometry->is_hair()) {
++      const Hair *hair = static_cast<const Hair *>(object->geometry);
++      const size_t num_keys = hair->num_keys();
++      if (num_keys > 0) {
++        auto cache_it = hair_radius_cache.find(hair);
++        float geom_max_r = 0.0f;
++        bool geom_has_neg_r = false;
++        if (cache_it != hair_radius_cache.end()) {
++          geom_max_r = cache_it->second.first;
++          geom_has_neg_r = cache_it->second.second;
++        }
++        else {
++          const float *radii = hair->get_radius();
++          if (radii == nullptr) {
++            disable_curve_ribbon_skip = true;
++          }
++          else {
++            for (size_t k = 0; k < num_keys; ++k) {
++              const float r = radii[k];
++              if (!isfinite(r)) {
++                disable_curve_ribbon_skip = true;
++                break;
++              }
++              if (r < 0.0f) {
++                geom_has_neg_r = true;
++                geom_max_r = max(geom_max_r, -r);
++              }
++              else {
++                geom_max_r = max(geom_max_r, r);
++              }
++            }
++            hair_radius_cache[hair] = {geom_max_r, geom_has_neg_r};
++          }
++        }
++
++        if (!disable_curve_ribbon_skip && geom_max_r > 0.0f) {
++          float scale_bound = 1.0f;
++          if ((object_flag[object->index] & SD_OBJECT_TRANSFORM_APPLIED) == 0) {
++            bool valid = true;
++            if (object->use_motion()) {
++              scale_bound = 0.0f;
++              for (const Transform &motion_tfm : object->motion) {
++                scale_bound = max(scale_bound,
++                                  transform_linear_scale_upper_bound(motion_tfm, valid));
++              }
++            }
++            else {
++              scale_bound = transform_linear_scale_upper_bound(object->tfm, valid);
++            }
++            if (!valid) {
++              disable_curve_ribbon_skip = true;
++            }
++          }
++
++          if (!disable_curve_ribbon_skip) {
++            const float basis_max = geom_has_neg_r ? 1.25f : 1.125f;
++            const float obj_skip_dist = 2.0f * basis_max * 1.005f * geom_max_r * scale_bound;
++            if (isfinite(obj_skip_dist)) {
++              max_curve_ribbon_skip_dist = max(max_curve_ribbon_skip_dist, obj_skip_dist);
++            }
++            else {
++              disable_curve_ribbon_skip = true;
++            }
++          }
++        }
++      }
++    }
++
+     if (bounds_valid) {
+       object->intersects_volume = false;
+       for (Object *volume_object : volume_objects) {
+@@ -1062,6 +1236,14 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
+     }
+   }
+ 
++  if (disable_curve_ribbon_skip || !isfinite(max_curve_ribbon_skip_dist)) {
++    dscene->data.curve_ribbon_skip_dist_sq = -1.0f;
++  }
++  else {
++    const float skip_dist_sq = max_curve_ribbon_skip_dist * max_curve_ribbon_skip_dist;
++    dscene->data.curve_ribbon_skip_dist_sq = isfinite(skip_dist_sq) ? skip_dist_sq : -1.0f;
++  }
++
+   /* Copy object flag. */
+   dscene->object_flag.copy_to_device();
+   dscene->object_flag.clear_modified();
+@@ -1268,6 +1450,9 @@ void ObjectManager::tag_update(Scene *scene, const uint32_t flag)
+   scene->light_manager->tag_update(scene, LightManager::OBJECT_MANAGER);
+ 
+   /* Integrator's shadow catcher settings depends on object visibility settings. */
++  if (flag & (OBJECT_ADDED | OBJECT_REMOVED)) {
++    scene->tag_shadow_catcher_modified();
++  }
+   if (flag & (OBJECT_ADDED | OBJECT_REMOVED | OBJECT_MODIFIED)) {
+     scene->integrator->tag_update(scene, Integrator::OBJECT_MANAGER);
+   }

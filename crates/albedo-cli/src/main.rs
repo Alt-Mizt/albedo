@@ -203,6 +203,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 apply: Some(args.apply),
                 camera: args.camera,
                 seed: args.seed,
+                backend: args.backend.map(|b| b.as_protocol_str().to_owned()),
+                prb_max_mem_mb: args.prb_max_mem_mb,
             };
             let result = call_daemon_typed(&socket, METHOD_SOLVE_DIFFERENTIABLE, &params)?;
             print_json(&result, compact)
@@ -231,6 +233,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 engine: args.engine.map(|e| e.as_protocol_str().to_owned()),
                 curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
                 shm_out: args.shm_out,
+                upscale_factor: args.upscale_factor,
+                inprocess_metalfx: args.inprocess_metalfx,
+                shm_direct: args.shm_direct,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER, &params)?;
             print_json(&result, compact)
@@ -252,6 +257,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 color_pipeline: args.color_pipeline.map(|c| c.as_protocol_str().to_owned()),
                 session_history,
                 reset_history,
+                upscale_factor: args.upscale_factor,
+                inprocess_metalfx: args.inprocess_metalfx,
+                shm_direct: args.shm_direct,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_TURBO, &params)?;
             print_json(&result, compact)
@@ -271,6 +279,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 shm_out: args.shm_out,
                 color_pipeline: Some(args.color_pipeline.as_protocol_str().to_owned()),
                 curve_shape: args.curve_shape.map(|c| c.as_protocol_str().to_owned()),
+                checkpoint_frames: args.checkpoint_frames,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_SEQUENCE, &params)?;
             print_json(&result, compact)
@@ -305,6 +314,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 no_dedup_meshes,
                 no_purge_orphans,
                 curve_shape,
+                astc_sidecars,
+                astc_block_size,
             } => {
                 let params = SceneCompressParams {
                     session,
@@ -313,6 +324,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     max_tex_res,
                     purge_orphans: Some(!no_purge_orphans),
                     curve_shape: curve_shape.map(|c| c.as_protocol_str().to_owned()),
+                    astc_sidecars,
+                    astc_block_size,
                 };
                 let result = call_daemon_typed(&socket, METHOD_SCENE_COMPRESS, &params)?;
                 print_json(&result, compact)

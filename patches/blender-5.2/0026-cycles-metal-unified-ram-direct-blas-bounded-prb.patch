@@ -1,0 +1,1318 @@
+diff --git a/intern/cycles/device/memory.cpp b/intern/cycles/device/memory.cpp
+index 0c3e21b6..3b192505 100644
+--- a/intern/cycles/device/memory.cpp
++++ b/intern/cycles/device/memory.cpp
+@@ -104,8 +104,15 @@ void *device_memory::host_alloc(const size_t size)
+     return nullptr;
+   }
+ 
+-  void *ptr = (type == MEM_READ_ONLY) ? device->host_alloc_read_only(size) :
+-                                        device->host_alloc(type, size);
++  /* Route directly owned Metal READ_ONLY and non-per-device GLOBAL host buffers through
++   * host_alloc_read_only() so unified-memory NoCopy can wrap page-rounded mmap regions
++   * without breaking MultiDevice host allocation ownership. */
++  const bool use_direct_host_alloc =
++      (type == MEM_READ_ONLY) ||
++      (type == MEM_GLOBAL && !(flags & MEM_FLAG_PER_DEVICE) &&
++       device->info.type == DEVICE_METAL && device->info.multi_devices.empty());
++  void *ptr = use_direct_host_alloc ? device->host_alloc_read_only(size) :
++                                      device->host_alloc(type, size);
+ 
+   if (ptr == nullptr) {
+     throw std::bad_alloc();
+diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
+index 1475edd2..b4b34f8a 100644
+--- a/intern/cycles/device/metal/bvh.mm
++++ b/intern/cycles/device/metal/bvh.mm
+@@ -6,6 +6,7 @@
+ 
+ #  include <algorithm>
+ #  include <chrono>
++#  include <cstring>
+ #  include <thread>
+ #  include <vector>
+ 
+@@ -419,67 +420,83 @@ static bool support_refit_blas()
+     /* Catmull-Rom duplicates both endpoints per strand and step. Indices are shared. */
+     const size_t numCurves = hair->num_curves();
+     const size_t numKeys = hair->num_keys();
+-    const size_t control_points = (numKeys + (linear ? 0 : 2 * numCurves)) * num_motion_steps;
+-    const size_t segments = numKeys - numCurves;
++    const size_t cp_per_step = numKeys + (linear ? 0 : 2 * numCurves);
++    const size_t control_points = cp_per_step * num_motion_steps;
++    const size_t segments = (numKeys > numCurves) ? (numKeys - numCurves) : 0;
++    if (segments == 0 || control_points == 0) {
++      return false;
++    }
++
++    /* Allocate shared MTLBuffers directly and write into [buf contents] with zero
++     * intermediate CPU std::vector staging copies (halving peak RAM on dense hair). */
++    cpBuffer = [mtl_device newBufferWithLength:control_points * sizeof(packed_float3)
++                                       options:MTLResourceStorageModeShared];
++    radiusBuffer = [mtl_device newBufferWithLength:control_points * sizeof(float)
++                                           options:MTLResourceStorageModeShared];
++    idxBuffer = [mtl_device newBufferWithLength:segments * sizeof(uint32_t)
++                                        options:MTLResourceStorageModeShared];
++    if (!cpBuffer || !radiusBuffer || !idxBuffer) {
++      [cpBuffer release];
++      [radiusBuffer release];
++      [idxBuffer release];
++      return false;
++    }
++
++    packed_float3 *cp_dst = static_cast<packed_float3 *>([cpBuffer contents]);
++    float *radius_dst = static_cast<float *>([radiusBuffer contents]);
++    uint32_t *idx_dst = static_cast<uint32_t *>([idxBuffer contents]);
+ 
+     MTLAccelerationStructureGeometryDescriptor *geomDesc;
+     if (num_motion_steps > 1) {
+       MTLAccelerationStructureMotionCurveGeometryDescriptor *geomDescCrv =
+           [MTLAccelerationStructureMotionCurveGeometryDescriptor descriptor];
+ 
+-      /* Gather the curve geometry. */
+-      std::vector<packed_float3> cpData;
+-      std::vector<int> idxData;
+-      std::vector<float> radiusData;
+-      cpData.reserve(control_points);
+-      radiusData.reserve(control_points);
+-      idxData.reserve(segments);
+-
+-      std::vector<int> step_offsets;
++      std::vector<size_t> step_offsets;
++      step_offsets.reserve(num_motion_steps);
++      size_t cp_count = 0;
++      size_t idx_count = 0;
+       for (size_t step = 0; step < num_motion_steps; ++step) {
+         const packed_float3 *keys = attr_P->data_at_time_step<packed_float3>(step,
+                                                                              num_motion_steps);
+         const float *radii = attr_R->data_at_time_step<float>(step, num_motion_steps);
+ 
+-        step_offsets.push_back(cpData.size());
++        step_offsets.push_back(cp_count);
+ 
+-        for (int c = 0; c < numCurves; ++c) {
++        for (size_t c = 0; c < numCurves; ++c) {
+           const Hair::Curve curve = hair->get_curve(c);
+-          int segCount = curve.num_segments();
+-          int firstKey = curve.first_key;
+-          uint64_t idxBase = cpData.size();
++          if (curve.num_keys <= 0) {
++            continue;
++          }
++          const int segCount = curve.num_segments();
++          const int firstKey = curve.first_key;
++          const size_t idxBase = cp_count;
+           if (!linear) {
+-            cpData.push_back(keys[firstKey]);
+-            radiusData.push_back(radii[firstKey]);
++            cp_dst[cp_count] = keys[firstKey];
++            radius_dst[cp_count] = radii[firstKey];
++            ++cp_count;
+           }
+-          for (int s = 0; s < segCount; ++s) {
+-            if (step == 0) {
+-              idxData.push_back(idxBase + s);
++          if (step == 0) {
++            for (int s = 0; s < segCount; ++s) {
++              idx_dst[idx_count++] = uint32_t(idxBase + s);
+             }
+-            cpData.push_back(keys[firstKey + s]);
+-            radiusData.push_back(radii[firstKey + s]);
+           }
+-          cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+-          radiusData.push_back(radii[firstKey + curve.num_keys - 1]);
++          memcpy(cp_dst + cp_count,
++                 keys + firstKey,
++                 size_t(curve.num_keys) * sizeof(packed_float3));
++          memcpy(radius_dst + cp_count,
++                 radii + firstKey,
++                 size_t(curve.num_keys) * sizeof(float));
++          cp_count += size_t(curve.num_keys);
+           if (!linear) {
+-            cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+-            radiusData.push_back(radii[firstKey + curve.num_keys - 1]);
++            const int lastKey = firstKey + curve.num_keys - 1;
++            cp_dst[cp_count] = keys[lastKey];
++            radius_dst[cp_count] = radii[lastKey];
++            ++cp_count;
+           }
+         }
+       }
+-
+-      /* Allocate and populate MTLBuffers for geometry. */
+-      idxBuffer = [mtl_device newBufferWithBytes:idxData.data()
+-                                          length:idxData.size() * sizeof(int)
+-                                         options:MTLResourceStorageModeShared];
+-
+-      cpBuffer = [mtl_device newBufferWithBytes:cpData.data()
+-                                         length:cpData.size() * sizeof(packed_float3)
+-                                        options:MTLResourceStorageModeShared];
+-
+-      radiusBuffer = [mtl_device newBufferWithBytes:radiusData.data()
+-                                             length:radiusData.size() * sizeof(float)
+-                                            options:MTLResourceStorageModeShared];
++      assert(cp_count <= control_points);
++      assert(idx_count <= segments);
+ 
+       std::vector<MTLMotionKeyframeData *> cp_ptrs;
+       std::vector<MTLMotionKeyframeData *> radius_ptrs;
+@@ -504,12 +521,12 @@ static bool support_refit_blas()
+                                                       count:radius_ptrs.size()];
+ 
+       /* controlPointCount should specify the *per-step* control point count. */
+-      geomDescCrv.controlPointCount = cpData.size() / num_motion_steps;
++      geomDescCrv.controlPointCount = cp_count / num_motion_steps;
+       geomDescCrv.controlPointStride = sizeof(packed_float3);
+       geomDescCrv.controlPointFormat = MTLAttributeFormatFloat3;
+       geomDescCrv.radiusStride = sizeof(float);
+       geomDescCrv.radiusFormat = MTLAttributeFormatFloat;
+-      geomDescCrv.segmentCount = idxData.size();
++      geomDescCrv.segmentCount = idx_count;
+       geomDescCrv.segmentControlPointCount = linear ? 2 : 4;
+       geomDescCrv.curveType = curve_type;
+       geomDescCrv.curveBasis = basis;
+@@ -530,57 +547,49 @@ static bool support_refit_blas()
+           [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+ 
+       const float *radiuses = hair->get_radius();
+-
+-      /* Gather the curve geometry. */
+-      std::vector<packed_float3> cpData;
+-      std::vector<int> idxData;
+-      std::vector<float> radiusData;
+-      cpData.reserve(control_points);
+-      radiusData.reserve(control_points);
+-      idxData.reserve(segments);
+       const packed_float3 *keys = hair->get_position();
+-      for (int c = 0; c < numCurves; ++c) {
++      size_t cp_count = 0;
++      size_t idx_count = 0;
++      for (size_t c = 0; c < numCurves; ++c) {
+         const Hair::Curve curve = hair->get_curve(c);
+-        int segCount = curve.num_segments();
+-        int firstKey = curve.first_key;
+-        uint64_t idxBase = cpData.size();
++        if (curve.num_keys <= 0) {
++          continue;
++        }
++        const int segCount = curve.num_segments();
++        const int firstKey = curve.first_key;
++        const size_t idxBase = cp_count;
+         if (!linear) {
+-          cpData.push_back(keys[firstKey]);
+-          radiusData.push_back(radiuses[firstKey]);
++          cp_dst[cp_count] = keys[firstKey];
++          radius_dst[cp_count] = radiuses[firstKey];
++          ++cp_count;
+         }
+         for (int s = 0; s < segCount; ++s) {
+-          idxData.push_back(idxBase + s);
+-          cpData.push_back(keys[firstKey + s]);
+-          radiusData.push_back(radiuses[firstKey + s]);
++          idx_dst[idx_count++] = uint32_t(idxBase + s);
+         }
+-        cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+-        radiusData.push_back(radiuses[firstKey + curve.num_keys - 1]);
++        memcpy(cp_dst + cp_count,
++               keys + firstKey,
++               size_t(curve.num_keys) * sizeof(packed_float3));
++        memcpy(radius_dst + cp_count,
++               radiuses + firstKey,
++               size_t(curve.num_keys) * sizeof(float));
++        cp_count += size_t(curve.num_keys);
+         if (!linear) {
+-          cpData.push_back(keys[firstKey + curve.num_keys - 1]);
+-          radiusData.push_back(radiuses[firstKey + curve.num_keys - 1]);
++          const int lastKey = firstKey + curve.num_keys - 1;
++          cp_dst[cp_count] = keys[lastKey];
++          radius_dst[cp_count] = radiuses[lastKey];
++          ++cp_count;
+         }
+       }
+-
+-      /* Allocate and populate MTLBuffers for geometry. */
+-      idxBuffer = [mtl_device newBufferWithBytes:idxData.data()
+-                                          length:idxData.size() * sizeof(int)
+-                                         options:MTLResourceStorageModeShared];
+-
+-      cpBuffer = [mtl_device newBufferWithBytes:cpData.data()
+-                                         length:cpData.size() * sizeof(packed_float3)
+-                                        options:MTLResourceStorageModeShared];
+-
+-      radiusBuffer = [mtl_device newBufferWithBytes:radiusData.data()
+-                                             length:radiusData.size() * sizeof(float)
+-                                            options:MTLResourceStorageModeShared];
++      assert(cp_count <= control_points);
++      assert(idx_count <= segments);
+ 
+       geomDescCrv.controlPointBuffer = cpBuffer;
+       geomDescCrv.radiusBuffer = radiusBuffer;
+-      geomDescCrv.controlPointCount = cpData.size();
++      geomDescCrv.controlPointCount = cp_count;
+       geomDescCrv.controlPointStride = sizeof(packed_float3);
+       geomDescCrv.controlPointFormat = MTLAttributeFormatFloat3;
+       geomDescCrv.controlPointBufferOffset = 0;
+-      geomDescCrv.segmentCount = idxData.size();
++      geomDescCrv.segmentCount = idx_count;
+       geomDescCrv.segmentControlPointCount = linear ? 2 : 4;
+       geomDescCrv.curveType = curve_type;
+       geomDescCrv.curveBasis = basis;
+diff --git a/intern/cycles/device/metal/device_impl.h b/intern/cycles/device/metal/device_impl.h
+index e0a271eb..7372f79e 100644
+--- a/intern/cycles/device/metal/device_impl.h
++++ b/intern/cycles/device/metal/device_impl.h
+@@ -170,7 +170,8 @@ class MetalDevice : public Device {
+   /* Only mappings still owned by a host allocation. Protected by metal_mem_map_mutex. */
+   struct HostMapping {
+     std::shared_ptr<void> pages;
+-    size_t size;
++    size_t logical_size;
++    size_t aligned_size;
+   };
+   map<void *, HostMapping> host_mappings;
+   void *host_alloc_read_only(size_t size) override;
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 3eeed7c6..3be13084 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -15,6 +15,16 @@
+ #  include "device/metal/device.h"
+ #  include "device/metal/device_impl.h"
+ 
++#  ifdef WITH_ALBEDO_PRB
++#    include "integrator/albedo_prb_host.h"
++#    include "scene/image.h"
++#    include "scene/light.h"
++#    include "scene/object.h"
++#    include "scene/shader.h"
++#    include "scene/shader_graph.h"
++#    include "scene/shader_nodes.h"
++#  endif
++
+ #  include "scene/scene.h"
+ 
+ #  include "session/display_driver.h"
+@@ -221,6 +231,10 @@
+   /* Cancel any async shader compilations that are in flight. */
+   cancel();
+ 
++#  ifdef WITH_ALBEDO_PRB
++  albedo_prb::clear_scene_meta(this);
++#  endif
++
+   /* This lock safeguards against destruction during use (see other uses of
+    * existing_devices_mutex). */
+   thread_scoped_lock lock(existing_devices_mutex);
+@@ -552,6 +566,7 @@
+ 
+     id<MTLDevice> mtlDevice;
+     string source;
++    string compiled_defines_md5;
+ 
+     /* Safely gather any state required for the MSL->AIR compilation. */
+     {
+@@ -575,6 +590,7 @@
+ 
+       mtlDevice = instance->mtlDevice;
+       source = instance->source[pso_type];
++      compiled_defines_md5 = instance->global_defines_md5[pso_type];
+     }
+ 
+     /* Perform the actual compilation using our cached context. The MetalDevice can safely destruct
+@@ -638,21 +654,31 @@
+       thread_scoped_lock lock(existing_devices_mutex);
+       if (MetalDevice *instance = get_device_by_ID(device_id, lock)) {
+         if (mtlLibrary) {
+-          if (error && [error localizedDescription]) {
+-            LOG_WARNING << "MSL compilation messages: "
+-                        << [[error localizedDescription] UTF8String];
++          if (instance->global_defines_md5[pso_type] != compiled_defines_md5) {
++            metal_printf("Ignoring stale %s compilation result - defines changed",
++                         kernel_type_as_string(pso_type));
++            [mtlLibrary release];
+           }
++          else {
++            if (error && [error localizedDescription]) {
++              LOG_WARNING << "MSL compilation messages: "
++                          << [[error localizedDescription] UTF8String];
++            }
+ 
+-          instance->mtlLibrary[pso_type] = mtlLibrary;
++            instance->mtlLibrary[pso_type] = mtlLibrary;
+ 
+-          starttime = time_dt();
+-          MetalDeviceKernels::load(instance, pso_type);
++            starttime = time_dt();
++            MetalDeviceKernels::load(instance, pso_type);
++          }
+         }
+         else {
+           NSString *err = [error localizedDescription];
+           instance->set_error(string_printf("Failed to compile library:\n%s", [err UTF8String]));
+         }
+       }
++      else if (mtlLibrary) {
++        [mtlLibrary release];
++      }
+     }
+ 
+     if (starttime && blocking_pso_build) {
+@@ -703,17 +729,22 @@
+       [mtlDevice hasUnifiedMemory])
+   {
+     const char *flag = std::getenv("CYCLES_ALBEDO_METAL_NOCOPY");
+-    const size_t page_size = getpagesize();
+-    if (flag && std::strcmp(flag, "1") == 0 && size % page_size == 0 &&
+-        size <= [mtlDevice maxBufferLength])
++    const size_t page_size = size_t(getpagesize());
++    if (flag && std::strcmp(flag, "1") == 0 && page_size > 0 && size >= page_size &&
++        size <= SIZE_MAX - (page_size - 1))
+     {
+-      /* A single, private VM region. Never wrap pages shared with a heap allocator. */
+-      void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+-      if (ptr != MAP_FAILED) {
+-        std::shared_ptr<void> pages(ptr, [size](void *p) { munmap(p, size); });
+-        std::lock_guard<std::recursive_mutex> lock(metal_mem_map_mutex);
+-        host_mappings.emplace(ptr, HostMapping{std::move(pages), size});
+-        return ptr;
++      const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
++      if (aligned_size <= [mtlDevice maxBufferLength]) {
++        /* A single, private page-rounded VM region. Never wrap pages shared with a heap
++         * allocator. MAP_ANON zeroes the tail padding [size, aligned_size). */
++        void *ptr = mmap(
++            nullptr, aligned_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        if (ptr != MAP_FAILED) {
++          std::shared_ptr<void> pages(ptr, [aligned_size](void *p) { munmap(p, aligned_size); });
++          std::lock_guard<std::recursive_mutex> lock(metal_mem_map_mutex);
++          host_mappings.emplace(ptr, HostMapping{std::move(pages), size, aligned_size});
++          return ptr;
++        }
+       }
+     }
+   }
+@@ -723,7 +754,7 @@
+ 
+ void MetalDevice::host_free(const MemoryType type, void *ptr, const size_t size)
+ {
+-  if (type == MEM_READ_ONLY) {
++  if (type == MEM_READ_ONLY || type == MEM_GLOBAL) {
+     std::lock_guard<std::recursive_mutex> lock(metal_mem_map_mutex);
+     if (host_mappings.erase(ptr)) {
+       return; /* Abandoned before upload or copied by the fallback path. */
+@@ -734,24 +765,27 @@
+ 
+ id<MTLBuffer> MetalDevice::take_host_mapping(device_memory &mem, const size_t size)
+ {
+-  const size_t page_size = getpagesize();
++  const size_t page_size = size_t(getpagesize());
+   if (mem.device != this || !mem.host_pointer || mem.shared_pointer || mem.shared_counter ||
+-      !size || size % page_size || uintptr_t(mem.host_pointer) % page_size)
++      !size || !page_size || uintptr_t(mem.host_pointer) % page_size)
+   {
+     return nil;
+   }
+ 
+   std::lock_guard<std::recursive_mutex> lock(metal_mem_map_mutex);
+   const auto it = host_mappings.find(mem.host_pointer);
+-  if (it == host_mappings.end() || it->second.size != size) {
++  if (it == host_mappings.end() || it->second.logical_size != size ||
++      it->second.aligned_size < size || (it->second.aligned_size % page_size) != 0)
++  {
+     return nil;
+   }
+ 
+   /* Metal copies the block on success. Its strong reference outlives both device_memory
+    * and MetalDevice. A failed creation leaves the host reference intact for memcpy. */
+   const std::shared_ptr<void> pages = it->second.pages;
++  const size_t aligned_size = it->second.aligned_size;
+   id<MTLBuffer> buffer = [mtlDevice newBufferWithBytesNoCopy:mem.host_pointer
+-                                                    length:size
++                                                    length:aligned_size
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:^(void *, NSUInteger) {
+                                                  (void)pages;
+@@ -779,7 +813,9 @@
+         options = MTLResourceStorageModePrivate;
+       }
+ 
+-      if (mem.type == MEM_READ_ONLY) {
++      if (mem.type == MEM_READ_ONLY ||
++          (mem.type == MEM_GLOBAL && !(mem.flags & MEM_FLAG_PER_DEVICE)))
++      {
+         metal_buffer = take_host_mapping(mem, size);
+       }
+       if (!metal_buffer) {
+@@ -912,8 +948,9 @@
+ {
+   /* host_only_resize() preserves the old shared allocation for outstanding reads.
+    * The next upload is the documented idle point for replacing that allocation. */
+-  if (mem.type == MEM_READ_ONLY && mem.device_pointer && mem.shared_pointer &&
+-      mem.host_pointer != mem.shared_pointer && mem.shared_counter == 1 && mem.is_resident(this))
++  if ((mem.type == MEM_READ_ONLY || mem.type == MEM_GLOBAL) && mem.device_pointer &&
++      mem.shared_pointer && mem.host_pointer != mem.shared_pointer && mem.shared_counter == 1 &&
++      mem.is_resident(this))
+   {
+     generic_free(mem);
+   }
+@@ -1060,6 +1097,76 @@
+ 
+ void MetalDevice::optimize_for_scene(Scene *scene)
+ {
++#  ifdef WITH_ALBEDO_PRB
++  if (scene) {
++    albedo_prb::SceneMeta meta;
++    meta.shaders.reserve(scene->shaders.size());
++    for (const Shader *shader : scene->shaders) {
++      meta.shaders.emplace_back((shader && !shader->name.empty()) ? shader->name.c_str() : "");
++    }
++
++    /* Match LightManager::device_update_lights() exact slot assignment:
++     * enabled non-portal lights at [0, num_lights), portals at [num_lights, num_lights + num_portals). */
++    const int num_lights = scene->dscene.data.integrator.num_lights;
++    const int num_portals = scene->dscene.data.integrator.num_portals;
++    const size_t total_lights = size_t(max(0, num_lights + num_portals));
++    meta.lights.resize(total_lights);
++    int light_index = 0;
++    int portal_index = max(0, num_lights);
++    for (const Object *object : scene->objects) {
++      if (!object || !object->get_geometry() || !object->get_geometry()->is_light()) {
++        continue;
++      }
++      const Light *light = static_cast<const Light *>(object->get_geometry());
++      const char *obj_name = !object->name.empty() ? object->name.c_str() : "";
++      const char *data_name = !light->name.empty() ? light->name.c_str() : "";
++      const char *best_name = (obj_name[0] != '\0') ? obj_name : data_name;
++      if (light->is_portal_light()) {
++        if (size_t(portal_index) < total_lights) {
++          meta.lights[portal_index] = {best_name, obj_name, data_name, true};
++        }
++        portal_index++;
++      }
++      else if (light->get_is_enabled()) {
++        if (size_t(light_index) < total_lights) {
++          meta.lights[light_index] = {best_name, obj_name, data_name, false};
++        }
++        light_index++;
++      }
++    }
++
++    const size_t num_images = scene->dscene.image_textures.size();
++    meta.images.resize(num_images);
++    for (size_t i = 0; i < num_images; i++) {
++      meta.images[i].slot = uint32_t(i);
++    }
++    for (const Shader *shader : scene->shaders) {
++      if (!shader || !shader->graph) {
++        continue;
++      }
++      for (const ShaderNode *node : shader->graph->nodes) {
++        if (!node || node->special_type != SHADER_SPECIAL_TYPE_IMAGE_SLOT) {
++          continue;
++        }
++        const auto *img_node = static_cast<const ImageSlotTextureNode *>(node);
++        set<const ImageSingle *> singles;
++        img_node->handle.add_to_set(singles);
++        for (const ImageSingle *single : singles) {
++          if (single && single->image_texture_id >= 0 &&
++              size_t(single->image_texture_id) < num_images)
++          {
++            auto &entry = meta.images[single->image_texture_id];
++            if (entry.name.empty() && single->loader) {
++              entry.name = single->loader->name();
++            }
++          }
++        }
++      }
++    }
++    albedo_prb::set_scene_meta(this, std::move(meta));
++  }
++#  endif
++
+   MetalPipelineType specialization_level = kernel_specialization_level;
+ 
+   if (!scene->params.background) {
+@@ -1107,12 +1214,54 @@
+ {
+   if (strcmp(name, "data") == 0) {
+     assert(size == sizeof(KernelData));
+-    memcpy((uint8_t *)&launch_params->data, host, sizeof(KernelData));
+ 
+-    /* Refresh the kernels_md5 checksums for specialized kernel sets. */
+-    for (int level = 1; level <= int(kernel_specialization_level); level++) {
+-      refresh_source_and_kernels_md5(MetalPipelineType(level));
++#  ifdef WITH_ALBEDO_PRB
++    /* Allow toggling PRB on/off inside a resident worker without restarting Blender.
++     * Ordinary renders stay on zero-PRB PSOs cached in ShaderCache; when PRB env vars
++     * change, drain any in-flight shader compilations before updating launch_params->data
++     * and refreshing MD5 digests so no older compile can read mutating launch_params->data
++     * or publish under the refreshed PRB digest. */
++    bool prb_defines_changed = false;
++    {
++      thread_scoped_lock lock(existing_devices_mutex);
++      const string generic_defines_md5 = preprocess_source(PSO_GENERIC, kernel_features);
++      prb_defines_changed = !global_defines_md5[PSO_GENERIC].empty() &&
++                            global_defines_md5[PSO_GENERIC] != generic_defines_md5;
++    }
++    if (prb_defines_changed) {
++      MetalDeviceKernels::wait_for_all();
++    }
++#  endif
++
++    bool need_load_generic = false;
++    {
++      /* Copy launch_params->data and refresh kernels_md5 together under existing_devices_mutex
++       * so async compile threads never observe mismatched KernelData and kernels_md5. */
++      thread_scoped_lock lock(existing_devices_mutex);
++      memcpy((uint8_t *)&launch_params->data, host, sizeof(KernelData));
++
++#  ifdef WITH_ALBEDO_PRB
++      const string generic_defines_md5 = preprocess_source(PSO_GENERIC, kernel_features);
++      if (!global_defines_md5[PSO_GENERIC].empty() &&
++          global_defines_md5[PSO_GENERIC] != generic_defines_md5)
++      {
++        refresh_source_and_kernels_md5(PSO_GENERIC);
++        need_load_generic = MetalDeviceKernels::should_load_kernels(this, PSO_GENERIC);
++      }
++#  endif
++
++      /* Refresh the kernels_md5 checksums for specialized kernel sets. */
++      for (int level = 1; level <= int(kernel_specialization_level); level++) {
++        refresh_source_and_kernels_md5(MetalPipelineType(level));
++      }
++    }
++
++#  ifdef WITH_ALBEDO_PRB
++    if (need_load_generic) {
++      compile_and_load(this->device_id, PSO_GENERIC);
++      MetalDeviceKernels::wait_for_all();
+     }
++#  endif
+     return;
+   }
+ 
+diff --git a/intern/cycles/device/metal/queue.mm b/intern/cycles/device/metal/queue.mm
+index 6588178d..c899973b 100644
+--- a/intern/cycles/device/metal/queue.mm
++++ b/intern/cycles/device/metal/queue.mm
+@@ -15,6 +15,7 @@
+ 
+ #  include "util/path.h"
+ #  include "util/string.h"
++#  include "util/system.h"
+ #  include "util/time.h"
+ 
+ CCL_NAMESPACE_BEGIN
+@@ -258,23 +259,53 @@
+ 
+ int MetalDeviceQueue::num_concurrent_states(const size_t state_size) const
+ {
+-  size_t state_count = 4194304;
+-
+-  /* Increasing the state count doesn't notably benefit M1-family systems. */
+-  if (MetalInfo::get_apple_gpu_architecture(metal_device_->mtlDevice) != APPLE_M1) {
+-    const size_t max_recommended_working_set =
+-        [metal_device_->mtlDevice recommendedMaxWorkingSetSize];
+-
++  const AppleGPUArchitecture arch = MetalInfo::get_apple_gpu_architecture(
++      metal_device_->mtlDevice);
++  const size_t max_recommended_working_set =
++      [metal_device_->mtlDevice recommendedMaxWorkingSetSize];
++  const size_t physical_ram = system_physical_ram();
++  constexpr size_t kConstrainedWorkingSetBytes = (65ULL * 1024 * 1024 * 1024) / 10; /* 6.5 GiB */
++  constexpr size_t kConstrainedPhysicalRamBytes = 10ULL * 1024 * 1024 * 1024;       /* 10 GiB */
++  const bool is_constrained_ram = (max_recommended_working_set <= kConstrainedWorkingSetBytes) ||
++                                  (physical_ram > 0 && physical_ram <= kConstrainedPhysicalRamBytes);
++
++  const char *env_max_paths = getenv("CYCLES_ALBEDO_MAX_PATHS");
++  const char *env_working_set_pct = getenv("CYCLES_METAL_WORKING_SET_PERCENT");
++  const bool explicit_max_paths = (env_max_paths != nullptr && *env_max_paths != '\0');
++  const bool explicit_working_set_pct = (env_working_set_pct != nullptr &&
++                                         *env_working_set_pct != '\0');
++
++  /* On <= 10 GiB Apple Silicon unified-memory machines, cap default initial path states
++   * to 2,097,152 (50% of 4,194,304) to save hundreds of MiB across integrator SoA,
++   * shadow states, NRC anchors, and PRB shadow slots without fragmenting wavefront dispatches. */
++  size_t state_count = (is_constrained_ram && !explicit_working_set_pct) ? 2097152 : 4194304;
++  if (explicit_max_paths) {
++    const long long parsed = atoll(env_max_paths);
++    if (parsed >= 65536) {
++      state_count = size_t(parsed);
++    }
++  }
++  else if (is_constrained_ram && !explicit_working_set_pct) {
++    metal_printf("Capping default path state count to %zu for <= 10 GiB unified memory",
++                 state_count);
++  }
++
++  /* Always enforce working-set safety on constrained RAM machines or non-M1 GPUs.
++   * Increasing the state count doesn't notably benefit M1-family or constrained-RAM systems. */
++  if (arch != APPLE_M1 || is_constrained_ram || explicit_max_paths || explicit_working_set_pct) {
+     /* Only use 90% of available working set for safety. */
+     size_t percent = 90;
+-    if (auto *str = getenv("CYCLES_METAL_WORKING_SET_PERCENT")) {
+-      percent = atoi(str);
++    if (explicit_working_set_pct) {
++      const int parsed = atoi(env_working_set_pct);
++      if (parsed > 0) {
++        percent = size_t(min(parsed, 100));
++      }
+     }
+ 
+     const size_t max_working_set = (max_recommended_working_set * percent) / 100;
+     size_t max_safe_state_count = 0;
+ 
+-    if (stats_.mem_used < max_working_set) {
++    if (state_size > 0 && stats_.mem_used < max_working_set) {
+       const size_t headroom = max_working_set - stats_.mem_used;
+       max_safe_state_count = headroom / state_size;
+     }
+@@ -291,7 +322,7 @@
+             double(max_safe_state_count) / double(state_count) * 100.0);
+         state_count = max_safe_state_count;
+       }
+-      else {
++      else if (arch != APPLE_M1 && !is_constrained_ram && !explicit_max_paths) {
+         /* Aggressive safety margin: only grow if it leaves us at < 50% max working set
+          * utilization. */
+         size_t grow_percent = 50;
+@@ -319,7 +350,7 @@
+       state_count = 0;
+     }
+   }
+-  return state_count;
++  return int(min(state_count, size_t(INT_MAX)));
+ }
+ 
+ int MetalDeviceQueue::num_concurrent_busy_states(const size_t state_size) const
+@@ -330,6 +361,14 @@
+ 
+ int MetalDeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shaders) const
+ {
++  if (const char *env_sort_partition = getenv("CYCLES_METAL_SORT_PARTITION_ELEMENTS")) {
++    const int sort_partition_elements = atoi(env_sort_partition);
++    if (max_scene_shaders < 300 && sort_partition_elements > 0) {
++      return max(max_num_paths / sort_partition_elements, 1);
++    }
++    return 1;
++  }
++
+   int sort_partition_elements = MetalInfo::optimal_sort_partition_elements();
+   /* Sort partitioning becomes less effective when more shaders are in the wavefront. In lieu of
+    * a more sophisticated heuristic we simply disable sort partitioning if the shader count is
+diff --git a/intern/cycles/integrator/albedo_prb_host.cpp b/intern/cycles/integrator/albedo_prb_host.cpp
+index 311b3408..b4fad91d 100644
+--- a/intern/cycles/integrator/albedo_prb_host.cpp
++++ b/intern/cycles/integrator/albedo_prb_host.cpp
+@@ -132,6 +132,124 @@ bool publish(const char *path, Counts counts, std::span<const float> gradients)
+   return false;
+ }
+ 
++static void json_append_escaped(std::string &out, const std::string &value)
++{
++  out.push_back('"');
++  for (const unsigned char ch : value) {
++    switch (ch) {
++      case '"':
++        out += "\\\"";
++        break;
++      case '\\':
++        out += "\\\\";
++        break;
++      case '\b':
++        out += "\\b";
++        break;
++      case '\f':
++        out += "\\f";
++        break;
++      case '\n':
++        out += "\\n";
++        break;
++      case '\r':
++        out += "\\r";
++        break;
++      case '\t':
++        out += "\\t";
++        break;
++      default:
++        if (ch < 0x20) {
++          char hex[7];
++          std::snprintf(hex, sizeof(hex), "\\u%04x", unsigned(ch));
++          out += hex;
++        }
++        else {
++          out.push_back(char(ch));
++        }
++        break;
++    }
++  }
++  out.push_back('"');
++}
++
++bool publish_meta_json(const char *grad_path, Counts counts, const SceneMeta &meta)
++{
++  if (!grad_path || !*grad_path) {
++    return false;
++  }
++
++  std::string json;
++  json.reserve(512 + meta.shaders.size() * 48 + meta.lights.size() * 96 +
++               meta.images.size() * 96);
++  json += "{\n";
++  json += "  \"format\": \"ALBEDOGR\",\n";
++  json += "  \"version\": 1,\n";
++  json += "  \"counts\": {\n";
++  json += "    \"materials\": " + std::to_string(counts.materials) + ",\n";
++  json += "    \"texels\": " + std::to_string(counts.texels) + ",\n";
++  json += "    \"lights\": " + std::to_string(counts.lights) + ",\n";
++  json += "    \"normals\": " + std::to_string(counts.normals) + "\n";
++  json += "  },\n";
++
++  json += "  \"shaders\": [\n";
++  for (uint32_t i = 0; i < counts.materials; i++) {
++    const std::string &name = (i < meta.shaders.size()) ? meta.shaders[i] : std::string();
++    json += "    {\"index\": " + std::to_string(i) + ", \"name\": ";
++    json_append_escaped(json, name);
++    json += (i + 1 < counts.materials) ? "},\n" : "}\n";
++  }
++  json += "  ],\n";
++
++  json += "  \"lights\": [\n";
++  for (uint32_t i = 0; i < counts.lights; i++) {
++    const SceneMeta::LightEntry entry = (i < meta.lights.size()) ? meta.lights[i] :
++                                                                   SceneMeta::LightEntry{};
++    json += "    {\"index\": " + std::to_string(i) + ", \"name\": ";
++    json_append_escaped(json, entry.name);
++    json += ", \"object_name\": ";
++    json_append_escaped(json, entry.object_name);
++    json += ", \"data_name\": ";
++    json_append_escaped(json, entry.data_name);
++    json += ", \"is_portal\": ";
++    json += entry.is_portal ? "true" : "false";
++    json += (i + 1 < counts.lights) ? "},\n" : "}\n";
++  }
++  json += "  ],\n";
++
++  json += "  \"images\": [\n";
++  for (size_t i = 0; i < meta.images.size(); i++) {
++    const auto &img = meta.images[i];
++    json += "    {\"slot\": " + std::to_string(img.slot) + ", \"name\": ";
++    json_append_escaped(json, img.name);
++    json += ", \"width\": " + std::to_string(img.width) +
++            ", \"height\": " + std::to_string(img.height) +
++            ", \"texel_offset\": " + std::to_string(img.texel_offset);
++    json += (i + 1 < meta.images.size()) ? "},\n" : "}\n";
++  }
++  json += "  ]\n";
++  json += "}\n";
++
++  const std::string meta_path = std::string(grad_path) + ".meta.json";
++  std::string temporary = meta_path + ".XXXXXX";
++  const int fd = mkstemp(temporary.data());
++  if (fd < 0) {
++    return false;
++  }
++  FILE *file = fdopen(fd, "wb");
++  if (file) {
++    const bool ok = std::fwrite(json.data(), 1, json.size(), file) == json.size();
++    if (std::fclose(file) == 0 && ok && std::rename(temporary.c_str(), meta_path.c_str()) == 0) {
++      return true;
++    }
++  }
++  else {
++    close(fd);
++  }
++  unlink(temporary.c_str());
++  return false;
++}
++
+ }  // namespace albedo_prb
+ 
+ #ifdef WITH_ALBEDO_PRB
+@@ -141,9 +259,13 @@ bool publish(const char *path, Counts counts, std::span<const float> gradients)
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+-/* The ordinary scheduler is used twice. Its non-null binding prevents recursive
+- * entry. Progressive renders retain one fixed-size total per camera sample and
+- * replay the completed prefix, so the adjoint always belongs to the current mean. */
++/* Two-phase memory-bounded radiometric PRB:
++ *   Phase 1 renders the full-spp forward image to obtain exact dL/dI = (I_mean - I_target) / N
++ *   without allocating an unbounded W*H*spp totals buffer or host duplicate copy.
++ *   Phase 2 replays in deterministic Sobol sample chunks capped by CYCLES_ALBEDO_PRB_MAX_MEM_MB
++ *   (default 128 MiB), accumulating gradients into persistent parameter buffers.
++ *   When the entire single-shot render fits inside one chunk, Phase 1 records totals directly
++ *   so small/medium renders still execute in just 2 passes with zero extra cost. */
+ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+                                           int start,
+                                           int count,
+@@ -154,13 +276,13 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+   if (!target || !*target || !output || !*output || device_->info.type != DEVICE_METAL) {
+     return false;
+   }
++  /* Never retain a duplicate host totals copy. */
++  albedo_prb_totals_.free_memory();
++
+   const BufferParams &b = effective_buffer_params_;
+   KernelData data = device_scene_->data;
+   const KernelFilm &film = data.film;
+   const KernelIntegrator &integrator = data.integrator;
+-  if (start == offset) {
+-    albedo_prb_totals_.free_memory();
+-  }
+   if (has_multiple_works() || data.bake.use || b.width != b.full_width ||
+       b.height != b.full_height || b.full_x || b.full_y || b.offset ||
+       b.stride != b.width || b.pass_stride != film.pass_stride ||
+@@ -180,13 +302,12 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+     return true;
+   }
+   const uint64_t pixels = rgb.size() / 3;
+-  const uint64_t samples = start - offset + count;
++  const uint64_t samples = uint64_t(start - offset) + uint64_t(count);
+   const uint64_t stride = integrator.sample_clamp_direct < FLT_MAX ||
+                                   integrator.sample_clamp_indirect < FLT_MAX ?
+                               9 :
+                               3;
+   const uint64_t shadows = (data.kernel_features & KERNEL_FEATURE_AO_PASS) ? 2 : 1;
+-  const uint64_t slots = std::min<uint64_t>(max_num_paths_, pixels * samples * shadows);
+   const uint64_t images = device_scene_->image_textures.size();
+   uint64_t texels = 0;
+   for (size_t i = 0; i < images; i++) {
+@@ -207,11 +328,51 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+                                      uint(texels),
+                                      uint(device_scene_->lights.size()),
+                                      uint(device_scene_->attributes_normal.size())};
+-  const uint64_t totals = pixels * samples * stride;
+-  const uint64_t words = PRB_HEADER + images + 4 * pixels + totals +
++
++  /* Compute bounded sample chunk size for PRB_TOTAL (default budget: 128 MiB). */
++  uint64_t budget_mb = 128;
++  if (const char *env_mb = std::getenv("CYCLES_ALBEDO_PRB_MAX_MEM_MB")) {
++    const long long parsed = std::atoll(env_mb);
++    if (parsed > 0) {
++      budget_mb = uint64_t(parsed);
++    }
++  }
++  const uint64_t max_budget_mb = std::numeric_limits<uint64_t>::max() / (1024ULL * 1024ULL);
++  const uint64_t budget_bytes = std::min(budget_mb, max_budget_mb) * 1024ULL * 1024ULL;
++  const uint64_t floats_per_sample = pixels * stride;
++  const uint64_t bytes_per_sample = floats_per_sample * sizeof(float);
++  const uint64_t single_sample_cap_bytes = std::max<uint64_t>(budget_bytes,
++                                                              256ULL * 1024ULL * 1024ULL);
++  if (bytes_per_sample > single_sample_cap_bytes) {
++    device_->set_error("PRB single-sample totals exceed CYCLES_ALBEDO_PRB_MAX_MEM_MB budget");
++    return true;
++  }
++  uint64_t chunk_samples = std::max<uint64_t>(
++      1ULL,
++      std::min<uint64_t>(samples, budget_bytes / std::max<uint64_t>(bytes_per_sample, 1ULL)));
++
++  /* Ensure total work buffer words remain within 32-bit PRB header offset range. */
++  uint64_t slots = std::min<uint64_t>(uint64_t(max_num_paths_), pixels * chunk_samples * shadows);
++  const uint64_t fixed_words = PRB_HEADER + images + 4 * pixels +
++                               slots * (sizeof(PrbShadow) / 4) + counts.floats();
++  if (fixed_words >= uint64_t(INT_MAX)) {
++    device_->set_error("PRB fixed metadata exceeds index range");
++    return true;
++  }
++  const uint64_t max_chunk_by_words = (uint64_t(INT_MAX) - fixed_words) /
++                                      std::max<uint64_t>(floats_per_sample, 1ULL);
++  if (max_chunk_by_words == 0) {
++    device_->set_error("PRB single-sample totals buffer exceeds index range");
++    return true;
++  }
++  chunk_samples = std::min<uint64_t>(chunk_samples, max_chunk_by_words);
++  slots = std::min<uint64_t>(uint64_t(max_num_paths_), pixels * chunk_samples * shadows);
++
++  const uint64_t max_totals = pixels * chunk_samples * stride;
++  const uint64_t words = PRB_HEADER + images + 4 * pixels + max_totals +
+                          slots * (sizeof(PrbShadow) / 4) + counts.floats();
+-  if (words > INT_MAX || albedo_prb_totals_.size() != pixels * (start - offset) * stride) {
+-    device_->set_error("PRB buffer exceeds index range or sample prefix is discontinuous");
++  if (words > uint64_t(INT_MAX)) {
++    device_->set_error("PRB buffer exceeds index range");
+     return true;
+   }
+ 
+@@ -225,26 +386,25 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+   uint layout[PRB_HEADER] = {};
+   data.integrator.albedo_prb_pixels = int(pixels);
+   data.integrator.albedo_prb_first = int(offset);
+-  data.integrator.albedo_prb_samples = int(samples);
+-  layout[PRB_SLOTS] = slots;
++  data.integrator.albedo_prb_samples = int(chunk_samples);
++  layout[PRB_SLOTS] = uint(slots);
+   layout[PRB_IMAGES] = PRB_HEADER;
+-  layout[PRB_COUNT] = PRB_HEADER + images;
+-  layout[PRB_DELTA] = layout[PRB_COUNT] + pixels;
+-  layout[PRB_TOTAL] = layout[PRB_DELTA] + 3 * pixels;
+-  layout[PRB_TOTAL_STRIDE] = stride;
+-  layout[PRB_SHADOW] = layout[PRB_TOTAL] + totals;
+-  layout[PRB_MATERIAL] = words - counts.floats();
+-  layout[PRB_TEXEL] = layout[PRB_MATERIAL] + 7 * counts.materials;
+-  layout[PRB_LIGHT] = layout[PRB_TEXEL] + 3 * counts.texels;
+-  layout[PRB_NORMAL] = layout[PRB_LIGHT] + 4 * counts.lights;
++  layout[PRB_COUNT] = uint(PRB_HEADER + images);
++  layout[PRB_DELTA] = uint(layout[PRB_COUNT] + pixels);
++  layout[PRB_TOTAL] = uint(layout[PRB_DELTA] + 3 * pixels);
++  layout[PRB_TOTAL_STRIDE] = uint(stride);
++  layout[PRB_SHADOW] = uint(layout[PRB_TOTAL] + max_totals);
++  layout[PRB_MATERIAL] = uint(words - counts.floats());
++  layout[PRB_TEXEL] = uint(layout[PRB_MATERIAL] + 7 * counts.materials);
++  layout[PRB_LIGHT] = uint(layout[PRB_TEXEL] + 3 * counts.texels);
++  layout[PRB_NORMAL] = uint(layout[PRB_LIGHT] + 4 * counts.lights);
+   std::memcpy(storage, layout, sizeof(layout));
+   uint base = 0;
+   for (size_t i = 0; i < images; i++) {
+     storage[PRB_HEADER + i] = std::bit_cast<float>(base);
+     const KernelImageTexture &t = device_scene_->image_textures[i];
+-    base += t.width * t.height;
++    base += uint(t.width * t.height);
+   }
+-  std::copy(albedo_prb_totals_.begin(), albedo_prb_totals_.end(), storage + layout[PRB_TOTAL]);
+   work.copy_to_device();
+   if (!work.device_pointer || device_->have_error()) {
+     return true;
+@@ -252,6 +412,7 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+ 
+   /* The first Metal upload may replace the host allocation by shared storage. */
+   storage = work.data();
++  float *path_totals = storage + layout[PRB_TOTAL];
+   SCOPED_DEFER({
+     integrator_state_gpu_.albedo_prb = nullptr;
+     device_->const_copy_to("integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
+@@ -263,18 +424,27 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+     device_->const_copy_to("integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
+     device_->const_copy_to("data", &data, sizeof(data));
+   };
+-  bind(1);
++
++  /* Fast single-chunk direct path: when the whole single-shot render fits inside the memory
++   * budget, record totals directly during Phase 1 so we only run 2 passes instead of 3. */
++  const bool single_chunk_direct = (start == offset && chunk_samples == samples);
++
++  /* Phase 1: Render forward image (and direct totals when single_chunk_direct). */
++  bind(single_chunk_direct ? 1 : 0);
+   render_samples(statistics, start, count, offset);
+   if (is_cancel_requested() || device_->have_error() || !copy_render_buffers_from_device()) {
+     return true;
+   }
+-  work.copy_from_device();
+-  if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
+-    device_->set_error("PRB forward path index out of bounds");
+-    return true;
++  if (single_chunk_direct) {
++    work.copy_from_device();
++    if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
++      device_->set_error("PRB forward path index out of bounds");
++      return true;
++    }
+   }
++
+   const float *film_data = buffers_->buffer.data();
+-  std::vector<uint32_t> per_pixel(pixels, uint(samples));
++  std::vector<uint32_t> per_pixel(pixels, uint32_t(samples));
+   if (film.pass_sample_count != PASS_UNUSED) {
+     for (size_t i = 0; i < pixels; i++) {
+       per_pixel[i] = std::bit_cast<uint>(film_data[i * film.pass_stride + film.pass_sample_count]);
+@@ -284,7 +454,6 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+       }
+     }
+   }
+-  std::memcpy(storage + layout[PRB_COUNT], per_pixel.data(), pixels * sizeof(uint));
+   const double loss = albedo_prb::mse(film_data + film.pass_combined,
+                                       film.pass_stride,
+                                       film.exposure,
+@@ -295,48 +464,174 @@ bool PathTraceWorkGPU::render_albedo_prb(RenderStatistics &statistics,
+     device_->set_error("Invalid PRB forward film");
+     return true;
+   }
+-  float *path_totals = storage + layout[PRB_TOTAL];
+-  albedo_prb_totals_.assign(path_totals, path_totals + totals);
+-  work.copy_to_device();
+ 
+-  /* A fresh film also resets the atomic sample counter. Cycles regenerates exactly
+-   * the same camera seeds and stateless Sobol-Burley dimensions at each vertex. */
++  /* Phase 2: Bounded sample-chunk replay accumulating gradients into PRB_MATERIAL..PRB_NORMAL.
++   * Reuse a single scratch RenderBuffers and tiny 4 B/px per-pixel scale array for parity check. */
+   auto scratch = make_unique<RenderBuffers>(device_);
+   scratch->reset(buffers_->params);
+-  scratch->zero();
+   if (device_->have_error()) {
+     return true;
+   }
+-  bind(2);
+-  buffers_.swap(scratch);
+-  RenderStatistics replay_stats;
+-  render_samples(replay_stats, offset, int(samples), offset);
+-  buffers_.swap(scratch);
+-  if (is_cancel_requested() || device_->have_error() || !queue_->synchronize()) {
+-    return true;
+-  }
+-  work.copy_from_device();
+-  if (!std::bit_cast<uint>(storage[PRB_ACK])) {
+-    device_->set_error("Set both PRB paths before Metal kernel compilation");
++  std::vector<uint32_t> chunk_counts(pixels);
++  std::vector<float> pixel_max(pixels);
++
++  auto record_active_max = [&](uint64_t chunk_len, const std::vector<uint32_t> &counts_for_chunk) {
++    std::fill(pixel_max.begin(), pixel_max.end(), 0.0f);
++    for (uint64_t s = 0; s < chunk_len; s++) {
++      const float *sample_base = path_totals + (s * pixels) * stride;
++      for (uint64_t p = 0; p < pixels; p++) {
++        if (s >= counts_for_chunk[p]) {
++          continue;
++        }
++        const float *slot = sample_base + p * stride;
++        float m = pixel_max[p];
++        for (uint64_t k = 0; k < stride; k++) {
++          if (!std::isfinite(slot[k])) {
++            return false;
++          }
++          m = std::max(m, std::abs(slot[k]));
++        }
++        pixel_max[p] = m;
++      }
++    }
+     return true;
+-  }
+-  if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
+-    device_->set_error("Unsupported PRB shader configuration or invalid path index (flags " +
+-                       std::to_string(std::bit_cast<uint>(storage[PRB_ERROR])) + ")");
++  };
++
++  auto verify_replay_residual = [&](uint64_t chunk_len,
++                                    const std::vector<uint32_t> &counts_for_chunk) {
++    for (uint64_t s = 0; s < chunk_len; s++) {
++      const float *sample_base = path_totals + (s * pixels) * stride;
++      for (uint64_t p = 0; p < pixels; p++) {
++        if (s >= counts_for_chunk[p]) {
++          continue;
++        }
++        const float limit = 1.0e-4f * (1.0f + pixel_max[p]);
++        const float *slot = sample_base + p * stride;
++        for (uint64_t k = 0; k < stride; k++) {
++          if (!std::isfinite(slot[k]) || std::abs(slot[k]) > limit) {
++            return false;
++          }
++        }
++      }
++    }
+     return true;
+-  }
+-  for (size_t i = 0; i < totals; i++) {
+-    if (!std::isfinite(path_totals[i]) ||
+-        std::abs(path_totals[i]) > 1.0e-4f * (1 + std::abs(albedo_prb_totals_[i])))
+-    {
++  };
++
++  for (uint64_t c0 = 0; c0 < samples; c0 += chunk_samples) {
++    const uint64_t chunk_len = std::min<uint64_t>(chunk_samples, samples - c0);
++    const int chunk_first = int(uint64_t(offset) + c0);
++    const int chunk_sample_offset = (film.pass_sample_count != PASS_UNUSED) ? chunk_first : offset;
++
++    bool any_active = false;
++    for (uint64_t p = 0; p < pixels; p++) {
++      if (per_pixel[p] > c0) {
++        chunk_counts[p] = uint32_t(std::min<uint64_t>(uint64_t(per_pixel[p]) - c0, chunk_len));
++        any_active = true;
++      }
++      else {
++        chunk_counts[p] = 0;
++      }
++    }
++    if (!any_active && c0 > 0) {
++      break;
++    }
++
++    data.integrator.albedo_prb_first = chunk_first;
++    data.integrator.albedo_prb_samples = int(chunk_len);
++    std::memcpy(storage + layout[PRB_COUNT], chunk_counts.data(), pixels * sizeof(uint32_t));
++    storage[PRB_ERROR] = 0.0f;
++    storage[PRB_ACK] = 0.0f;
++
++    if (!single_chunk_direct) {
++      /* Sub-step 2a: Regenerate deterministic Sobol per-sample totals for this bounded chunk. */
++      std::fill_n(path_totals, pixels * chunk_len * stride, 0.0f);
++      work.copy_to_device();
++      scratch->zero();
++      if (device_->have_error()) {
++        return true;
++      }
++      if (film.pass_adaptive_aux_buffer != PASS_UNUSED && scratch->buffer.data()) {
++        float *scratch_data = scratch->buffer.data();
++        const int aux_w = film.pass_adaptive_aux_buffer + 3;
++        for (uint64_t p = 0; p < pixels; p++) {
++          if (chunk_counts[p] == 0) {
++            scratch_data[p * film.pass_stride + aux_w] = 1.0f;
++          }
++        }
++        scratch->buffer.copy_to_device();
++      }
++      bind(1);
++      buffers_.swap(scratch);
++      RenderStatistics chunk_fwd_stats;
++      render_samples(chunk_fwd_stats, chunk_first, int(chunk_len), chunk_sample_offset);
++      buffers_.swap(scratch);
++      if (is_cancel_requested() || device_->have_error() || !queue_->synchronize()) {
++        return true;
++      }
++      work.copy_from_device();
++      if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
++        device_->set_error("PRB chunk forward path index out of bounds");
++        return true;
++      }
++    }
++    else {
++      work.copy_to_device();
++    }
++
++    if (!record_active_max(chunk_len, chunk_counts)) {
++      device_->set_error("PRB forward totals contain non-finite values");
++      return true;
++    }
++
++    /* Sub-step 2b: Replay this bounded chunk with exact full-spp dL/dI. A fresh scratch film
++     * resets the atomic sample counter so Sobol dimensions match Phase 1 bit-for-bit. */
++    scratch->zero();
++    if (device_->have_error()) {
++      return true;
++    }
++    bind(2);
++    buffers_.swap(scratch);
++    RenderStatistics replay_stats;
++    render_samples(replay_stats, chunk_first, int(chunk_len), chunk_sample_offset);
++    buffers_.swap(scratch);
++    if (is_cancel_requested() || device_->have_error() || !queue_->synchronize()) {
++      return true;
++    }
++    work.copy_from_device();
++    if (!std::bit_cast<uint>(storage[PRB_ACK])) {
++      device_->set_error("Set both PRB paths before Metal kernel compilation");
++      return true;
++    }
++    if (device_->have_error() || std::bit_cast<uint>(storage[PRB_ERROR])) {
++      device_->set_error("Unsupported PRB shader configuration or invalid path index (flags " +
++                         std::to_string(std::bit_cast<uint>(storage[PRB_ERROR])) + ")");
++      return true;
++    }
++    if (!verify_replay_residual(chunk_len, chunk_counts)) {
+       device_->set_error("PRB forward and replay contributions diverged");
+       return true;
+     }
+   }
+-  if (!is_cancel_requested() &&
+-      !albedo_prb::publish(output, counts, {storage + layout[PRB_MATERIAL], counts.floats()}))
+-  {
+-    device_->set_error("Could not publish finite ALBEDOGR gradients");
++
++  if (!is_cancel_requested()) {
++    albedo_prb::SceneMeta meta;
++    albedo_prb::get_scene_meta(device_, meta);
++    meta.images.resize(images);
++    uint texel_offset = 0;
++    for (size_t i = 0; i < images; i++) {
++      const KernelImageTexture &t = device_scene_->image_textures[i];
++      meta.images[i].slot = uint32_t(i);
++      meta.images[i].width = uint32_t(t.width);
++      meta.images[i].height = uint32_t(t.height);
++      meta.images[i].texel_offset = texel_offset;
++      texel_offset += uint(t.width * t.height);
++    }
++
++    /* Publish JSON name-index sidecar before atomically publishing the ALBEDOGR binary. */
++    albedo_prb::publish_meta_json(output, counts, meta);
++    if (!albedo_prb::publish(output, counts, {storage + layout[PRB_MATERIAL], counts.floats()})) {
++      device_->set_error("Could not publish finite ALBEDOGR gradients");
++    }
+   }
+   return true;
+ }
+diff --git a/intern/cycles/integrator/albedo_prb_host.h b/intern/cycles/integrator/albedo_prb_host.h
+index a1c53799..8e50096d 100644
+--- a/intern/cycles/integrator/albedo_prb_host.h
++++ b/intern/cycles/integrator/albedo_prb_host.h
+@@ -3,7 +3,11 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <mutex>
+ #include <span>
++#include <string>
++#include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ namespace albedo_prb {
+@@ -17,6 +21,65 @@ struct Counts {
+   }
+ };
+ 
++struct SceneMeta {
++  struct LightEntry {
++    std::string name;
++    std::string object_name;
++    std::string data_name;
++    bool is_portal = false;
++  };
++  struct ImageEntry {
++    uint32_t slot = 0;
++    std::string name;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    uint32_t texel_offset = 0;
++  };
++
++  std::vector<std::string> shaders;
++  std::vector<LightEntry> lights;
++  std::vector<ImageEntry> images;
++};
++
++namespace detail {
++struct SceneMetaRegistry {
++  std::mutex mutex;
++  std::unordered_map<const void *, SceneMeta> by_device;
++};
++
++inline SceneMetaRegistry &scene_meta_registry()
++{
++  static SceneMetaRegistry registry;
++  return registry;
++}
++}  // namespace detail
++
++inline void set_scene_meta(const void *device_key, SceneMeta meta)
++{
++  auto &registry = detail::scene_meta_registry();
++  std::lock_guard<std::mutex> lock(registry.mutex);
++  registry.by_device[device_key] = std::move(meta);
++}
++
++inline void clear_scene_meta(const void *device_key)
++{
++  auto &registry = detail::scene_meta_registry();
++  std::lock_guard<std::mutex> lock(registry.mutex);
++  registry.by_device.erase(device_key);
++}
++
++inline bool get_scene_meta(const void *device_key, SceneMeta &out_meta)
++{
++  auto &registry = detail::scene_meta_registry();
++  std::lock_guard<std::mutex> lock(registry.mutex);
++  const auto it = registry.by_device.find(device_key);
++  if (it == registry.by_device.end()) {
++    return false;
++  }
++  out_meta = it->second;
++  return true;
++}
++
+ bool load_target(const char *path, int width, int height, std::vector<float> &target_rgb);
+ 
+ /* The film stores sums. Include both exposure and sample normalization in the VJP. */
+@@ -29,4 +92,6 @@ double mse(const float *combined,
+ 
+ bool publish(const char *path, Counts counts, std::span<const float> gradients);
+ 
++bool publish_meta_json(const char *grad_path, Counts counts, const SceneMeta &meta);
++
+ }  // namespace albedo_prb

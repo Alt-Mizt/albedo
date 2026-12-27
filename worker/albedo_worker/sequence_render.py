@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import os
 import shutil
@@ -17,6 +18,7 @@ from .shm import write_shm_frame
 from .turbo_render import (
     _VALID_MODES,
     _DenoisedGBufferPipeline,
+    _allocate_shm_output_path,
     _camera_shift_reference_dim,
     _compute_camera_matrices_metal,
     _compute_internal_res,
@@ -27,15 +29,17 @@ from .turbo_render import (
     _infer_image_format,
     _invoke_metalfx_denoised,
     _invoke_metalfx_spatial,
-    _load_exr_rgba_f32_fast,
     _matrix_to_col_major_list,
     _query_metalfx_info,
+    _render_combined_direct_shm,
     _resolve_color_pipeline,
     _resolve_turbo_mode,
     _restore_image_settings,
     _safe_invert_mat4,
+    _scoped_env,
     _set_image_settings,
     _snapshot_image_settings,
+    _validate_albedo01_shm,
     _view_to_clip_metal_col_major,
 )
 from .utils import (
@@ -49,6 +53,29 @@ from .utils import (
 
 _GEOM_TYPES = frozenset({"MESH", "CURVES", "CURVE", "SURFACE", "FONT", "META"})
 _TRACK_CONSTRAINT_TYPES = frozenset({"TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK"})
+_MAX_SEQUENCE_FRAMES = 10_000
+_MAX_CHECKPOINT_STATES = 16
+_SEQUENCE_CHECKPOINT_STATE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def clear_sequence_checkpoint_state(session_id: str | None = None) -> None:
+    """Clear preserved temporal sequence checkpoint state (for one session or all)."""
+    if session_id is None:
+        _SEQUENCE_CHECKPOINT_STATE.clear()
+        return
+    sid = str(session_id)
+    for key in [
+        k for k, v in _SEQUENCE_CHECKPOINT_STATE.items() if v.get("session_id") == sid
+    ]:
+        _SEQUENCE_CHECKPOINT_STATE.pop(key, None)
+
+
+def _store_sequence_checkpoint_state(seq_key: str, state: dict[str, Any]) -> None:
+    if seq_key in _SEQUENCE_CHECKPOINT_STATE:
+        _SEQUENCE_CHECKPOINT_STATE.move_to_end(seq_key)
+    _SEQUENCE_CHECKPOINT_STATE[seq_key] = state
+    while len(_SEQUENCE_CHECKPOINT_STATE) > _MAX_CHECKPOINT_STATES:
+        _SEQUENCE_CHECKPOINT_STATE.popitem(last=False)
 
 
 def _compute_orbit_center(
@@ -168,11 +195,44 @@ def render_sequence(
     shm_out: bool = False,
     color_pipeline: str = "fast_agx",
     curve_shape: str = "RIBBONS",
+    start_frame_idx: int = 0,
+    max_frames: int | None = None,
+    checkpoint_frames: int | None = None,
+    sequence_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Render an N-frame temporal turntable/static sequence with persistent MetalFX history."""
+    """Render an N-frame temporal turntable/static sequence with persistent MetalFX history.
+
+    Supports interruptible frame-step execution via `start_frame_idx` and `max_frames` /
+    `checkpoint_frames` while preserving MetalFX temporal history and analytical camera motion
+    matrices across interleaved agent RPCs.
+    """
     n_frames = int(frames)
-    if n_frames < 1:
-        raise ValueError(f"render_sequence requires frames >= 1, got {frames}")
+    if n_frames < 1 or n_frames > _MAX_SEQUENCE_FRAMES:
+        raise ValueError(
+            f"render_sequence requires 1 <= frames <= {_MAX_SEQUENCE_FRAMES}, got {frames}"
+        )
+
+    start_idx = int(start_frame_idx)
+    if start_idx < 0 or start_idx > n_frames:
+        raise ValueError(
+            f"render_sequence requires 0 <= start_frame_idx <= {n_frames}, got {start_frame_idx}"
+        )
+
+    step_limit_candidates: list[int] = []
+    if max_frames is not None:
+        mf = int(max_frames)
+        if mf < 1:
+            raise ValueError(f"render_sequence requires max_frames >= 1, got {max_frames}")
+        step_limit_candidates.append(mf)
+    if checkpoint_frames is not None:
+        cf = int(checkpoint_frames)
+        if cf < 0:
+            raise ValueError(
+                f"render_sequence requires checkpoint_frames >= 0, got {checkpoint_frames}"
+            )
+        if cf > 0:
+            step_limit_candidates.append(cf)
 
     if not output_dir or not str(output_dir).strip():
         raise ValueError("render_sequence requires a non-empty 'output_dir'")
@@ -200,6 +260,41 @@ def render_sequence(
 
     abs_out_dir = os.path.abspath(str(output_dir))
     os.makedirs(abs_out_dir, exist_ok=True)
+
+    sid = str(session_id) if session_id else f"scene:{scene.name}"
+    seq_key = str(sequence_id).strip() if sequence_id else f"{sid}:{abs_out_dir}"
+    seq_session_id = f"seq:{seq_key}"
+
+    if start_idx == n_frames:
+        _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
+        return {
+            "frames": [],
+            "frame_count": 0,
+            "total_frames": n_frames,
+            "start_frame_idx": n_frames,
+            "frames_done": n_frames,
+            "next_frame_idx": n_frames,
+            "next_frame": n_frames,
+            "completed": True,
+            "checkpoint": False,
+            "sequence_id": seq_key,
+            "checkpoint_token": seq_key,
+            "res": [out_w, out_h],
+            "internal_res": [in_w, in_h],
+            "warmup_samples": int(req_warmup_spp),
+            "samples": int(req_steady_spp),
+            "mode_used": mode_req,
+            "color_pipeline": color_pipeline_req,
+            "shm_direct": False,
+            "total_ms": 0.0,
+            "avg_frame_ms": 0.0,
+            "steady_frame_ms": 0.0,
+            "fps": 0.0,
+            "metalrt": is_metalrt_active(),
+        }
+
+    step_limit = min(step_limit_candidates) if step_limit_candidates else (n_frames - start_idx)
+    end_idx = min(n_frames, start_idx + step_limit)
 
     t_seq0 = time.perf_counter()
     depsgraph = activate_scene(scene)
@@ -259,19 +354,54 @@ def render_sequence(
     orig_pass_vector = bool(vl.use_pass_vector)
 
     depsgraph.update()
-    orig_cam_eval_world = cam.evaluated_get(depsgraph).matrix_world.copy()
-    orbit_center = (
-        _compute_orbit_center(scene, cam, depsgraph)
-        if (n_frames > 1 and abs(orbit_deg_f) >= 1e-9)
-        else orig_cam_eval_world.translation.copy()
-    )
+    live_cam_eval_world = cam.evaluated_get(depsgraph).matrix_world.copy()
+
+    # Resume preserved checkpoint state when continuing a multi-step sequence (start_idx > 0).
+    resumed_ckpt: dict[str, Any] | None = None
+    if start_idx == 0:
+        _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
+    else:
+        cand = _SEQUENCE_CHECKPOINT_STATE.get(seq_key)
+        if (
+            cand is not None
+            and cand.get("res") == (out_w, out_h)
+            and cand.get("internal_res") == (eff_in_w, eff_in_h)
+            and cand.get("n_frames") == n_frames
+            and abs(float(cand.get("orbit_deg", 0.0)) - orbit_deg_f) < 1e-6
+            and cand.get("mode") == selected_mode
+            and int(cand.get("last_frame_idx", -1)) == start_idx - 1
+        ):
+            resumed_ckpt = cand
+            _SEQUENCE_CHECKPOINT_STATE.move_to_end(seq_key)
+
+    if resumed_ckpt is not None:
+        orig_cam_eval_world = resumed_ckpt["orig_cam_eval_world"].copy()
+        orbit_center = resumed_ckpt["orbit_center"].copy()
+        base_seed = int(resumed_ckpt["base_seed"])
+        prev_vp: np.ndarray | None = (
+            resumed_ckpt["prev_vp"].copy() if resumed_ckpt.get("prev_vp") is not None else None
+        )
+        history_live = True
+    else:
+        orig_cam_eval_world = live_cam_eval_world
+        orbit_center = (
+            _compute_orbit_center(scene, cam, depsgraph)
+            if (n_frames > 1 and abs(orbit_deg_f) >= 1e-9)
+            else orig_cam_eval_world.translation.copy()
+        )
+        base_seed = int(orig_seed)
+        prev_vp = None
+        history_live = False
 
     tmpdir = tempfile.mkdtemp(prefix="albedo_seq_")
     gbuf_pipe: _DenoisedGBufferPipeline | None = None
     shared_shm_files: list[str] = []
     frame_temp_shm: list[str] = []
+    owned_out_shm_paths: list[str] = []
+    transfer_out_shm = False
     frame_results: list[dict[str, Any]] = []
     effective_color_pipeline = "blender_exact"
+    any_shm_direct = False
 
     try:
         metalrt = configure_cycles_metalrt(scene)
@@ -282,15 +412,10 @@ def render_sequence(
         scene.render.use_crop_to_border = False
         scene.cycles.use_adaptive_sampling = False
 
-        base_seed = int(orig_seed)
         clip_start = float(cam.data.clip_start)
         clip_end = float(cam.data.clip_end)
         is_ortho = str(getattr(cam.data, "type", "PERSP")).upper() == "ORTHO"
         shift_ref = _camera_shift_reference_dim(cam.data, eff_in_w, eff_in_h)
-
-        # Deterministic per-scene session ID keeps the compiled MetalFX scaler warm
-        # across repeated sequence calls while frame 0 always sets reset_history=True.
-        seq_session_id = f"seq:{scene.name}"
 
         # One-time setup outside the frame loop so Cycles MetalRT BVH stays hot.
         motion_shm_path = ""
@@ -328,10 +453,9 @@ def render_sequence(
             scene.render.resolution_y = out_h
             _enable_cycles_oidn(scene, metalrt)
 
-        prev_vp: np.ndarray | None = None
         manifest_path = os.path.join(tmpdir, "seq_metalfx_manifest.json")
 
-        for i in range(n_frames):
+        for i in range(start_idx, end_idx):
             t_f0 = time.perf_counter()
             frame_temp_shm = []
             frame_out_path = os.path.join(abs_out_dir, f"frame_{i:04d}.png")
@@ -369,6 +493,7 @@ def render_sequence(
             f_encode_ms = 0.0
             f_out_shm_path: str | None = None
             f_shm_bytes = 0
+            f_shm_direct = False
 
             try:
                 if selected_mode == "cycles_fallback":
@@ -376,42 +501,57 @@ def render_sequence(
                     scene.render.filepath = frame_out_path
                     scene.cycles.seed = base_seed + i * 1009
                     _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
-
-                    t_c0 = time.perf_counter()
-                    bpy.ops.render.render(write_still=True, scene=scene.name)
-                    f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
                     effective_color_pipeline = "blender_exact"
 
                     if shm_out:
+                        direct_fb_shm = _allocate_shm_output_path(f"seq_fb_{i:04d}")
+                        frame_temp_shm.append(direct_fb_shm)
+                        t_c0 = time.perf_counter()
+                        with _scoped_env({"CYCLES_ALBEDO_SHM_OUT": direct_fb_shm}):
+                            bpy.ops.render.render(write_still=True, scene=scene.name)
+                        f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+
                         t_e0 = time.perf_counter()
-                        rgba = load_image_rgba_f32(frame_out_path)
-                        shm_info = write_shm_frame(rgba, prefix=f"seq_fb_{i:04d}")
-                        f_out_shm_path = shm_info["shm_path"]
-                        f_shm_bytes = int(shm_info["shm_bytes"])
+                        meta = _validate_albedo01_shm(
+                            direct_fb_shm, expected_w=out_w, expected_h=out_h
+                        )
+                        if meta is not None:
+                            f_out_shm_path = meta["shm_path"]
+                            f_shm_bytes = int(meta["shm_bytes"])
+                            f_shm_direct = True
+                            any_shm_direct = True
+                            frame_temp_shm.remove(direct_fb_shm)
+                            owned_out_shm_paths.append(f_out_shm_path)
+                        else:
+                            _unlink_paths([direct_fb_shm])
+                            rgba = load_image_rgba_f32(frame_out_path)
+                            shm_info = write_shm_frame(rgba, prefix=f"seq_fb_{i:04d}")
+                            f_out_shm_path = shm_info["shm_path"]
+                            f_shm_bytes = int(shm_info["shm_bytes"])
+                            owned_out_shm_paths.append(f_out_shm_path)
                         f_encode_ms = (time.perf_counter() - t_e0) * 1000.0
+                    else:
+                        t_c0 = time.perf_counter()
+                        bpy.ops.render.render(write_still=True, scene=scene.name)
+                        f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
 
                 elif selected_mode == "metalfx_spatial_oidn":
                     assert metalfx_bin is not None
                     low_exr = os.path.join(tmpdir, f"sp_{i:04d}.exr")
-                    scene.render.filepath = low_exr
                     scene.cycles.seed = base_seed + i * 1009
 
-                    t_c0 = time.perf_counter()
-                    bpy.ops.render.render(write_still=True, scene=scene.name)
-                    f_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
-
-                    t_g0 = time.perf_counter()
-                    try:
-                        low_rgba = _load_exr_rgba_f32_fast(low_exr)
-                    finally:
-                        try:
-                            if os.path.exists(low_exr):
-                                os.unlink(low_exr)
-                        except OSError:
-                            pass
-                    in_shm_path = write_shm_frame(low_rgba, prefix=f"seq_sp_in_{i:04d}")["shm_path"]
+                    in_shm_path, _in_bytes, f_cycles_ms, f_gbuffer_ms, f_shm_direct = (
+                        _render_combined_direct_shm(
+                            scene=scene,
+                            expected_w=eff_in_w,
+                            expected_h=eff_in_h,
+                            shm_prefix=f"seq_sp_in_{i:04d}",
+                            fallback_exr_path=low_exr,
+                        )
+                    )
                     frame_temp_shm.append(in_shm_path)
-                    f_gbuffer_ms = (time.perf_counter() - t_g0) * 1000.0
+                    if f_shm_direct:
+                        any_shm_direct = True
 
                     effective_color_pipeline, f_out_shm_path, f_shm_bytes, f_metalfx_ms, f_encode_ms = (
                         _invoke_metalfx_spatial(
@@ -426,9 +566,12 @@ def render_sequence(
                             color_pipeline_req=color_pipeline_req,
                         )
                     )
-                    if not shm_out and f_out_shm_path is not None:
-                        frame_temp_shm.append(f_out_shm_path)
-                        f_out_shm_path = None
+                    if f_out_shm_path is not None:
+                        if shm_out:
+                            owned_out_shm_paths.append(f_out_shm_path)
+                        else:
+                            frame_temp_shm.append(f_out_shm_path)
+                            f_out_shm_path = None
 
                 else:
                     assert metalfx_bin is not None and gbuf_pipe is not None
@@ -458,7 +601,7 @@ def render_sequence(
                     )
                     frame_temp_shm.extend(shm_paths.values())
 
-                    is_reset = i == 0
+                    is_reset = (i == 0) or (not history_live)
                     frame_entry: dict[str, Any] = {
                         "color": shm_paths["color"],
                         "depth": shm_paths["depth"],
@@ -512,11 +655,15 @@ def render_sequence(
                             session_id=seq_session_id,
                         )
                     )
-                    if not shm_out and f_out_shm_path is not None:
-                        frame_temp_shm.append(f_out_shm_path)
-                        f_out_shm_path = None
+                    if f_out_shm_path is not None:
+                        if shm_out:
+                            owned_out_shm_paths.append(f_out_shm_path)
+                        else:
+                            frame_temp_shm.append(f_out_shm_path)
+                            f_out_shm_path = None
 
                     prev_vp = curr_vp.copy()
+                    history_live = True
             finally:
                 # Immediately unlink per-frame temporary SHM inputs to bound /tmp usage.
                 _unlink_paths(frame_temp_shm)
@@ -534,34 +681,72 @@ def render_sequence(
                 "encode_ms": round(f_encode_ms, 3),
                 "total_ms": round(f_total_ms, 3),
             }
+            if f_shm_direct:
+                frame_rec["shm_direct"] = True
             if shm_out and f_out_shm_path is not None:
                 frame_rec["shm_path"] = f_out_shm_path
                 frame_rec["shm_bytes"] = f_shm_bytes
             frame_results.append(frame_rec)
 
-        total_ms = (time.perf_counter() - t_seq0) * 1000.0
-        avg_frame_ms = total_ms / float(n_frames)
-        if n_frames > 1:
-            steady_frame_ms = sum(f["total_ms"] for f in frame_results[1:]) / float(n_frames - 1)
+        completed = end_idx >= n_frames
+        if completed:
+            _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
         else:
-            steady_frame_ms = frame_results[0]["total_ms"]
+            _store_sequence_checkpoint_state(
+                seq_key,
+                {
+                    "session_id": sid,
+                    "res": (out_w, out_h),
+                    "internal_res": (eff_in_w, eff_in_h),
+                    "n_frames": n_frames,
+                    "orbit_deg": orbit_deg_f,
+                    "mode": selected_mode,
+                    "orig_cam_eval_world": orig_cam_eval_world.copy(),
+                    "orbit_center": orbit_center.copy(),
+                    "base_seed": base_seed,
+                    "prev_vp": prev_vp.copy() if prev_vp is not None else None,
+                    "last_frame_idx": end_idx - 1,
+                },
+            )
+
+        rendered_count = len(frame_results)
+        total_ms = (time.perf_counter() - t_seq0) * 1000.0
+        avg_frame_ms = total_ms / float(rendered_count) if rendered_count > 0 else 0.0
+        if start_idx == 0 and rendered_count > 1:
+            steady_frame_ms = sum(f["total_ms"] for f in frame_results[1:]) / float(rendered_count - 1)
+        elif rendered_count > 0:
+            steady_frame_ms = sum(f["total_ms"] for f in frame_results) / float(rendered_count)
+        else:
+            steady_frame_ms = 0.0
         fps = (1000.0 / steady_frame_ms) if steady_frame_ms > 0.0 else 0.0
 
-        return {
+        result_payload: dict[str, Any] = {
             "frames": frame_results,
-            "frame_count": n_frames,
+            "frame_count": rendered_count,
+            "total_frames": n_frames,
+            "start_frame_idx": start_idx,
+            "frames_done": end_idx,
+            "next_frame_idx": end_idx,
+            "next_frame": end_idx,
+            "completed": completed,
+            "checkpoint": not completed,
+            "sequence_id": seq_key,
+            "checkpoint_token": seq_key,
             "res": [out_w, out_h],
             "internal_res": [eff_in_w, eff_in_h],
             "warmup_samples": int(req_warmup_spp),
             "samples": int(req_steady_spp),
             "mode_used": selected_mode,
             "color_pipeline": effective_color_pipeline,
+            "shm_direct": any_shm_direct,
             "total_ms": round(total_ms, 3),
             "avg_frame_ms": round(avg_frame_ms, 3),
             "steady_frame_ms": round(steady_frame_ms, 3),
             "fps": round(fps, 3),
             "metalrt": is_metalrt_active(),
         }
+        transfer_out_shm = bool(shm_out)
+        return result_payload
 
     finally:
         # Atomically restore camera transform, shift, scene, view-layer, and compositor state.
@@ -631,4 +816,6 @@ def render_sequence(
 
         _unlink_paths(frame_temp_shm)
         _unlink_paths(shared_shm_files)
+        if not transfer_out_shm:
+            _unlink_paths(owned_out_shm_paths)
         shutil.rmtree(tmpdir, ignore_errors=True)

@@ -305,7 +305,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "albedo_status",
-            "description": "Return live Albedo arbiter Unified Memory telemetry (phys_footprint), latency p50/p95 stats, active sessions, and resident Blender 5.2 worker health.",
+            "description": "Return live Albedo arbiter Unified Memory telemetry (daemon + worker + child helpers phys_footprint), end-to-end and queue-wait p50/p95 stats, fair scheduler & read-cache counters, active sessions, and resident Blender 5.2 worker health.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -517,7 +517,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "output_path": { "type": "string" },
                     "engine": { "type": "string", "enum": ["CYCLES", "BLENDER_EEVEE"] },
                     "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"] },
-                    "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." }
+                    "shm_out": { "type": "boolean", "default": false, "description": "Write an ALBEDO01 zero-copy binary shared-memory frame alongside output_path." },
+                    "upscale_factor": { "type": ["number", "null"], "minimum": 1.0, "maximum": 4.0, "description": "Native Cycles MetalFX upscale factor (e.g. 2.0 for 0.5x internal tracing upscaled to full output resolution)." },
+                    "inprocess_metalfx": { "type": "boolean", "description": "Enable in-process Cycles MetalFX denoising/upscaling directly on GPU render buffers." },
+                    "shm_direct": { "type": "boolean", "description": "Export Combined output directly via ALBEDO01 shared memory without EXR disk round-trips." }
                 }
             }
         }),
@@ -540,7 +543,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." },
                     "color_pipeline": { "type": "string", "enum": ["blender_exact", "fast_agx"], "description": "Color management pipeline (blender_exact uses full Blender OCIO AgX; fast_agx uses native GPU AgX tonemapping)." },
                     "session_history": { "type": "boolean", "description": "Retain persistent MetalFX temporal denoiser history across consecutive turbo frames in the session." },
-                    "reset_history": { "type": "boolean", "description": "Reset persistent MetalFX temporal denoiser history before rendering this frame." }
+                    "reset_history": { "type": "boolean", "description": "Reset persistent MetalFX temporal denoiser history before rendering this frame." },
+                    "upscale_factor": { "type": ["number", "null"], "minimum": 1.0, "maximum": 4.0, "description": "Native Cycles MetalFX upscale factor (alternative to scale; e.g. 2.0 corresponds to scale 0.5)." },
+                    "inprocess_metalfx": { "type": "boolean", "description": "Use in-process Cycles MetalFX denoiser/upscaler directly on GPU buffers instead of external helper subprocess." },
+                    "shm_direct": { "type": "boolean", "description": "Transfer Cycles Combined output directly via ALBEDO01 shared memory without EXR round-trips." }
                 }
             }
         }),
@@ -563,7 +569,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "output_dir": { "type": "string", "description": "Destination directory for rendered sequence frames." },
                     "shm_out": { "type": "boolean", "default": false, "description": "Write ALBEDO01 zero-copy binary shared-memory frames alongside output images." },
                     "color_pipeline": { "type": "string", "enum": ["blender_exact", "fast_agx"], "default": "fast_agx", "description": "Color management pipeline." },
-                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." }
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." },
+                    "checkpoint_frames": { "type": ["integer", "null"], "minimum": 0, "description": "Optional frame chunk size for interruptible multi-agent sequence scheduling (0 disables chunking; omitted auto-chunks when another session has queued work)." }
                 }
             }
         }),
@@ -599,7 +606,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "albedo_scene_compress",
-            "description": "Reclaim Unified Memory in a session via identical mesh deduplication, texture resolution clamping, curve shape tuning, and orphan datablock purging (never blocked by hard memory watermark).",
+            "description": "Reclaim Unified Memory in a session via identical mesh deduplication, texture resolution clamping, ASTC/KTX2 sidecar generation, curve shape tuning, and orphan datablock purging (never blocked by hard memory watermark).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -608,7 +615,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "dedup_meshes": { "type": "boolean", "default": true, "description": "Deduplicate identical mesh datablocks across objects." },
                     "max_tex_res": { "type": ["integer", "null"], "minimum": 64, "description": "Optional maximum texture dimension in pixels; larger images are downscaled in place." },
                     "purge_orphans": { "type": "boolean", "default": true, "description": "Purge unreferenced orphan datablocks after compression." },
-                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." }
+                    "curve_shape": { "type": "string", "enum": ["RIBBONS", "THICK"], "description": "Optional Cycles curve/hair primitive shape override." },
+                    "astc_sidecars": { "type": "boolean", "description": "Generate GPU-compressed KTX2 ASTC sidecar textures for eligible LDR color maps." },
+                    "astc_block_size": { "type": "string", "enum": ["4x4", "5x5", "6x6", "8x8"], "default": "4x4", "description": "ASTC block footprint for generated KTX2 sidecar textures (default 4x4)." }
                 }
             }
         }),
@@ -632,7 +641,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["eevee", "cycles", "hybrid"], "default": "eevee", "description": "Renderer backend mode for gradient evaluation." },
                     "apply": { "type": "boolean", "default": true, "description": "Apply solved parameter values to the live scene (when false, restores initial state after solving)." },
                     "camera": { "type": ["string", "null"], "description": "Optional camera object name." },
-                    "seed": { "type": ["integer", "null"], "minimum": 0, "description": "Optional deterministic RNG seed." }
+                    "seed": { "type": ["integer", "null"], "minimum": 0, "description": "Optional deterministic RNG seed." },
+                    "backend": { "type": "string", "enum": ["auto", "prb", "spsa"], "default": "auto", "description": "Gradient estimation backend (auto selects bounded wavefront PRB when supported, else SPSA)." },
+                    "prb_max_mem_mb": { "type": ["integer", "null"], "minimum": 16, "description": "Maximum unified memory budget in MiB for bounded wavefront PRB sample chunks." }
                 }
             }
         }),
@@ -1009,6 +1020,14 @@ mod tests {
                 "tool {name} missing RPC mapping"
             );
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            if name == "albedo_render" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("render props");
+                assert!(props.contains_key("upscale_factor"));
+                assert!(props.contains_key("inprocess_metalfx"));
+                assert!(props.contains_key("shm_direct"));
+            }
             if name == "albedo_render_turbo" {
                 let props = tool["inputSchema"]["properties"]
                     .as_object()
@@ -1016,6 +1035,31 @@ mod tests {
                 assert!(props.contains_key("color_pipeline"));
                 assert!(props.contains_key("session_history"));
                 assert!(props.contains_key("reset_history"));
+                assert!(props.contains_key("upscale_factor"));
+                assert!(props.contains_key("inprocess_metalfx"));
+                assert!(props.contains_key("shm_direct"));
+            }
+            if name == "albedo_render_sequence" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("sequence props");
+                assert!(props.contains_key("checkpoint_frames"));
+            }
+            if name == "albedo_scene_compress" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("compress props");
+                assert!(props.contains_key("astc_sidecars"));
+                let block = props.get("astc_block_size").expect("astc_block_size");
+                assert_eq!(block["default"], json!("4x4"));
+            }
+            if name == "albedo_solve_differentiable" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("diff props");
+                let backend = props.get("backend").expect("backend prop");
+                assert_eq!(backend["enum"], json!(["auto", "prb", "spsa"]));
+                assert!(props.contains_key("prb_max_mem_mb"));
             }
             if name == "albedo_render_lookdev" {
                 let props = tool["inputSchema"]["properties"]

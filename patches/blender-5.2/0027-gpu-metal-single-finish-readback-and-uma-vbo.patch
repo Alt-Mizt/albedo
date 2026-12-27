@@ -1,0 +1,291 @@
+diff --git a/source/blender/gpu/metal/mtl_texture.mm b/source/blender/gpu/metal/mtl_texture.mm
+index 835d8893..1b241cba 100644
+--- a/source/blender/gpu/metal/mtl_texture.mm
++++ b/source/blender/gpu/metal/mtl_texture.mm
+@@ -1647,9 +1647,11 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+   bool copy_successful = false;
+   @autoreleasepool {
+ 
+-    /* TODO(Metal): Verify whether we need some form of barrier here to ensure reads
+-     * happen after work with associated texture is finished. */
+-    GPU_finish();
++    /* End any active encoder so pending render/compute/blit writes to this tracked texture
++     * complete before the readback encoder executes on the shared serial MTLCommandQueue.
++     * Avoids a full CPU<->GPU GPU_finish() stall prior to encoding the readback copy; the
++     * single GPU_finish() after encoding waits for both prior work and the readback. */
++    ctx->main_command_buffer.end_active_command_encoder();
+ 
+     /** Determine source read texture handle. */
+     id<MTLTexture> read_texture = texture_;
+diff --git a/source/blender/gpu/metal/mtl_vertex_buffer.mm b/source/blender/gpu/metal/mtl_vertex_buffer.mm
+index f90257da..f5db7335 100644
+--- a/source/blender/gpu/metal/mtl_vertex_buffer.mm
++++ b/source/blender/gpu/metal/mtl_vertex_buffer.mm
+@@ -14,6 +14,36 @@
+ 
+ namespace blender::gpu {
+ 
++static bool mtl_vertbuf_is_vbo_backed(gpu::MTLBuffer *vbo, const uchar *data)
++{
++  return (vbo != nullptr && data != nullptr &&
++          !(vbo->get_resource_options() & MTLResourceStorageModePrivate) &&
++          data == static_cast<const uchar *>(vbo->get_host_ptr()));
++}
++
++static bool mtl_vertbuf_can_use_unified_backing(const GPUUsageType usage,
++                                                const uint64_t alloc_bytes)
++{
++  /* Direct shared-MTLBuffer backing is only used for GPU_USAGE_STATIC, where host writes
++   * complete before bind() clears data_ (preventing CPU mutations racing with in-flight GPU
++   * draws on DYNAMIC/STREAM vertex buffers). */
++  if (usage != GPU_USAGE_STATIC || alloc_bytes == 0 ||
++      MTLContext::global_memory_manager == nullptr)
++  {
++    return false;
++  }
++  if (MTLContext *ctx = MTLContext::get()) {
++    if (ctx->device != nil) {
++      return [ctx->device hasUnifiedMemory];
++    }
++  }
++#if defined(__aarch64__)
++  return true;
++#else
++  return false;
++#endif
++}
++
+ MTLVertBuf::MTLVertBuf() : VertBuf() {}
+ 
+ MTLVertBuf::~MTLVertBuf()
+@@ -23,18 +53,136 @@
+ 
+ void MTLVertBuf::acquire_data()
+ {
+-  /* Discard previous data, if any. */
+-  MEM_SAFE_DELETE(data_);
+-  if (usage_ == GPU_USAGE_DEVICE_ONLY) {
++  /* Discard previous data, if any. Never pass an MTLBuffer host pointer to MEM_delete. */
++  if (mtl_vertbuf_is_vbo_backed(vbo_, data_)) {
+     data_ = nullptr;
++    vbo_->free();
++    vbo_ = nullptr;
++    is_wrapper_ = false;
++    alloc_size_ = 0;
++    contents_in_flight_ = false;
++    if (ssbo_wrapper_) {
++      delete ssbo_wrapper_;
++      ssbo_wrapper_ = nullptr;
++    }
+   }
+   else {
+-    data_ = MEM_new_array_uninitialized<uchar>(this->size_alloc_get(), __func__);
++    MEM_SAFE_DELETE(data_);
+   }
++
++  if (usage_ == GPU_USAGE_DEVICE_ONLY) {
++    data_ = nullptr;
++    return;
++  }
++
++  const uint64_t alloc_bytes = sizeof(uchar) * this->size_alloc_get();
++  if (mtl_vertbuf_can_use_unified_backing(usage_, alloc_bytes)) {
++    if (vbo_ != nullptr) {
++      vbo_->free();
++      vbo_ = nullptr;
++      is_wrapper_ = false;
++      alloc_size_ = 0;
++      contents_in_flight_ = false;
++      if (ssbo_wrapper_) {
++        delete ssbo_wrapper_;
++        ssbo_wrapper_ = nullptr;
++      }
++    }
++
++    const uint64_t required_size = max_ulul(alloc_bytes, 128);
++    gpu::MTLBuffer *buf = MTLContext::get_global_memory_manager()->allocate(required_size, true);
++    if (buf != nullptr && buf->get_metal_buffer() != nil &&
++        buf->get_resource_options() == MTLResourceStorageModeShared)
++    {
++#ifndef NDEBUG
++      static std::atomic<int> global_counter = 0;
++      int index = global_counter.fetch_add(1);
++      buf->set_label([NSString stringWithFormat:@"VBO %i", index]);
++#endif
++      vbo_ = buf;
++      is_wrapper_ = false;
++      alloc_size_ = required_size;
++      contents_in_flight_ = false;
++      data_ = static_cast<uchar *>(vbo_->get_host_ptr());
++      this->flag &= ~GPU_VERTBUF_DATA_UPLOADED;
++      return;
++    }
++    if (buf != nullptr) {
++      buf->free();
++    }
++  }
++
++  data_ = MEM_new_array_uninitialized<uchar>(this->size_alloc_get(), __func__);
+ }
+ 
+ void MTLVertBuf::resize_data()
+ {
++  if (mtl_vertbuf_is_vbo_backed(vbo_, data_)) {
++    if (usage_ == GPU_USAGE_DEVICE_ONLY) {
++      data_ = nullptr;
++      vbo_->free();
++      vbo_ = nullptr;
++      is_wrapper_ = false;
++      alloc_size_ = 0;
++      contents_in_flight_ = false;
++      if (ssbo_wrapper_) {
++        delete ssbo_wrapper_;
++        ssbo_wrapper_ = nullptr;
++      }
++      return;
++    }
++
++    const uint64_t new_bytes = sizeof(uchar) * this->size_alloc_get();
++    const uint64_t new_required_size = max_ulul(new_bytes, 128);
++    if (new_bytes == 0) {
++      data_ = nullptr;
++      vbo_->free();
++      vbo_ = nullptr;
++      is_wrapper_ = false;
++      alloc_size_ = 0;
++      contents_in_flight_ = false;
++      if (ssbo_wrapper_) {
++        delete ssbo_wrapper_;
++        ssbo_wrapper_ = nullptr;
++      }
++      this->flag &= ~GPU_VERTBUF_DATA_UPLOADED;
++      data_ = MEM_new_array_uninitialized<uchar>(0, __func__);
++      return;
++    }
++
++    /* Resize in place if the current unused shared buffer already fits within 2x. */
++    if (!contents_in_flight_ && new_required_size <= vbo_->get_size() &&
++        new_required_size * 2 >= vbo_->get_size())
++    {
++      alloc_size_ = new_required_size;
++      if (ssbo_wrapper_) {
++        delete ssbo_wrapper_;
++        ssbo_wrapper_ = nullptr;
++      }
++      return;
++    }
++
++    gpu::MTLBuffer *new_vbo = MTLContext::get_global_memory_manager()->allocate(new_required_size,
++                                                                                true);
++    BLI_assert(new_vbo != nullptr && new_vbo->get_metal_buffer() != nil);
++    const uint64_t copy_bytes = min_ulul(alloc_size_, new_bytes);
++    if (copy_bytes > 0) {
++      memcpy(new_vbo->get_host_ptr(), data_, copy_bytes);
++    }
++    data_ = static_cast<uchar *>(new_vbo->get_host_ptr());
++    vbo_->free();
++    vbo_ = new_vbo;
++    is_wrapper_ = false;
++    alloc_size_ = new_required_size;
++    contents_in_flight_ = false;
++    this->flag &= ~GPU_VERTBUF_DATA_UPLOADED;
++    if (ssbo_wrapper_) {
++      delete ssbo_wrapper_;
++      ssbo_wrapper_ = nullptr;
++    }
++    return;
++  }
++
+   if (usage_ == GPU_USAGE_DEVICE_ONLY) {
+     data_ = nullptr;
+   }
+@@ -45,10 +193,16 @@
+ 
+ void MTLVertBuf::release_data()
+ {
++  if (mtl_vertbuf_is_vbo_backed(vbo_, data_)) {
++    data_ = nullptr;
++  }
++
+   if (vbo_ != nullptr) {
+     vbo_->free();
+     vbo_ = nullptr;
+     is_wrapper_ = false;
++    alloc_size_ = 0;
++    contents_in_flight_ = false;
+   }
+ 
+   GPU_TEXTURE_FREE_SAFE(buffer_texture_);
+@@ -88,9 +242,20 @@
+    *
+    * NOTE: If a buffer is re-sized, but no new data is provided, the previous
+    * contents are copied into the newly allocated buffer. */
++  const bool data_is_vbo_backed = mtl_vertbuf_is_vbo_backed(vbo_, data_);
+   bool requires_reallocation = (vbo_ != nullptr) && (alloc_size_ != required_size);
+   bool new_data_ready = (this->flag & GPU_VERTBUF_DATA_DIRTY) && this->data_;
+ 
++  /* Zero-copy UMA fast path: if data_ was written directly into our not-yet-in-flight
++   * shared vbo_ and the final used size fits without >2x slack, adopt it in place. */
++  if (data_is_vbo_backed && new_data_ready && !contents_in_flight_ &&
++      required_size <= vbo_->get_size() &&
++      (required_size == alloc_size_ || required_size * 2 >= vbo_->get_size()))
++  {
++    alloc_size_ = required_size;
++    requires_reallocation = false;
++  }
++
+   gpu::MTLBuffer *prev_vbo = nullptr;
+   GPUVertBufStatus prev_flag = this->flag;
+ 
+@@ -139,15 +304,22 @@
+       /* Debug: Verify allocation is large enough. */
+       BLI_assert(vbo_->get_size() >= required_size_raw);
+ 
+-      /* Fetch mapped buffer host ptr and upload data. */
++      /* Fetch mapped buffer host ptr and upload data (skip memcpy when already in place). */
+       void *dst_data = vbo_->get_host_ptr();
+-      memcpy((uint8_t *)dst_data, this->data_, required_size_raw);
++      if (dst_data != this->data_) {
++        memcpy((uint8_t *)dst_data, this->data_, required_size_raw);
++      }
+       vbo_->flush_range(0, required_size_raw);
+     }
+ 
+-    /* If static usage, free host-side data. */
++    /* If static usage, release host-side data handle (never MEM_delete vbo_-backed data). */
+     if (usage_ == GPU_USAGE_STATIC) {
+-      MEM_SAFE_DELETE(data_);
++      if (data_is_vbo_backed) {
++        data_ = nullptr;
++      }
++      else {
++        MEM_SAFE_DELETE(data_);
++      }
+     }
+ 
+     /* Flag data as having been uploaded. */
+@@ -187,7 +359,12 @@
+ 
+       /* For VBOs flagged as static, release host data as it will no longer be needed. */
+       if (usage_ == GPU_USAGE_STATIC) {
+-        MEM_SAFE_DELETE(data_);
++        if (data_is_vbo_backed) {
++          data_ = nullptr;
++        }
++        else {
++          MEM_SAFE_DELETE(data_);
++        }
+       }
+ 
+       /* Flag data as uploaded. */
+@@ -200,6 +377,10 @@
+ 
+   /* Release previous buffer if re-allocated. */
+   if (prev_vbo != nullptr) {
++    /* Ensure data_ never dangles into a freed prev_vbo (or gets mistaken for heap memory). */
++    if (data_is_vbo_backed) {
++      data_ = nullptr;
++    }
+     prev_vbo->free();
+   }
+ 

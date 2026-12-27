@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import selectors
@@ -18,14 +19,14 @@ import bpy
 from .branch import BranchStore
 from .diff_solver import solve_differentiable
 from .inverse_gn import solve_constraints
-from .inverse_light import solve_lighting
+from .inverse_light import clear_basis_cache, solve_lighting
 from .lookdev_render import render_lookdev
 from .memory_optimizer import compress_scene, memory_audit
 from .optimizer import optimize_until
 from .oracles import verify_scene
 from .render_engine import export_scene, render_roi, render_scene
 from .scene_ir import apply_ir, inspect_scene
-from .sequence_render import render_sequence
+from .sequence_render import clear_sequence_checkpoint_state, render_sequence
 from .skeleton import analyze_scene_impact, build_scene_skeleton
 from .turbo_render import clear_session_temporal_state, render_turbo
 from .utils import (
@@ -40,11 +41,26 @@ from .utils import (
 MAX_CONTROL_MSG_BYTES = 16 * 1024 * 1024
 
 
+def _filter_supported_kwargs(fn: Any, extra_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return only optional keyword arguments accepted by `fn` (or all if **kwargs exists)."""
+    if not extra_kwargs:
+        return {}
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return extra_kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return extra_kwargs
+    return {k: v for k, v in extra_kwargs.items() if k in params}
+
+
 @dataclass
 class _SessionState:
     session_id: str
     scene_name: str
     branch_store: BranchStore = field(default_factory=BranchStore)
+    scene_revision: int = 1
 
 
 class _RpcError(Exception):
@@ -73,10 +89,26 @@ class AlbedoWorkerServer:
         self._client_buffers: dict[socket.socket, bytearray] = {}
 
         self._sessions: dict[str, _SessionState] = {}
+        self._rev_counter: int = 0
+        self._global_data_revision: int = 0
         self.active_session: str = "default"
         self.loaded_blend: str | None = None
 
         self._bootstrap_default_session()
+
+    def _next_revision(self) -> int:
+        self._rev_counter += 1
+        return self._rev_counter
+
+    def _bump_global_data_revision(self) -> int:
+        self._global_data_revision += 1
+        return self._global_data_revision
+
+    def _bump_session_revision(self, sess: _SessionState) -> int:
+        sess.scene_revision = self._next_revision()
+        self._bump_global_data_revision()
+        clear_sequence_checkpoint_state(sess.session_id)
+        return sess.scene_revision
 
     def _bootstrap_default_session(self) -> None:
         """Initialize the default isolated session and warm up Cycles MetalRT once."""
@@ -91,7 +123,9 @@ class AlbedoWorkerServer:
         self._sessions["default"] = _SessionState(
             session_id="default",
             scene_name=sc.name,
+            scene_revision=self._next_revision(),
         )
+        self._bump_global_data_revision()
         self.active_session = "default"
 
     def _ensure_session_scene(self, session_id: str | None) -> tuple[_SessionState, bpy.types.Scene]:
@@ -107,7 +141,11 @@ class AlbedoWorkerServer:
 
         # Auto-create isolated blank session scene on first access.
         sc = self._create_clean_scene(f"albedo_sess_{sid}")
-        sess = _SessionState(session_id=sid, scene_name=sc.name)
+        sess = _SessionState(
+            session_id=sid,
+            scene_name=sc.name,
+            scene_revision=self._next_revision(),
+        )
         self._sessions[sid] = sess
         self.active_session = sid
         activate_scene(sc)
@@ -162,6 +200,10 @@ class AlbedoWorkerServer:
             "blender_mem_bytes": cur_mem,
             "blender_peak_bytes": peak_mem,
             "sessions": sorted(self._sessions.keys()),
+            "session_revisions": {
+                sid: s.scene_revision for sid, s in sorted(self._sessions.items())
+            },
+            "global_data_revision": self._global_data_revision,
             "active_session": self.active_session,
             "loaded_blend": self.loaded_blend,
             "metalrt": is_metalrt_active(),
@@ -186,6 +228,7 @@ class AlbedoWorkerServer:
                     return {
                         "session": sid,
                         "scene_name": sc.name,
+                        "scene_revision": existing.scene_revision,
                         "objects": len(sc.objects),
                         "elapsed_ms": elapsed_ms,
                     }
@@ -193,14 +236,22 @@ class AlbedoWorkerServer:
             if existing is not None:
                 existing.branch_store.clear()
             clear_session_temporal_state(sid)
+            clear_sequence_checkpoint_state(sid)
             sc = self._create_clean_scene(f"albedo_sess_{sid}")
-            self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+            rev = self._next_revision()
+            self._bump_global_data_revision()
+            self._sessions[sid] = _SessionState(
+                session_id=sid,
+                scene_name=sc.name,
+                scene_revision=rev,
+            )
             self.active_session = sid
             activate_scene(sc)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return {
                 "session": sid,
                 "scene_name": sc.name,
+                "scene_revision": rev,
                 "objects": len(sc.objects),
                 "elapsed_ms": elapsed_ms,
             }
@@ -221,6 +272,7 @@ class AlbedoWorkerServer:
                 return {
                     "session": sid,
                     "scene_name": sc.name,
+                    "scene_revision": existing.scene_revision,
                     "objects": len(sc.objects),
                     "blend_path": abs_path,
                     "reused": True,
@@ -232,13 +284,20 @@ class AlbedoWorkerServer:
                 sc = base_scene.copy()
                 sc.name = f"albedo_sess_{sid}"
                 configure_cycles_metalrt(sc)
-                self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+                rev = self._next_revision()
+                self._bump_global_data_revision()
+                self._sessions[sid] = _SessionState(
+                    session_id=sid,
+                    scene_name=sc.name,
+                    scene_revision=rev,
+                )
                 self.active_session = sid
                 activate_scene(sc)
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 return {
                     "session": sid,
                     "scene_name": sc.name,
+                    "scene_revision": rev,
                     "objects": len(sc.objects),
                     "blend_path": abs_path,
                     "reused": True,
@@ -249,14 +308,23 @@ class AlbedoWorkerServer:
         for s in self._sessions.values():
             s.branch_store.clear()
             clear_session_temporal_state(s.session_id)
+            clear_sequence_checkpoint_state(s.session_id)
         self._sessions.clear()
         clear_session_temporal_state(sid)
+        clear_sequence_checkpoint_state(sid)
+        clear_basis_cache()
 
         bpy.ops.wm.open_mainfile(filepath=abs_path)
         self.loaded_blend = abs_path
         sc = bpy.context.scene or bpy.data.scenes[0]
         configure_cycles_metalrt(sc, force_refresh=False)
-        self._sessions[sid] = _SessionState(session_id=sid, scene_name=sc.name)
+        rev = self._next_revision()
+        self._bump_global_data_revision()
+        self._sessions[sid] = _SessionState(
+            session_id=sid,
+            scene_name=sc.name,
+            scene_revision=rev,
+        )
         self.active_session = sid
         activate_scene(sc)
 
@@ -264,6 +332,7 @@ class AlbedoWorkerServer:
         return {
             "session": sid,
             "scene_name": sc.name,
+            "scene_revision": rev,
             "objects": len(sc.objects),
             "blend_path": abs_path,
             "reused": False,
@@ -273,6 +342,7 @@ class AlbedoWorkerServer:
     def _handle_session_close(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params.get("session") or "default")
         clear_session_temporal_state(sid)
+        clear_sequence_checkpoint_state(sid)
         sess = self._sessions.pop(sid, None)
         if sess is not None:
             sess.branch_store.clear()
@@ -299,6 +369,7 @@ class AlbedoWorkerServer:
             self.active_session = next(iter(self._sessions.keys()), "")
 
         gc_stats = purge_orphans()
+        self._bump_global_data_revision()
         return {
             "closed": sid,
             "purged_datablocks": gc_stats["purged_datablocks"],
@@ -308,36 +379,42 @@ class AlbedoWorkerServer:
         }
 
     def _handle_scene_inspect(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         include_materials = bool(params.get("include_materials", True))
-        return inspect_scene(sc, include_materials=include_materials)
+        res = inspect_scene(sc, include_materials=include_materials)
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_scene_skeleton(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         max_objects = int(params.get("max_objects", 128))
         raw_max_tokens = params.get("max_tokens", 380)
         max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else None
-        return build_scene_skeleton(sc, max_objects=max_objects, max_tokens=max_tokens)
+        res = build_scene_skeleton(sc, max_objects=max_objects, max_tokens=max_tokens)
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_scene_impact(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         obj_name = params.get("object")
         mat_name = params.get("material")
         if not obj_name and not mat_name:
             raise _RpcError(-32602, "scene.impact requires 'object' or 'material'")
-        return analyze_scene_impact(
+        res = analyze_scene_impact(
             sc,
             object=str(obj_name) if obj_name else None,
             material=str(mat_name) if mat_name else None,
             change_kind=str(params["change_kind"]) if params.get("change_kind") else None,
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_agent_optimize_until(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
         raw_max_evals = params.get("max_evals")
         if raw_max_evals is None:
             raw_max_evals = params.get("max_iters", 48)
-        return optimize_until(
+        res = optimize_until(
             sc,
             branch_store=sess.branch_store,
             camera=params.get("camera"),
@@ -351,27 +428,35 @@ class AlbedoWorkerServer:
             default_object=str(params["object"]) if params.get("object") else None,
             rollback_on_fail=bool(params.get("rollback_on_fail", False)),
         )
+        rev = self._bump_session_revision(sess)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_scene_apply_ir(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         ops = params.get("ops")
         if not isinstance(ops, list):
             raise _RpcError(-32602, "scene.apply_ir requires 'ops' list")
-        return apply_ir(sc, ops=ops, allow_exec_safe=self.allow_exec_safe)
+        res = apply_ir(sc, ops=ops, allow_exec_safe=self.allow_exec_safe)
+        rev = self._bump_session_revision(sess)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_verify(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        return verify_scene(
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = verify_scene(
             sc,
             camera=params.get("camera"),
             checks=params.get("checks"),
             ground_z=float(params.get("ground_z", 0.0)),
             radiance_probe=bool(params.get("radiance_probe", False)),
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_solve_lighting(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        return solve_lighting(
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = solve_lighting(
             sc,
             camera=params.get("camera"),
             lights=params.get("lights"),
@@ -386,23 +471,35 @@ class AlbedoWorkerServer:
             apply_solution=bool(params.get("apply_solution", False)),
             seed_a=int(params.get("seed_a", 101)),
             seed_b=int(params.get("seed_b", 202)),
+            scene_revision=sess.scene_revision,
+            global_data_revision=self._global_data_revision,
+            use_basis_cache=bool(params.get("use_basis_cache", True)),
         )
+        if res.get("applied"):
+            self._bump_session_revision(sess)
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_solve_constraints(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         if "object" not in params:
             raise _RpcError(-32602, "solve_constraints requires 'object'")
-        return solve_constraints(
+        res = solve_constraints(
             sc,
             object_name=str(params["object"]),
             targets=list(params.get("targets") or []),
             params=list(params.get("params") or []),
             max_iters=int(params.get("max_iters", 12)),
         )
+        rev = self._bump_session_revision(sess)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_render(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        return render_scene(
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        raw_upscale = params.get("upscale_factor")
+        raw_inproc = params.get("inprocess_metalfx")
+        res = render_scene(
             sc,
             camera=params.get("camera"),
             res=params.get("res") or (960, 720),
@@ -411,13 +508,18 @@ class AlbedoWorkerServer:
             engine=str(params.get("engine") or "CYCLES"),
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
             shm_out=bool(params.get("shm_out", False)),
+            shm_direct=bool(params.get("shm_direct", False)),
+            upscale_factor=float(raw_upscale) if raw_upscale is not None else None,
+            inprocess_metalfx=bool(raw_inproc) if raw_inproc is not None else None,
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_render_roi(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         if "object" not in params:
             raise _RpcError(-32602, "render_roi requires 'object'")
-        return render_roi(
+        res = render_roi(
             sc,
             object_name=str(params["object"]),
             camera=params.get("camera"),
@@ -426,13 +528,18 @@ class AlbedoWorkerServer:
             samples=int(params.get("samples", 48)),
             output_path=str(params.get("output_path") or ""),
             shm_out=bool(params.get("shm_out", False)),
+            shm_direct=bool(params.get("shm_direct", False)),
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_render_turbo(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
         raw_jitter = params.get("jitter_frames")
         raw_reset = params.get("reset_history")
-        return render_turbo(
+        raw_inproc = params.get("inprocess_metalfx")
+        raw_upscale = params.get("upscale_factor")
+        res = render_turbo(
             sc,
             camera=params.get("camera"),
             res=params.get("res") or (1280, 960),
@@ -447,16 +554,60 @@ class AlbedoWorkerServer:
             session_history=bool(params.get("session_history", False)),
             reset_history=bool(raw_reset) if raw_reset is not None else None,
             session_id=sess.session_id,
+            backend=str(params.get("backend") or "auto"),
+            inprocess_metalfx=bool(raw_inproc) if raw_inproc is not None else None,
+            upscale_factor=float(raw_upscale) if raw_upscale is not None else None,
+            shm_direct=bool(params.get("shm_direct", False)),
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_render_sequence(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        frames = 8 if params.get("frames") is None else int(params["frames"])
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        raw_total = params.get("total_frames")
+        raw_frames_param = (
+            params.get("frames")
+            if params.get("frames") is not None
+            else params.get("frame_count")
+        )
+        if raw_frames_param is not None:
+            req_frames_val = int(raw_frames_param)
+            if req_frames_val < 1 or req_frames_val > 10_000:
+                raise ValueError(
+                    f"render.sequence requires 1 <= frames <= 10000, got {req_frames_val}"
+                )
+        if raw_total is not None:
+            total_val = int(raw_total)
+            if total_val < 1 or total_val > 10_000:
+                raise ValueError(
+                    f"render.sequence requires 1 <= total_frames <= 10000, got {total_val}"
+                )
+            if raw_frames_param is not None and int(raw_frames_param) != total_val:
+                raise ValueError(
+                    f"render.sequence 'frames' ({int(raw_frames_param)}) disagrees with 'total_frames' ({total_val})"
+                )
+            frames = total_val
+        elif raw_frames_param is not None:
+            frames = int(raw_frames_param)
+        else:
+            frames = 8
         orbit_deg = 45.0 if params.get("orbit_deg") is None else float(params["orbit_deg"])
         warmup_samples = 16 if params.get("warmup_samples") is None else int(params["warmup_samples"])
         samples = 4 if params.get("samples") is None else int(params["samples"])
         scale = 0.5 if params.get("scale") is None else float(params["scale"])
-        return render_sequence(
+        raw_start = (
+            params.get("start_frame_idx")
+            if params.get("start_frame_idx") is not None
+            else params.get("frame_start")
+        )
+        raw_max_frames = params.get("max_frames")
+        raw_ckpt = params.get("checkpoint_frames")
+        raw_seq_id = (
+            params.get("sequence_id")
+            if params.get("sequence_id") is not None
+            else params.get("checkpoint_token")
+        )
+        res = render_sequence(
             sc,
             camera=params.get("camera"),
             res=params.get("res") or (1280, 960),
@@ -470,17 +621,24 @@ class AlbedoWorkerServer:
             shm_out=bool(params.get("shm_out", False)),
             color_pipeline=str(params.get("color_pipeline") or "fast_agx"),
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+            start_frame_idx=int(raw_start) if raw_start is not None else 0,
+            max_frames=int(raw_max_frames) if raw_max_frames is not None else None,
+            checkpoint_frames=int(raw_ckpt) if raw_ckpt is not None else None,
+            sequence_id=str(raw_seq_id) if raw_seq_id is not None else None,
+            session_id=sess.session_id,
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_render_lookdev(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         raw_angles = params.get("angles")
         angles = [float(a) for a in raw_angles] if raw_angles is not None else None
         samples = 8 if params.get("samples") is None else int(params["samples"])
         scale = 1.0 if params.get("scale") is None else float(params["scale"])
         raytracing = True if params.get("raytracing") is None else bool(params["raytracing"])
         hair_lod = "auto" if params.get("hair_lod") is None else str(params["hair_lod"])
-        return render_lookdev(
+        res = render_lookdev(
             sc,
             camera=params.get("camera"),
             res=params.get("res") or (1280, 960),
@@ -492,27 +650,53 @@ class AlbedoWorkerServer:
             shm_out=bool(params.get("shm_out", False)),
             raytracing=raytracing,
             hair_lod=hair_lod,
+            scene_revision=self._global_data_revision,
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_scene_memory_audit(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        return memory_audit(sc)
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = memory_audit(sc)
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_scene_compress(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         dedup_meshes = True if params.get("dedup_meshes") is None else bool(params["dedup_meshes"])
         max_tex_res = 2048 if params.get("max_tex_res") is None else int(params["max_tex_res"])
         purge_orphans = True if params.get("purge_orphans") is None else bool(params["purge_orphans"])
-        return compress_scene(
+        extra: dict[str, Any] = {}
+        if params.get("astc_sidecars") is not None:
+            extra["astc_sidecars"] = bool(params["astc_sidecars"])
+        for opt_key in (
+            "astc_block_size",
+            "astc_quality",
+            "astc_include_data_maps",
+            "force_regenerate_sidecars",
+            "sidecar_dir",
+        ):
+            if params.get(opt_key) is not None:
+                extra[opt_key] = params[opt_key]
+        supported_extra = _filter_supported_kwargs(compress_scene, extra)
+        res = compress_scene(
             sc,
             dedup_meshes=dedup_meshes,
             max_tex_res=max_tex_res,
             purge_orphans=purge_orphans,
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
+            **supported_extra,
         )
+        rev = self._bump_session_revision(sess)
+        if self.loaded_blend is not None:
+            for other in self._sessions.values():
+                if other is not sess:
+                    self._bump_session_revision(other)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_solve_differentiable(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"))
         target_image = params.get("target_image")
         if not target_image:
             raise _RpcError(-32602, "solve.differentiable requires 'target_image'")
@@ -522,7 +706,16 @@ class AlbedoWorkerServer:
         max_steps = 24 if params.get("max_steps") is None else int(params["max_steps"])
         apply_flag = True if params.get("apply") is None else bool(params["apply"])
         seed = 42 if params.get("seed") is None else int(params["seed"])
-        return solve_differentiable(
+        extra: dict[str, Any] = {}
+        if params.get("backend") is not None:
+            extra["backend"] = str(params["backend"])
+        if params.get("prb_max_mem_mb") is not None:
+            extra["prb_max_mem_mb"] = float(params["prb_max_mem_mb"])
+        for opt_key in ("prb_samples", "prb_chunk_samples", "loss_mode"):
+            if params.get(opt_key) is not None:
+                extra[opt_key] = params[opt_key]
+        supported_extra = _filter_supported_kwargs(solve_differentiable, extra)
+        res = solve_differentiable(
             sc,
             target_image=str(target_image),
             parameters=raw_params,
@@ -532,23 +725,35 @@ class AlbedoWorkerServer:
             apply=apply_flag,
             camera=params.get("camera"),
             seed=seed,
+            **supported_extra,
         )
+        if res.get("applied"):
+            self._bump_session_revision(sess)
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_branch_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
-        return sess.branch_store.snapshot(sc, label=str(params.get("label") or ""))
+        res = sess.branch_store.snapshot(sc, label=str(params.get("label") or ""))
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_branch_checkout(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
         if "commit_id" not in params:
             raise _RpcError(-32602, "branch.checkout requires 'commit_id'")
-        return sess.branch_store.checkout(sc, commit_id=str(params["commit_id"]))
+        res = sess.branch_store.checkout(sc, commit_id=str(params["commit_id"]))
+        rev = self._bump_session_revision(sess)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_branch_diff(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, _ = self._ensure_session_scene(params.get("session"))
         if "from" not in params or "to" not in params:
             raise _RpcError(-32602, "branch.diff requires 'from' and 'to'")
-        return sess.branch_store.diff(str(params["from"]), str(params["to"]))
+        res = sess.branch_store.diff(str(params["from"]), str(params["to"]))
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_branch_bisect(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
@@ -569,24 +774,30 @@ class AlbedoWorkerServer:
                 radiance_probe=False,
             )
 
-        return sess.branch_store.bisect(
+        res = sess.branch_store.bisect(
             sc,
             commits=[str(c) for c in commits],
             oracle_code=str(oracle_code) if oracle_code else None,
             verify_fn=_verify_cb,
         )
+        rev = self._bump_session_revision(sess)
+        res["scene_revision"] = rev
+        return res
 
     def _handle_export(self, params: dict[str, Any]) -> dict[str, Any]:
-        _, sc = self._ensure_session_scene(params.get("session"))
-        return export_scene(
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = export_scene(
             sc,
             fmt=str(params.get("format") or "glb"),
             output_path=str(params.get("output_path") or ""),
         )
+        res["scene_revision"] = sess.scene_revision
+        return res
 
     def _handle_gc(self, _params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         stats = purge_orphans()
+        self._bump_global_data_revision()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {"ok": True, **stats, "elapsed_ms": elapsed_ms}
 

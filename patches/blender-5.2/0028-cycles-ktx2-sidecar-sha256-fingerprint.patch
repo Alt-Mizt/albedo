@@ -1,0 +1,842 @@
+diff --git a/intern/cycles/scene/albedo_ktx2_loader.cpp b/intern/cycles/scene/albedo_ktx2_loader.cpp
+index 6dc88e03..a53aaaf6 100644
+--- a/intern/cycles/scene/albedo_ktx2_loader.cpp
++++ b/intern/cycles/scene/albedo_ktx2_loader.cpp
+@@ -7,11 +7,19 @@
+ #include <algorithm>
+ #include <array>
+ #include <cctype>
++#include <chrono>
++#include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <limits>
++#include <string_view>
++#include <vector>
++
++#ifndef _WIN32
++#  include <sys/stat.h>
++#endif
+ 
+ #ifndef ALBEDO_KTX2_STANDALONE
+ #  include "util/colorspace.h"
+@@ -25,6 +33,9 @@ CCL_NAMESPACE_BEGIN
+ 
+ namespace {
+ 
++constexpr uint32_t kMaxKvdBytes = 262144;
++constexpr uint64_t kMaxMetaFileBytes = 65536;
++
+ uint32_t read_u32_le(const uint8_t *p)
+ {
+   return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+@@ -36,6 +47,784 @@ uint64_t read_u64_le(const uint8_t *p)
+   return uint64_t(read_u32_le(p)) | (uint64_t(read_u32_le(p + 4)) << 32);
+ }
+ 
++uint32_t read_u32_be(const uint8_t *p)
++{
++  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
++}
++
++uint32_t rotr32(const uint32_t x, const uint32_t n)
++{
++  return (x >> n) | (x << (32u - n));
++}
++
++/* Zero-dependency FIPS 180-4 SHA-256 streamer for sidecar content-identity validation. */
++class Sha256Hasher {
++ public:
++  void update(const uint8_t *data, size_t len)
++  {
++    total_bits_ += uint64_t(len) * 8ULL;
++    size_t offset = 0;
++    if (buf_len_ > 0) {
++      const size_t take = std::min(len, size_t(64) - buf_len_);
++      std::memcpy(buf_.data() + buf_len_, data, take);
++      buf_len_ += take;
++      offset += take;
++      if (buf_len_ == 64) {
++        compress_block(buf_.data());
++        buf_len_ = 0;
++      }
++    }
++    while (offset + 64 <= len) {
++      compress_block(data + offset);
++      offset += 64;
++    }
++    if (offset < len) {
++      buf_len_ = len - offset;
++      std::memcpy(buf_.data(), data + offset, buf_len_);
++    }
++  }
++
++  std::string finalize_hex()
++  {
++    buf_[buf_len_++] = 0x80;
++    if (buf_len_ > 56) {
++      std::fill(buf_.begin() + static_cast<std::ptrdiff_t>(buf_len_), buf_.end(), uint8_t(0));
++      compress_block(buf_.data());
++      buf_len_ = 0;
++    }
++    std::fill(buf_.begin() + static_cast<std::ptrdiff_t>(buf_len_), buf_.begin() + 56, uint8_t(0));
++    for (int i = 0; i < 8; ++i) {
++      buf_[56 + i] = static_cast<uint8_t>((total_bits_ >> (56 - 8 * i)) & 0xFFu);
++    }
++    compress_block(buf_.data());
++
++    static constexpr char kHex[] = "0123456789abcdef";
++    std::string out(64, '0');
++    for (size_t i = 0; i < 8; ++i) {
++      const uint32_t word = state_[i];
++      for (size_t j = 0; j < 8; ++j) {
++        out[i * 8 + j] = kHex[(word >> (28u - 4u * j)) & 0xFu];
++      }
++    }
++    return out;
++  }
++
++ private:
++  void compress_block(const uint8_t *block)
++  {
++    static constexpr uint32_t kK[64] = {
++        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
++        0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
++        0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
++        0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
++        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
++        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
++        0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
++        0xc67178f2u,
++    };
++
++    uint32_t w[64];
++    for (size_t i = 0; i < 16; ++i) {
++      w[i] = read_u32_be(block + i * 4);
++    }
++    for (size_t i = 16; i < 64; ++i) {
++      const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
++      const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
++      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++    }
++
++    uint32_t a = state_[0];
++    uint32_t b = state_[1];
++    uint32_t c = state_[2];
++    uint32_t d = state_[3];
++    uint32_t e = state_[4];
++    uint32_t f = state_[5];
++    uint32_t g = state_[6];
++    uint32_t h = state_[7];
++
++    for (size_t i = 0; i < 64; ++i) {
++      const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
++      const uint32_t ch = (e & f) ^ ((~e) & g);
++      const uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
++      const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
++      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++      const uint32_t temp2 = S0 + maj;
++
++      h = g;
++      g = f;
++      f = e;
++      e = d + temp1;
++      d = c;
++      c = b;
++      b = a;
++      a = temp1 + temp2;
++    }
++
++    state_[0] += a;
++    state_[1] += b;
++    state_[2] += c;
++    state_[3] += d;
++    state_[4] += e;
++    state_[5] += f;
++    state_[6] += g;
++    state_[7] += h;
++  }
++
++  uint32_t state_[8] = {
++      0x6a09e667u,
++      0xbb67ae85u,
++      0x3c6ef372u,
++      0xa54ff53au,
++      0x510e527fu,
++      0x9b05688cu,
++      0x1f83d9abu,
++      0x5be0cd19u,
++  };
++  std::array<uint8_t, 64> buf_{};
++  size_t buf_len_ = 0;
++  uint64_t total_bits_ = 0;
++};
++
++bool is_strict_fingerprint_enabled()
++{
++  const char *flag = std::getenv("CYCLES_ALBEDO_KTX2_STRICT_FINGERPRINT");
++  return flag != nullptr && std::strcmp(flag, "1") == 0;
++}
++
++std::string_view trim_ascii(std::string_view s)
++{
++  while (!s.empty() &&
++         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
++  {
++    s.remove_prefix(1);
++  }
++  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
++                        s.back() == '\n' || s.back() == '\0'))
++  {
++    s.remove_suffix(1);
++  }
++  return s;
++}
++
++bool normalize_hex_sha256(std::string_view raw, std::string &r_out)
++{
++  const std::string_view s = trim_ascii(raw);
++  if (s.size() != 64) {
++    return false;
++  }
++  std::string out(64, '0');
++  for (size_t i = 0; i < 64; ++i) {
++    const unsigned char c = static_cast<unsigned char>(s[i]);
++    if (!std::isxdigit(c)) {
++      return false;
++    }
++    out[i] = static_cast<char>(std::tolower(c));
++  }
++  r_out = std::move(out);
++  return true;
++}
++
++bool parse_u64_decimal(std::string_view raw, uint64_t &r_out)
++{
++  const std::string_view s = trim_ascii(raw);
++  if (s.empty()) {
++    return false;
++  }
++  uint64_t acc = 0;
++  for (const char ch : s) {
++    if (ch < '0' || ch > '9') {
++      return false;
++    }
++    const uint64_t digit = static_cast<uint64_t>(ch - '0');
++    if (acc > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
++      return false;
++    }
++    acc = acc * 10ULL + digit;
++  }
++  r_out = acc;
++  return true;
++}
++
++bool parse_i64_decimal(std::string_view raw, int64_t &r_out)
++{
++  std::string_view s = trim_ascii(raw);
++  if (s.empty()) {
++    return false;
++  }
++  bool neg = false;
++  if (s.front() == '-') {
++    neg = true;
++    s.remove_prefix(1);
++  }
++  else if (s.front() == '+') {
++    s.remove_prefix(1);
++  }
++  uint64_t mag = 0;
++  if (!parse_u64_decimal(s, mag)) {
++    return false;
++  }
++  if (neg) {
++    constexpr uint64_t kMaxNeg = uint64_t(std::numeric_limits<int64_t>::max()) + 1ULL;
++    if (mag > kMaxNeg) {
++      return false;
++    }
++    if (mag == kMaxNeg) {
++      r_out = std::numeric_limits<int64_t>::min();
++    }
++    else {
++      r_out = -static_cast<int64_t>(mag);
++    }
++  }
++  else {
++    if (mag > uint64_t(std::numeric_limits<int64_t>::max())) {
++      return false;
++    }
++    r_out = static_cast<int64_t>(mag);
++  }
++  return true;
++}
++
++bool compute_file_sha256_hex(const std::string &filepath, std::string &r_hex)
++{
++  std::ifstream file(filepath, std::ios::binary);
++  if (!file.is_open()) {
++    return false;
++  }
++  Sha256Hasher hasher;
++  std::array<uint8_t, 65536> chunk{};
++  while (file) {
++    file.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
++    const std::streamsize got = file.gcount();
++    if (got > 0) {
++      hasher.update(chunk.data(), static_cast<size_t>(got));
++    }
++  }
++  if (!file.eof() && file.fail()) {
++    return false;
++  }
++  r_hex = hasher.finalize_hex();
++  return true;
++}
++
++bool stat_source_file(const std::string &filepath, uint64_t &r_size, int64_t &r_mtime_ns)
++{
++  if (filepath.empty()) {
++    return false;
++  }
++#ifndef _WIN32
++  struct stat st {};
++  if (::stat(filepath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
++    return false;
++  }
++  r_size = static_cast<uint64_t>(st.st_size);
++#  if defined(__APPLE__)
++  r_mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
++               static_cast<int64_t>(st.st_mtimespec.tv_nsec);
++#  else
++  r_mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
++               static_cast<int64_t>(st.st_mtim.tv_nsec);
++#  endif
++  return true;
++#else
++  std::error_code ec;
++  const std::filesystem::path p(filepath);
++  const std::filesystem::file_status st = std::filesystem::status(p, ec);
++  if (ec || !std::filesystem::is_regular_file(st)) {
++    return false;
++  }
++  const auto sz = std::filesystem::file_size(p, ec);
++  if (ec) {
++    return false;
++  }
++  const auto ft = std::filesystem::last_write_time(p, ec);
++  if (ec) {
++    return false;
++  }
++  r_size = static_cast<uint64_t>(sz);
++  r_mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
++  return true;
++#endif
++}
++
++struct SidecarFingerprint {
++  bool has_src_sha256 = false;
++  bool has_src_size = false;
++  bool has_src_mtime_ns = false;
++  bool has_colorspace = false;
++  bool has_alpha_mode = false;
++  bool malformed = false;
++  std::string src_sha256;
++  uint64_t src_size = 0;
++  int64_t src_mtime_ns = 0;
++  std::string colorspace;
++  std::string alpha_mode;
++
++  bool has_identity() const
++  {
++    return has_src_sha256 || has_src_size || has_src_mtime_ns;
++  }
++};
++
++bool apply_fingerprint_kv(std::string_view key, std::string_view val, SidecarFingerprint &r_fp)
++{
++  if (key == "albedo.src_sha256" || key == "src_sha256") {
++    std::string norm;
++    if (!normalize_hex_sha256(val, norm)) {
++      r_fp.malformed = true;
++      return false;
++    }
++    if (r_fp.has_src_sha256 && r_fp.src_sha256 != norm) {
++      r_fp.malformed = true;
++      return false;
++    }
++    r_fp.src_sha256 = std::move(norm);
++    r_fp.has_src_sha256 = true;
++  }
++  else if (key == "albedo.src_size" || key == "src_size") {
++    uint64_t sz = 0;
++    if (!parse_u64_decimal(val, sz)) {
++      r_fp.malformed = true;
++      return false;
++    }
++    if (r_fp.has_src_size && r_fp.src_size != sz) {
++      r_fp.malformed = true;
++      return false;
++    }
++    r_fp.src_size = sz;
++    r_fp.has_src_size = true;
++  }
++  else if (key == "albedo.src_mtime_ns" || key == "src_mtime_ns") {
++    int64_t mtime = 0;
++    if (!parse_i64_decimal(val, mtime)) {
++      r_fp.malformed = true;
++      return false;
++    }
++    if (r_fp.has_src_mtime_ns && r_fp.src_mtime_ns != mtime) {
++      r_fp.malformed = true;
++      return false;
++    }
++    r_fp.src_mtime_ns = mtime;
++    r_fp.has_src_mtime_ns = true;
++  }
++  else if (key == "albedo.colorspace" || key == "colorspace") {
++    const std::string_view tv = trim_ascii(val);
++    r_fp.colorspace.assign(tv.data(), tv.size());
++    r_fp.has_colorspace = true;
++  }
++  else if (key == "albedo.alpha_mode" || key == "alpha_mode") {
++    const std::string_view tv = trim_ascii(val);
++    r_fp.alpha_mode.assign(tv.data(), tv.size());
++    r_fp.has_alpha_mode = true;
++  }
++  return true;
++}
++
++bool is_regular_file_noexcept(const std::string &filepath, uint64_t *r_size = nullptr);
++
++/* Parse optional Albedo fingerprint keys from KTX2 Key/Value Data (KVD). */
++bool read_ktx2_kvd_fingerprint(const std::string &ktx2_path, SidecarFingerprint &r_fp)
++{
++  uint64_t file_size = 0;
++  if (!is_regular_file_noexcept(ktx2_path, &file_size) ||
++      file_size < AlbedoKTX2Loader::kKTX2HeaderSize)
++  {
++    r_fp.malformed = true;
++    return false;
++  }
++
++  std::ifstream file(ktx2_path, std::ios::binary);
++  if (!file.is_open()) {
++    r_fp.malformed = true;
++    return false;
++  }
++
++  std::array<uint8_t, AlbedoKTX2Loader::kKTX2HeaderSize> hdr{};
++  file.read(reinterpret_cast<char *>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
++  if (static_cast<size_t>(file.gcount()) != hdr.size()) {
++    r_fp.malformed = true;
++    return false;
++  }
++  if (std::memcmp(hdr.data(),
++                  AlbedoKTX2Loader::kKTX2Identifier,
++                  sizeof(AlbedoKTX2Loader::kKTX2Identifier)) != 0)
++  {
++    r_fp.malformed = true;
++    return false;
++  }
++
++  const uint32_t kvd_offset = read_u32_le(hdr.data() + 56);
++  const uint32_t kvd_length = read_u32_le(hdr.data() + 60);
++  if (kvd_length == 0) {
++    if (kvd_offset != 0) {
++      r_fp.malformed = true;
++      return false;
++    }
++    return true;
++  }
++  if (kvd_length > kMaxKvdBytes || kvd_offset < AlbedoKTX2Loader::kKTX2HeaderSize ||
++      kvd_offset > file_size || kvd_length > file_size - kvd_offset)
++  {
++    r_fp.malformed = true;
++    return false;
++  }
++
++  std::vector<uint8_t> kvd(kvd_length);
++  file.seekg(static_cast<std::streamoff>(kvd_offset), std::ios::beg);
++  file.read(reinterpret_cast<char *>(kvd.data()), static_cast<std::streamsize>(kvd_length));
++  if (static_cast<uint32_t>(file.gcount()) != kvd_length) {
++    r_fp.malformed = true;
++    return false;
++  }
++
++  size_t pos = 0;
++  while (pos + 4 <= kvd.size()) {
++    const uint32_t kv_len = read_u32_le(kvd.data() + pos);
++    pos += 4;
++    if (kv_len == 0 || kv_len > kvd.size() - pos) {
++      r_fp.malformed = true;
++      return false;
++    }
++    const uint8_t *entry = kvd.data() + pos;
++    const uint8_t *nul = static_cast<const uint8_t *>(std::memchr(entry, 0, kv_len));
++    if (nul == nullptr) {
++      r_fp.malformed = true;
++      return false;
++    }
++    const size_t key_len = static_cast<size_t>(nul - entry);
++    const std::string_view key(reinterpret_cast<const char *>(entry), key_len);
++    const size_t val_off = key_len + 1;
++    size_t val_len = kv_len - val_off;
++    while (val_len > 0 && entry[val_off + val_len - 1] == '\0') {
++      --val_len;
++    }
++    const std::string_view val(reinterpret_cast<const char *>(entry + val_off), val_len);
++    if (!apply_fingerprint_kv(key, val, r_fp)) {
++      return false;
++    }
++
++    const size_t pad = (4u - (kv_len % 4u)) % 4u;
++    if (kv_len + pad > kvd.size() - pos) {
++      pos += kv_len;
++      break;
++    }
++    pos += kv_len + pad;
++  }
++  return true;
++}
++
++bool skip_json_ws(const std::string &s, size_t &pos)
++{
++  while (pos < s.size() &&
++         (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n'))
++  {
++    ++pos;
++  }
++  return pos < s.size();
++}
++
++bool parse_json_string(const std::string &s, size_t &pos, std::string &r_out)
++{
++  if (pos >= s.size() || s[pos] != '"') {
++    return false;
++  }
++  ++pos;
++  r_out.clear();
++  while (pos < s.size()) {
++    const char c = s[pos++];
++    if (c == '"') {
++      return true;
++    }
++    if (c == '\\') {
++      if (pos >= s.size()) {
++        return false;
++      }
++      const char esc = s[pos++];
++      switch (esc) {
++        case '"':
++        case '\\':
++        case '/':
++          r_out.push_back(esc);
++          break;
++        case 'n':
++          r_out.push_back('\n');
++          break;
++        case 'r':
++          r_out.push_back('\r');
++          break;
++        case 't':
++          r_out.push_back('\t');
++          break;
++        default:
++          r_out.push_back(esc);
++          break;
++      }
++    }
++    else {
++      r_out.push_back(c);
++    }
++  }
++  return false;
++}
++
++/* Parse companion "<stem>.ktx2.meta" (flat JSON object or key=value lines).
++ * Returns true if the companion file exists (check r_fp.malformed for validity). */
++bool read_meta_file_fingerprint(const std::string &meta_path, SidecarFingerprint &r_fp)
++{
++  uint64_t meta_size = 0;
++  if (!is_regular_file_noexcept(meta_path, &meta_size)) {
++    return false;
++  }
++  if (meta_size == 0 || meta_size > kMaxMetaFileBytes) {
++    r_fp.malformed = true;
++    return true;
++  }
++
++  std::ifstream file(meta_path, std::ios::binary);
++  if (!file.is_open()) {
++    r_fp.malformed = true;
++    return true;
++  }
++
++  std::string content(static_cast<size_t>(meta_size), '\0');
++  file.read(content.data(), static_cast<std::streamsize>(meta_size));
++  if (static_cast<uint64_t>(file.gcount()) != meta_size) {
++    r_fp.malformed = true;
++    return true;
++  }
++
++  size_t pos = 0;
++  if (!skip_json_ws(content, pos)) {
++    r_fp.malformed = true;
++    return true;
++  }
++
++  if (content[pos] == '{') {
++    ++pos;
++    bool closed = false;
++    while (skip_json_ws(content, pos)) {
++      if (content[pos] == '}') {
++        closed = true;
++        ++pos;
++        break;
++      }
++      std::string key;
++      if (!parse_json_string(content, pos, key) || !skip_json_ws(content, pos) ||
++          content[pos] != ':')
++      {
++        r_fp.malformed = true;
++        return true;
++      }
++      ++pos;
++      if (!skip_json_ws(content, pos)) {
++        r_fp.malformed = true;
++        return true;
++      }
++
++      std::string val;
++      if (content[pos] == '"') {
++        if (!parse_json_string(content, pos, val)) {
++          r_fp.malformed = true;
++          return true;
++        }
++      }
++      else if (content[pos] == '{' || content[pos] == '[') {
++        /* Skip nested value safely. */
++        int depth = 0;
++        bool in_str = false;
++        while (pos < content.size()) {
++          const char ch = content[pos++];
++          if (in_str) {
++            if (ch == '\\' && pos < content.size()) {
++              ++pos;
++            }
++            else if (ch == '"') {
++              in_str = false;
++            }
++            continue;
++          }
++          if (ch == '"') {
++            in_str = true;
++          }
++          else if (ch == '{' || ch == '[') {
++            ++depth;
++          }
++          else if (ch == '}' || ch == ']') {
++            --depth;
++            if (depth == 0) {
++              break;
++            }
++          }
++        }
++        if (depth != 0) {
++          r_fp.malformed = true;
++          return true;
++        }
++      }
++      else {
++        const size_t start = pos;
++        while (pos < content.size() && content[pos] != ',' && content[pos] != '}' &&
++               content[pos] != ' ' && content[pos] != '\t' && content[pos] != '\r' &&
++               content[pos] != '\n')
++        {
++          ++pos;
++        }
++        val = content.substr(start, pos - start);
++      }
++
++      if (!apply_fingerprint_kv(key, val, r_fp)) {
++        return true;
++      }
++
++      if (!skip_json_ws(content, pos)) {
++        r_fp.malformed = true;
++        return true;
++      }
++      if (content[pos] == ',') {
++        ++pos;
++      }
++      else if (content[pos] == '}') {
++        closed = true;
++        ++pos;
++        break;
++      }
++      else {
++        r_fp.malformed = true;
++        return true;
++      }
++    }
++    if (!closed || !r_fp.has_identity()) {
++      r_fp.malformed = true;
++    }
++    return true;
++  }
++
++  /* Plain-text key=value line format fallback. */
++  size_t line_start = 0;
++  while (line_start < content.size()) {
++    size_t line_end = content.find('\n', line_start);
++    if (line_end == std::string::npos) {
++      line_end = content.size();
++    }
++    const std::string_view line = trim_ascii(
++        std::string_view(content).substr(line_start, line_end - line_start));
++    line_start = line_end + 1;
++    if (line.empty() || line.front() == '#') {
++      continue;
++    }
++    const size_t eq = line.find('=');
++    if (eq == std::string_view::npos) {
++      r_fp.malformed = true;
++      return true;
++    }
++    const std::string_view key = trim_ascii(line.substr(0, eq));
++    const std::string_view val = trim_ascii(line.substr(eq + 1));
++    if (!apply_fingerprint_kv(key, val, r_fp)) {
++      return true;
++    }
++  }
++  if (!r_fp.has_identity()) {
++    r_fp.malformed = true;
++  }
++  return true;
++}
++
++bool ascii_iequals(std::string_view a, std::string_view b)
++{
++  if (a.size() != b.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < a.size(); ++i) {
++    if (std::tolower(static_cast<unsigned char>(a[i])) !=
++        std::tolower(static_cast<unsigned char>(b[i])))
++    {
++      return false;
++    }
++  }
++  return true;
++}
++
++/* Validate content identity of a "<stem>.ktx2" sidecar against its source image on disk.
++ * - Rejects stale sidecars when size, mtime_ns, or SHA-256 diverges from the source file.
++ * - Accepts manually created KTX2 sidecars without fingerprint metadata unless
++ *   CYCLES_ALBEDO_KTX2_STRICT_FINGERPRINT=1 is set. */
++bool validate_sidecar_fingerprint(const std::string &source_path, const std::string &sidecar_path)
++{
++  SidecarFingerprint kvd_fp;
++  if (!read_ktx2_kvd_fingerprint(sidecar_path, kvd_fp) || kvd_fp.malformed) {
++    return false;
++  }
++
++  SidecarFingerprint meta_fp;
++  const bool has_meta_file = read_meta_file_fingerprint(sidecar_path + ".meta", meta_fp);
++  if (has_meta_file && meta_fp.malformed) {
++    return false;
++  }
++
++  /* Reject if embedded KVD and companion .meta disagree on any shared identity field. */
++  if (kvd_fp.has_src_sha256 && meta_fp.has_src_sha256 && kvd_fp.src_sha256 != meta_fp.src_sha256) {
++    return false;
++  }
++  if (kvd_fp.has_src_size && meta_fp.has_src_size && kvd_fp.src_size != meta_fp.src_size) {
++    return false;
++  }
++  if (kvd_fp.has_src_mtime_ns && meta_fp.has_src_mtime_ns &&
++      kvd_fp.src_mtime_ns != meta_fp.src_mtime_ns)
++  {
++    return false;
++  }
++
++  SidecarFingerprint fp = kvd_fp;
++  if (!fp.has_src_sha256 && meta_fp.has_src_sha256) {
++    fp.src_sha256 = meta_fp.src_sha256;
++    fp.has_src_sha256 = true;
++  }
++  if (!fp.has_src_size && meta_fp.has_src_size) {
++    fp.src_size = meta_fp.src_size;
++    fp.has_src_size = true;
++  }
++  if (!fp.has_src_mtime_ns && meta_fp.has_src_mtime_ns) {
++    fp.src_mtime_ns = meta_fp.src_mtime_ns;
++    fp.has_src_mtime_ns = true;
++  }
++  if (!fp.has_alpha_mode && meta_fp.has_alpha_mode) {
++    fp.alpha_mode = meta_fp.alpha_mode;
++    fp.has_alpha_mode = true;
++  }
++  if (!fp.has_colorspace && meta_fp.has_colorspace) {
++    fp.colorspace = meta_fp.colorspace;
++    fp.has_colorspace = true;
++  }
++
++  if (fp.has_alpha_mode && ascii_iequals(fp.alpha_mode, "ignore")) {
++    return false;
++  }
++
++  if (!fp.has_identity()) {
++    return !is_strict_fingerprint_enabled();
++  }
++
++  uint64_t actual_size = 0;
++  int64_t actual_mtime_ns = 0;
++  if (!stat_source_file(source_path, actual_size, actual_mtime_ns)) {
++    return false;
++  }
++  if (fp.has_src_size && actual_size != fp.src_size) {
++    return false;
++  }
++  if (fp.has_src_mtime_ns && actual_mtime_ns != fp.src_mtime_ns) {
++    return false;
++  }
++  if (fp.has_src_sha256) {
++    std::string actual_sha256;
++    if (!compute_file_sha256_hex(source_path, actual_sha256) || actual_sha256 != fp.src_sha256) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ AlbedoKTX2Format decode_vk_format(const uint32_t vk_format)
+ {
+   switch (vk_format) {
+@@ -63,7 +852,7 @@ uint32_t max_mip_levels_for_dimensions(const uint32_t width, const uint32_t heig
+   return levels;
+ }
+ 
+-bool is_regular_file_noexcept(const std::string &filepath, uint64_t *r_size = nullptr)
++bool is_regular_file_noexcept(const std::string &filepath, uint64_t *r_size)
+ {
+   if (filepath.empty()) {
+     return false;
+@@ -153,6 +942,13 @@ std::string AlbedoKTX2Loader::resolve_ktx2_path(const std::string &filepath, boo
+ 
+   const std::string sidecar = sidecar_ktx2_path(filepath);
+   if (!sidecar.empty() && is_regular_file_noexcept(sidecar)) {
++    if (!validate_sidecar_fingerprint(filepath, sidecar)) {
++#ifndef ALBEDO_KTX2_STANDALONE
++      LOG_DEBUG << "Rejecting stale or unverified KTX2 sidecar " << path_filename(sidecar)
++                << " for source " << path_filename(filepath);
++#endif
++      return {};
++    }
+     if (r_is_sidecar != nullptr) {
+       *r_is_sidecar = true;
+     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
@@ -202,13 +203,30 @@ class _OffscreenCache:
 class _HairLodCacheEntry:
     """Cached decimated Curves datablock reference keyed by source Curves identity and target."""
 
-    __slots__ = ("curves_name", "curves_ptr", "n_proxy_curves", "stride")
+    __slots__ = (
+        "curves_name",
+        "curves_ptr",
+        "n_proxy_curves",
+        "stride",
+        "scene_revision",
+        "material_hash",
+    )
 
-    def __init__(self, curves_name: str, curves_ptr: int, n_proxy_curves: int, stride: int) -> None:
+    def __init__(
+        self,
+        curves_name: str,
+        curves_ptr: int,
+        n_proxy_curves: int,
+        stride: int,
+        scene_revision: int | None = None,
+        material_hash: bytes = b"",
+    ) -> None:
         self.curves_name = curves_name
         self.curves_ptr = curves_ptr
         self.n_proxy_curves = n_proxy_curves
         self.stride = stride
+        self.scene_revision = scene_revision
+        self.material_hash = material_hash
 
 
 def _build_decimated_hair_curves(
@@ -322,8 +340,48 @@ def _build_decimated_hair_curves(
         raise
 
 
+def _update_hash_zero_copy(h: Any, arr: np.ndarray) -> None:
+    """Hash a contiguous NumPy buffer directly via zero-copy memoryview (no .tobytes() copy)."""
+    contiguous = np.ascontiguousarray(arr)
+    mv = memoryview(contiguous).cast("B")
+    try:
+        h.update(mv)
+    finally:
+        mv.release()
+
+
+def _hair_curves_material_hash(orig_curves: bpy.types.Curves) -> bytes:
+    """Compute a fast O(num_materials + num_attrs) metadata digest without touching curve arrays."""
+    h = hashlib.blake2b(digest_size=16)
+    mats = getattr(orig_curves, "materials", ())
+    h.update(struct.pack("<I", len(mats)))
+    for mat in mats:
+        if mat is None:
+            h.update(b"\x00")
+        else:
+            mptr = int(mat.as_pointer()) if hasattr(mat, "as_pointer") else 0
+            h.update(struct.pack("<Q", mptr))
+            h.update(str(getattr(mat, "name", "")).encode("utf-8"))
+            h.update(b"|")
+    surf = getattr(orig_curves, "surface", None)
+    sptr = int(surf.as_pointer()) if (surf is not None and hasattr(surf, "as_pointer")) else 0
+    h.update(struct.pack("<Q", sptr))
+    h.update(str(getattr(orig_curves, "surface_uv_map", "") or "").encode("utf-8"))
+    for attr in getattr(orig_curves, "attributes", ()):
+        attr_name = str(attr.name)
+        if (
+            getattr(attr, "is_internal", False)
+            and attr_name not in _HAIR_LOD_REQUIRED_INTERNAL_ATTRS
+        ):
+            continue
+        h.update(
+            f"|{attr_name}:{attr.domain}:{attr.data_type}:{len(attr.data)}".encode("utf-8")
+        )
+    return h.digest()
+
+
 def _hair_curves_content_digest(orig_curves: bpy.types.Curves) -> bytes:
-    """Compute an exact blake2b digest over curve topology and all copied attributes."""
+    """Compute an exact zero-copy memoryview blake2b digest over topology and copied attributes."""
     n_curves = len(orig_curves.curves)
     n_points = len(orig_curves.points)
     h = hashlib.blake2b(digest_size=16)
@@ -333,7 +391,7 @@ def _hair_curves_content_digest(orig_curves: bpy.types.Curves) -> bytes:
         offsets = np.empty(n_curves + 1, dtype=np.int32)
         orig_curves.curve_offset_data.foreach_get("value", offsets)
         h.update(b"offsets:")
-        h.update(offsets.tobytes())
+        _update_hash_zero_copy(h, offsets)
     else:
         lens = np.fromiter(
             (int(c.points_length) for c in orig_curves.curves),
@@ -341,7 +399,7 @@ def _hair_curves_content_digest(orig_curves: bpy.types.Curves) -> bytes:
             count=n_curves,
         )
         h.update(b"lens:")
-        h.update(lens.tobytes())
+        _update_hash_zero_copy(h, lens)
 
     for attr in orig_curves.attributes:
         attr_name = str(attr.name)
@@ -365,18 +423,30 @@ def _hair_curves_content_digest(orig_curves: bpy.types.Curves) -> bytes:
         buf = np.empty(n_elems * width, dtype=np_dtype)
         attr.data.foreach_get(field, buf)
         h.update(f"{attr_name}|{domain}|{attr.data_type}|".encode("utf-8"))
-        h.update(buf.tobytes())
+        _update_hash_zero_copy(h, buf)
 
     return h.digest()
 
 
 class _HairLodCache:
-    """Cache of decimated Curves datablocks with deferred teardown on reload, exit, or trim."""
+    """LRU cache of decimated Curves datablocks with revision fast-path and deferred teardown."""
 
     def __init__(self, max_entries: int = _HAIR_LOD_MAX_CACHE_ENTRIES) -> None:
-        self._entries: dict[tuple[int, int, int, int, int, bytes], _HairLodCacheEntry] = {}
+        self._entries: OrderedDict[tuple[int, int, int, int, int, bytes], _HairLodCacheEntry] = (
+            OrderedDict()
+        )
+        # Fast-path index: (orig_ptr, n_curves, n_points, target_strands, stride, rev, mat_hash)
+        # -> full content-digest key in self._entries.
+        self._fast_index: dict[
+            tuple[int, int, int, int, int, int, bytes],
+            tuple[int, int, int, int, int, bytes],
+        ] = {}
         self._stale_entries: list[_HairLodCacheEntry] = []
         self._max_entries = max(1, int(max_entries))
+
+    def _drop_fast_refs_to(self, full_key: tuple[int, int, int, int, int, bytes]) -> None:
+        for fk in [k for k, v in self._fast_index.items() if v == full_key]:
+            self._fast_index.pop(fk, None)
 
     def _remove_entry(self, entry: _HairLodCacheEntry) -> bool:
         hc = bpy.data.hair_curves.get(entry.curves_name)
@@ -402,27 +472,89 @@ class _HairLodCache:
     def contains_ptr(self, curves_ptr: int) -> bool:
         return any(e.curves_ptr == curves_ptr for e in self._entries.values())
 
+    def _resolve_live_proxy(self, entry: _HairLodCacheEntry) -> bpy.types.Curves | None:
+        hc = bpy.data.hair_curves.get(entry.curves_name)
+        if hc is None:
+            return None
+        try:
+            if int(hc.as_pointer()) == entry.curves_ptr and len(hc.curves) == entry.n_proxy_curves:
+                return hc
+        except Exception:
+            return None
+        return None
+
     def get_or_build(
         self,
         orig_curves: bpy.types.Curves,
         stride: int,
         target_strands: int,
-    ) -> tuple[bpy.types.Curves, int, float]:
+        scene_revision: int | None = None,
+        request_digest_cache: dict[int, bytes] | None = None,
+    ) -> tuple[bpy.types.Curves, int, float, float, bool]:
+        """Look up or build a decimated Curves proxy with honest lookup & build timings.
+
+        Returns (proxy_curves, n_proxy_curves, lookup_ms, build_ms, fast_path_hit).
+        """
+        t_lookup0 = time.perf_counter()
         orig_ptr = int(orig_curves.as_pointer())
         n_curves = len(orig_curves.curves)
         n_points = len(orig_curves.points)
-        digest = _hair_curves_content_digest(orig_curves)
+        mat_hash = _hair_curves_material_hash(orig_curves)
+        is_updated = bool(
+            getattr(orig_curves, "is_updated", False)
+            or getattr(orig_curves, "is_updated_data", False)
+        )
+
+        # Fast-path: when scene_revision matches the cached proxy's revision, datablock is not
+        # tagged updated, and pointer + curve/point counts + material/attribute metadata match,
+        # skip the full blake2b scan over hair point arrays completely.
+        fast_key: tuple[int, int, int, int, int, int, bytes] | None = None
+        if scene_revision is not None:
+            fast_key = (
+                orig_ptr,
+                int(n_curves),
+                int(n_points),
+                int(target_strands),
+                int(stride),
+                int(scene_revision),
+                mat_hash,
+            )
+            if not is_updated:
+                mapped_key = self._fast_index.get(fast_key)
+                if mapped_key is not None:
+                    cached = self._entries.get(mapped_key)
+                    if cached is not None:
+                        hc = self._resolve_live_proxy(cached)
+                        if hc is not None:
+                            self._entries.move_to_end(mapped_key)
+                            lookup_ms = (time.perf_counter() - t_lookup0) * 1000.0
+                            return hc, cached.n_proxy_curves, lookup_ms, 0.0, True
+                    self._fast_index.pop(fast_key, None)
+
+        # Fallback: exact zero-copy memoryview blake2b digest, deduplicated by Curves pointer
+        # within the current request.
+        if request_digest_cache is not None and orig_ptr in request_digest_cache:
+            digest = request_digest_cache[orig_ptr]
+        else:
+            digest = _hair_curves_content_digest(orig_curves)
+            if request_digest_cache is not None:
+                request_digest_cache[orig_ptr] = digest
+
         key = (orig_ptr, int(n_curves), int(n_points), int(target_strands), int(stride), digest)
         cached = self._entries.get(key)
         if cached is not None:
-            hc = bpy.data.hair_curves.get(cached.curves_name)
+            hc = self._resolve_live_proxy(cached)
             if hc is not None:
-                try:
-                    if int(hc.as_pointer()) == cached.curves_ptr and len(hc.curves) == cached.n_proxy_curves:
-                        return hc, cached.n_proxy_curves, 0.0
-                except Exception:
-                    pass
+                self._entries.move_to_end(key)
+                if fast_key is not None:
+                    self._drop_fast_refs_to(key)
+                    cached.scene_revision = int(scene_revision)  # type: ignore[arg-type]
+                    cached.material_hash = mat_hash
+                    self._fast_index[fast_key] = key
+                lookup_ms = (time.perf_counter() - t_lookup0) * 1000.0
+                return hc, cached.n_proxy_curves, lookup_ms, 0.0, False
             self._entries.pop(key, None)
+            self._drop_fast_refs_to(key)
 
         # Defer removal of any superseded entries for this source datablock until trim_unused().
         superseded_keys = [
@@ -432,14 +564,16 @@ class _HairLodCache:
         ]
         for old_key in superseded_keys:
             self._stale_entries.append(self._entries.pop(old_key))
+            self._drop_fast_refs_to(old_key)
 
-        t0 = time.perf_counter()
+        lookup_ms = (time.perf_counter() - t_lookup0) * 1000.0
+        t_build0 = time.perf_counter()
         proxy_curves, n_proxy_curves = _build_decimated_hair_curves(
             orig_curves=orig_curves,
             stride=stride,
             target_strands=target_strands,
         )
-        build_ms = (time.perf_counter() - t0) * 1000.0
+        build_ms = (time.perf_counter() - t_build0) * 1000.0
 
         # Do NOT evict active entries mid-render; trim_unused() runs in finally after unlink.
         self._entries[key] = _HairLodCacheEntry(
@@ -447,8 +581,12 @@ class _HairLodCache:
             curves_ptr=int(proxy_curves.as_pointer()),
             n_proxy_curves=int(n_proxy_curves),
             stride=int(stride),
+            scene_revision=int(scene_revision) if scene_revision is not None else None,
+            material_hash=mat_hash,
         )
-        return proxy_curves, int(n_proxy_curves), build_ms
+        if fast_key is not None:
+            self._fast_index[fast_key] = key
+        return proxy_curves, int(n_proxy_curves), lookup_ms, build_ms, False
 
     def trim_unused(self) -> None:
         """Remove stale entries and enforce LRU max_entries once all temporary objects are unlinked."""
@@ -466,10 +604,12 @@ class _HairLodCache:
                 entry = self._entries[old_key]
                 if self._remove_entry(entry):
                     self._entries.pop(old_key, None)
+                    self._drop_fast_refs_to(old_key)
 
     def clear(self) -> None:
         entries = list(self._entries.values()) + list(self._stale_entries)
         self._entries.clear()
+        self._fast_index.clear()
         self._stale_entries.clear()
         for entry in entries:
             self._remove_entry(entry)
@@ -1120,6 +1260,7 @@ def render_lookdev(
     shm_out: bool = False,
     raytracing: bool = True,
     hair_lod: str = "auto",
+    scene_revision: int | None = None,
 ) -> dict[str, Any]:
     """Render single-view or multi-angle orbit bursts with Blender 5.2 Metal EEVEE."""
     if not isinstance(res, (list, tuple)) or len(res) != 2:
@@ -1202,7 +1343,9 @@ def render_lookdev(
     hair_lod_applied = False
     hair_curves_orig = 0
     hair_curves_proxy = 0
+    proxy_lookup_ms = 0.0
     proxy_build_ms = 0.0
+    proxy_fast_hits = 0
     tmpdir: str | None = None
 
     def _record_hide_viewport(obj: bpy.types.Object) -> None:
@@ -1297,6 +1440,7 @@ def render_lookdev(
             stride = max(2, hair_curves_orig // target_strands)
             proxy_curve_total = 0
             initialized_proxy_ptrs: set[int] = set()
+            request_digest_cache: dict[int, bytes] = {}
             for orig_obj in visible_curve_objs:
                 orig_data = orig_obj.data
                 n_obj_curves = len(orig_data.curves)
@@ -1308,12 +1452,19 @@ def render_lookdev(
                     proxy_curve_total += n_obj_curves
                     continue
 
-                proxy_curves, n_sel_curves, build_ms = _HAIR_LOD_CACHE.get_or_build(
-                    orig_curves=orig_data,
-                    stride=stride,
-                    target_strands=target_strands,
+                proxy_curves, n_sel_curves, lookup_ms, build_ms, fast_hit = (
+                    _HAIR_LOD_CACHE.get_or_build(
+                        orig_curves=orig_data,
+                        stride=stride,
+                        target_strands=target_strands,
+                        scene_revision=scene_revision,
+                        request_digest_cache=request_digest_cache,
+                    )
                 )
+                proxy_lookup_ms += lookup_ms
                 proxy_build_ms += build_ms
+                if fast_hit:
+                    proxy_fast_hits += 1
 
                 proxy_ptr = int(proxy_curves.as_pointer())
                 if proxy_ptr not in initialized_proxy_ptrs:
@@ -1675,7 +1826,9 @@ def render_lookdev(
             "hair_lod_applied": bool(hair_lod_applied),
             "hair_curves_orig": int(hair_curves_orig),
             "hair_curves_proxy": int(hair_curves_proxy),
+            "proxy_lookup_ms": round(proxy_lookup_ms, 3),
             "proxy_build_ms": round(proxy_build_ms, 3),
+            "proxy_fast_hits": int(proxy_fast_hits),
         }
         if shm_out:
             result["shm_paths"] = shm_paths

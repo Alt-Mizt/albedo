@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import secrets
 import shutil
+import struct
 import tempfile
 import time
 from typing import Any
@@ -13,7 +16,7 @@ import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
-from .shm import write_shm_frame
+from .shm import DTYPE_F32, HEADER_FMT, HEADER_SIZE, SHM_MAGIC, get_shm_dir, write_shm_frame
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
@@ -21,6 +24,98 @@ from .utils import (
     load_image_rgba_f32,
     resolve_camera,
 )
+
+
+@contextlib.contextmanager
+def _scoped_env(updates: dict[str, str | None]):
+    """Temporarily update process env vars and restore them atomically in finally."""
+    prev: dict[str, str | None] = {}
+    for key, val in updates.items():
+        prev[key] = os.environ.get(key)
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(val)
+    try:
+        yield
+    finally:
+        for key, old_val in prev.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
+
+
+def _allocate_direct_shm_path(prefix: str) -> str:
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(prefix or "render"))
+    safe = safe.strip("_")[:40] or "render"
+    return os.path.join(get_shm_dir(), f"{safe}_{os.getpid()}_{secrets.token_hex(6)}.shm")
+
+
+def _validate_direct_shm(
+    path: str,
+    expected_w: int | None = None,
+    expected_h: int | None = None,
+    dim_tolerance: int = 0,
+) -> dict[str, Any] | None:
+    """Validate an ALBEDO01 float32 RGBA SHM file written directly by Cycles (patch 0016)."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        file_size = int(os.stat(path).st_size)
+        if file_size < HEADER_SIZE:
+            return None
+        with open(path, "rb") as fh:
+            hdr = fh.read(HEADER_SIZE)
+        if len(hdr) != HEADER_SIZE:
+            return None
+        magic, width, height, channels, dtype_code, byte_len = struct.unpack(HEADER_FMT, hdr)
+        if magic != SHM_MAGIC or dtype_code != DTYPE_F32 or int(channels) != 4:
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        if expected_w is not None and abs(int(width) - int(expected_w)) > dim_tolerance:
+            return None
+        if expected_h is not None and abs(int(height) - int(expected_h)) > dim_tolerance:
+            return None
+        expected_len = int(width) * int(height) * 4 * 4
+        if int(byte_len) != expected_len or file_size != HEADER_SIZE + expected_len:
+            return None
+        return {
+            "shm_path": os.path.abspath(path),
+            "shm_bytes": file_size,
+            "width": int(width),
+            "height": int(height),
+            "channels": 4,
+            "dtype": "f32",
+        }
+    except OSError:
+        return None
+
+
+def _try_save_render_result(scene: bpy.types.Scene, target_path: str) -> bool:
+    """Save Blender's in-memory 'Render Result' to target_path without re-rendering."""
+    rr = bpy.data.images.get("Render Result")
+    if rr is None:
+        return False
+    prev_mtime = os.stat(target_path).st_mtime_ns if os.path.exists(target_path) else None
+    try:
+        rr.save_render(target_path, scene=scene)
+    except Exception:
+        return False
+    if not os.path.isfile(target_path):
+        return False
+    st = os.stat(target_path)
+    return st.st_size > 0 and (prev_mtime is None or st.st_mtime_ns != prev_mtime)
+
+
+def _unlink_silent(path: str | None) -> None:
+    if path:
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 def _infer_image_format(output_path: str) -> tuple[str, str]:
@@ -43,9 +138,13 @@ def render_scene(
     engine: str = "CYCLES",
     curve_shape: str = "RIBBONS",
     shm_out: bool = False,
+    shm_direct: bool = False,
+    upscale_factor: float | None = None,
+    inprocess_metalfx: bool | None = None,
 ) -> dict[str, Any]:
     """Render `scene` using persistent MetalRT Cycles or EEVEE."""
-    if not output_path and not shm_out:
+    want_shm = bool(shm_out or shm_direct)
+    if not output_path and not want_shm:
         raise ValueError("render requires a non-empty 'output_path' (or shm_out=True)")
 
     t0 = time.perf_counter()
@@ -76,11 +175,33 @@ def render_scene(
     orig_fp = scene.render.filepath
     orig_fmt = scene.render.image_settings.file_format
     orig_depth = scene.render.image_settings.color_depth
+    has_cycles = hasattr(scene, "cycles")
+    orig_denoise = scene.cycles.use_denoising if has_cycles else None
+    orig_denoiser = getattr(scene.cycles, "denoiser", None) if has_cycles else None
+    orig_denoise_gpu = getattr(scene.cycles, "denoising_use_gpu", None) if has_cycles else None
+    orig_denoise_passes = getattr(scene.cycles, "denoising_input_passes", None) if has_cycles else None
+
+    use_inproc_mfx = (
+        eng_norm == "CYCLES"
+        and (
+            inprocess_metalfx is True
+            or (upscale_factor is not None and float(upscale_factor) > 1.0 and inprocess_metalfx is not False)
+        )
+    )
+    eff_upscale = (
+        max(1.0, min(2.0, float(upscale_factor)))
+        if upscale_factor is not None
+        else (2.0 if use_inproc_mfx else 1.0)
+    )
+
+    owned_shm_paths: list[str] = []
+    transferred_shm: str | None = None
 
     try:
+        res_x, res_y = int(res[0]), int(res[1])
         scene.camera = cam
-        scene.render.resolution_x = int(res[0])
-        scene.render.resolution_y = int(res[1])
+        scene.render.resolution_x = res_x
+        scene.render.resolution_y = res_y
         scene.render.resolution_percentage = 100
         scene.render.use_border = False
         scene.render.use_crop_to_border = False
@@ -98,31 +219,86 @@ def render_scene(
                 shape_val = str(curve_shape or "RIBBONS").upper()
                 if shape_val in ("RIBBONS", "THICK"):
                     scene.cycles_curves.shape = shape_val
+            if use_inproc_mfx and metalrt:
+                scene.cycles.use_denoising = True
+                if hasattr(scene.cycles, "denoiser"):
+                    try:
+                        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+                    except Exception:
+                        pass
+                if hasattr(scene.cycles, "denoising_use_gpu"):
+                    try:
+                        scene.cycles.denoising_use_gpu = True
+                    except Exception:
+                        pass
+                if hasattr(scene.cycles, "denoising_input_passes"):
+                    try:
+                        scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+                    except Exception:
+                        pass
         else:
             scene.render.engine = "BLENDER_EEVEE"
             if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
                 scene.eevee.taa_render_samples = int(samples)
 
-        bpy.ops.render.render(write_still=True, scene=scene.name)
-
         shm_info: dict[str, Any] | None = None
-        if shm_out:
-            rgba = load_image_rgba_f32(render_target)
-            shm_info = write_shm_frame(rgba, prefix="render")
+        shm_direct_used = False
+        env_updates: dict[str, str | None] = {}
+        if use_inproc_mfx and metalrt:
+            env_updates["CYCLES_ALBEDO_METALFX"] = "1"
+            if eff_upscale > 1.0:
+                env_updates["CYCLES_ALBEDO_METALFX_UPSCALE"] = f"{eff_upscale:.4g}"
+
+        if want_shm and eng_norm == "CYCLES":
+            direct_shm_path = _allocate_direct_shm_path("render")
+            owned_shm_paths.append(direct_shm_path)
+            env_updates["CYCLES_ALBEDO_SHM_OUT"] = direct_shm_path
+            write_still_flag = bool(abs_out)
+            with _scoped_env(env_updates):
+                bpy.ops.render.render(write_still=write_still_flag, scene=scene.name)
+
+            validated = _validate_direct_shm(direct_shm_path, expected_w=res_x, expected_h=res_y)
+            if validated is not None:
+                shm_info = validated
+                shm_direct_used = True
+            else:
+                # Fallback for stock Blender or multi-tile renders where 0016 did not publish.
+                _unlink_silent(direct_shm_path)
+                if not write_still_flag:
+                    if not _try_save_render_result(scene, render_target):
+                        with _scoped_env(
+                            {k: v for k, v in env_updates.items() if k != "CYCLES_ALBEDO_SHM_OUT"}
+                        ):
+                            bpy.ops.render.render(write_still=True, scene=scene.name)
+                rgba = load_image_rgba_f32(render_target)
+                shm_info = write_shm_frame(rgba, prefix="render")
+                owned_shm_paths.append(shm_info["shm_path"])
+        else:
+            with _scoped_env(env_updates):
+                bpy.ops.render.render(write_still=True, scene=scene.name)
+            if want_shm:
+                rgba = load_image_rgba_f32(render_target)
+                shm_info = write_shm_frame(rgba, prefix="render")
+                owned_shm_paths.append(shm_info["shm_path"])
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         result: dict[str, Any] = {
             "output_path": abs_out,
             "elapsed_ms": elapsed_ms,
-            "res": [int(res[0]), int(res[1])],
+            "res": [res_x, res_y],
             "samples": int(samples),
             "engine": eng_norm,
             "metalrt": metalrt if eng_norm == "CYCLES" else False,
         }
+        if use_inproc_mfx and metalrt:
+            result["inprocess_metalfx_requested"] = True
+            result["upscale_factor"] = round(float(eff_upscale), 4)
         if shm_info is not None:
             result["shm_path"] = shm_info["shm_path"]
             result["shm_bytes"] = shm_info["shm_bytes"]
+            result["shm_direct"] = shm_direct_used
+            transferred_shm = os.path.abspath(shm_info["shm_path"])
         return result
     finally:
         scene.camera = orig_cam
@@ -131,6 +307,28 @@ def render_scene(
         scene.render.filepath = orig_fp
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
+        if use_inproc_mfx and has_cycles:
+            if orig_denoise is not None:
+                scene.cycles.use_denoising = orig_denoise
+            if orig_denoiser is not None and hasattr(scene.cycles, "denoiser"):
+                try:
+                    scene.cycles.denoiser = orig_denoiser
+                except Exception:
+                    pass
+            if orig_denoise_gpu is not None and hasattr(scene.cycles, "denoising_use_gpu"):
+                try:
+                    scene.cycles.denoising_use_gpu = orig_denoise_gpu
+                except Exception:
+                    pass
+            if orig_denoise_passes is not None and hasattr(scene.cycles, "denoising_input_passes"):
+                try:
+                    scene.cycles.denoising_input_passes = orig_denoise_passes
+                except Exception:
+                    pass
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
+            _unlink_silent(p)
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -144,9 +342,11 @@ def render_roi(
     samples: int = 48,
     output_path: str = "",
     shm_out: bool = False,
+    shm_direct: bool = False,
 ) -> dict[str, Any]:
     """Project `object_name` into camera NDC, pad by `pad`, and render ONLY the cropped ROI."""
-    if not output_path and not shm_out:
+    want_shm = bool(shm_out or shm_direct)
+    if not output_path and not want_shm:
         raise ValueError("render_roi requires a non-empty 'output_path' (or shm_out=True)")
 
     t0 = time.perf_counter()
@@ -186,6 +386,9 @@ def render_roi(
     orig_fmt = scene.render.image_settings.file_format
     orig_depth = scene.render.image_settings.color_depth
     orig_samples = scene.cycles.samples
+
+    owned_shm_paths: list[str] = []
+    transferred_shm: str | None = None
 
     try:
         res_x, res_y = int(res[0]), int(res[1])
@@ -261,18 +464,42 @@ def render_roi(
         scene.render.image_settings.file_format = file_fmt
         scene.render.image_settings.color_depth = depth
 
-        bpy.ops.render.render(write_still=True, scene=scene.name)
-
-        shm_info: dict[str, Any] | None = None
-        if shm_out:
-            rgba = load_image_rgba_f32(render_target)
-            shm_info = write_shm_frame(rgba, prefix=f"roi_{object_name}")
-
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-
         crop_w = max(1, int(round((b_max_x - b_min_x) * res_x)))
         crop_h = max(1, int(round((b_max_y - b_min_y) * res_y)))
         pixel_fraction = float((b_max_x - b_min_x) * (b_max_y - b_min_y))
+
+        shm_info: dict[str, Any] | None = None
+        shm_direct_used = False
+        if want_shm:
+            direct_shm_path = _allocate_direct_shm_path(f"roi_{object_name}")
+            owned_shm_paths.append(direct_shm_path)
+            write_still_flag = bool(abs_out)
+            with _scoped_env({"CYCLES_ALBEDO_SHM_OUT": direct_shm_path}):
+                bpy.ops.render.render(write_still=write_still_flag, scene=scene.name)
+
+            validated = _validate_direct_shm(
+                direct_shm_path,
+                expected_w=crop_w,
+                expected_h=crop_h,
+                dim_tolerance=2,
+            )
+            if validated is not None:
+                shm_info = validated
+                shm_direct_used = True
+                crop_w = int(validated["width"])
+                crop_h = int(validated["height"])
+            else:
+                _unlink_silent(direct_shm_path)
+                if not write_still_flag:
+                    if not _try_save_render_result(scene, render_target):
+                        bpy.ops.render.render(write_still=True, scene=scene.name)
+                rgba = load_image_rgba_f32(render_target)
+                shm_info = write_shm_frame(rgba, prefix=f"roi_{object_name}")
+                owned_shm_paths.append(shm_info["shm_path"])
+        else:
+            bpy.ops.render.render(write_still=True, scene=scene.name)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         result: dict[str, Any] = {
             "output_path": abs_out,
@@ -290,6 +517,8 @@ def render_roi(
         if shm_info is not None:
             result["shm_path"] = shm_info["shm_path"]
             result["shm_bytes"] = shm_info["shm_bytes"]
+            result["shm_direct"] = shm_direct_used
+            transferred_shm = os.path.abspath(shm_info["shm_path"])
         return result
     finally:
         scene.render.resolution_x = orig_rx
@@ -306,6 +535,10 @@ def render_roi(
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
         scene.cycles.samples = orig_samples
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
+            _unlink_silent(p)
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

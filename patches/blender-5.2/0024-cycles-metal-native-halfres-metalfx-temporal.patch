@@ -1,0 +1,2173 @@
+diff --git a/intern/cycles/blender/sync.cpp b/intern/cycles/blender/sync.cpp
+index 799c871b..9e260e52 100644
+--- a/intern/cycles/blender/sync.cpp
++++ b/intern/cycles/blender/sync.cpp
+@@ -34,6 +34,9 @@
+ #include "scene/shader_nodes.h"
+ 
+ #include "device/device.h"
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "device/metal/albedo_metalfx_denoiser.h"
++#endif
+ 
+ #include "blender/device.h"
+ #include "blender/session.h"
+@@ -528,6 +531,18 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
+ 
+   sync_objects_and_motion(b_render, b_depsgraph, b_screen, b_v3d, b_rv3d, width, height);
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  if (scene->integrator->get_denoiser_upscale_factor() > 1.0f &&
++      scene->integrator->get_denoiser_type() != DENOISER_OPTIX)
++  {
++    if (!AlbedoMetalFXDenoiser::is_enabled() || !AlbedoMetalFXDenoiser::is_upscaling_supported() ||
++        scene->has_shadow_catcher())
++    {
++      scene->integrator->set_denoiser_upscale_factor(1.0f);
++    }
++  }
++#endif
++
+   geometry_synced.clear();
+ 
+   /* Shader sync done at the end, since object sync uses it.
+@@ -1425,6 +1440,42 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
+       break;
+   }
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  auto has_metal_device = [](const DeviceInfo &info) -> bool {
++    if (info.type == DEVICE_METAL) {
++      return true;
++    }
++    if (info.type == DEVICE_MULTI) {
++      for (const DeviceInfo &sub : info.multi_devices) {
++        if (sub.type == DEVICE_METAL) {
++          return true;
++        }
++      }
++    }
++    return false;
++  };
++
++  if (denoising.use && denoising.use_gpu && denoising.type != DENOISER_OPTIX &&
++      has_metal_device(denoise_device_info) && AlbedoMetalFXDenoiser::is_enabled())
++  {
++    if (AlbedoMetalFXDenoiser::uses_guide_passes()) {
++      denoising.passes |= DENOISER_PASS_METALFX_GUIDE_MASK;
++      if (AlbedoMetalFXDenoiser::configured_motion_pass()) {
++        denoising.passes |= DENOISER_PASS_BACKWARD_MOTION;
++      }
++    }
++
++    const float upscale_val = AlbedoMetalFXDenoiser::configured_upscale_factor();
++    if (upscale_val > 1.0f && AlbedoMetalFXDenoiser::is_upscaling_supported()) {
++      denoising.upscale_factor = upscale_val;
++    }
++
++    if (AlbedoMetalFXDenoiser::configured_temporal()) {
++      denoising.temporally_stable = true;
++    }
++  }
++#endif
++
+   return denoising;
+ }
+ 
+diff --git a/intern/cycles/device/denoise.h b/intern/cycles/device/denoise.h
+index 342fbedf..3661f682 100644
+--- a/intern/cycles/device/denoise.h
++++ b/intern/cycles/device/denoise.h
+@@ -34,6 +34,12 @@ enum DenoiserPass {
+ 
+ using DenoiserPassMask = int;
+ 
++/* Full static G-buffer pass mask required by MetalFX temporal denoised reconstruction.
++ * Backward motion is kept opt-in so static camera orbits preserve fast synchronization. */
++constexpr DenoiserPassMask DENOISER_PASS_METALFX_GUIDE_MASK =
++    DENOISER_PASS_ALBEDO | DENOISER_PASS_SPECULAR_ALBEDO | DENOISER_PASS_NORMAL |
++    DENOISER_PASS_ROUGHNESS | DENOISER_PASS_DEPTH;
++
+ enum DenoiserPrefilter {
+   /* Best quality of the result without extra processing time, but requires guiding passes to be
+    * noise-free. */
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.h b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+index 25923d8c..8e8d6490 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.h
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+@@ -63,10 +63,16 @@ struct AlbedoMetalFXDenoiseParams {
+   int pass_denoising_roughness = -1;
+   int pass_denoising_depth = -1;
+   int pass_motion = -1;
++  int pass_motion_weight = -1;
+   /* PASS_DENOISING_DEPTH / PASS_DENOISING_BACKWARD_MOTION are accumulated across SPP;
+-   * raw PASS_DEPTH / PASS_MOTION are written once at sample 0 and must not be divided by SPP. */
++   * raw PASS_DEPTH is written once at sample 0; raw PASS_MOTION must be divided by
++   * PASS_MOTION_WEIGHT. */
+   bool depth_is_accumulated = true;
+   bool motion_is_accumulated = true;
++  /* Cycles PASS_DENOISING_DEPTH measures from the nearclip plane (either ray length when
++   * DENOISING_PASS_FOLLOW_REFLECTIONS is set, or camera-Z delta from nearclip otherwise). */
++  bool depth_is_ray_length = false;
++  bool depth_subtracts_nearclip = false;
+ 
+   /* Temporal / camera parameters. */
+   float jitter_x = 0.0f;
+@@ -75,7 +81,10 @@ struct AlbedoMetalFXDenoiseParams {
+   float clip_end = 1000.0f;
+   bool reset_history = true;
+   bool depth_reversed = false;
++  bool is_orthographic = false;
+   bool has_camera_matrices = false;
++  bool has_cam_to_world_rot = false;
++  uint64_t session_tag = 0;
+   float world_to_view[16] = {
+       1.0f, 0.0f, 0.0f, 0.0f,
+       0.0f, 1.0f, 0.0f, 0.0f,
+@@ -88,6 +97,13 @@ struct AlbedoMetalFXDenoiseParams {
+       0.0f, 0.0f, 1.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 1.0f,
+   };
++  /* Column-major 3x3 upper-left of Cycles cameratoworld (+Z forward -> world space),
++   * used to rotate Cycles camera-space PASS_DENOISING_NORMAL into world space. */
++  float cycles_cam_to_world_rot[9] = {
++      1.0f, 0.0f, 0.0f,
++      0.0f, 1.0f, 0.0f,
++      0.0f, 0.0f, 1.0f,
++  };
+ 
+   /* Requested execution mode. Auto resolves via CYCLES_ALBEDO_METALFX or prefers denoised. */
+   AlbedoMetalFXMode mode = AlbedoMetalFXMode::Auto;
+@@ -117,6 +133,25 @@ class AlbedoMetalFXDenoiser {
+   /* Check if MetalFX is enabled via CYCLES_ALBEDO_METALFX. */
+   static bool is_enabled();
+ 
++  /* Check if MetalFX upscaling can execute on the current OS/SDK build. */
++  static bool is_upscaling_supported();
++
++  /* True when MetalFX runs in temporal denoised mode (Auto or Denoised) and consumes G-buffers. */
++  static bool uses_guide_passes();
++
++  /* Parse CYCLES_ALBEDO_METALFX_UPSCALE (clamped to [1.0, 2.0]; defaults to 1.0 when unset or
++   * MetalFX is disabled). */
++  static float configured_upscale_factor();
++
++  /* Parse CYCLES_ALBEDO_METALFX_TEMPORAL (defaults to false). */
++  static bool configured_temporal();
++
++  /* Parse CYCLES_ALBEDO_METALFX_MOTION (defaults to false so static orbits preserve fast sync). */
++  static bool configured_motion_pass();
++
++  /* Parse CYCLES_ALBEDO_METALFX_RESET (defaults to false). */
++  static bool configured_reset_history();
++
+   /* Execute in-process MetalFX denoising directly on Cycles' live MTLBuffer and MTLCommandQueue.
+    * Returns true on success; returns false on unsupported hardware/OS or error so caller can fall
+    * back cleanly. */
+@@ -147,6 +182,36 @@ class AlbedoMetalFXDenoiser {
+     return false;
+   }
+ 
++  static bool is_upscaling_supported()
++  {
++    return false;
++  }
++
++  static bool uses_guide_passes()
++  {
++    return false;
++  }
++
++  static float configured_upscale_factor()
++  {
++    return 1.0f;
++  }
++
++  static bool configured_temporal()
++  {
++    return false;
++  }
++
++  static bool configured_motion_pass()
++  {
++    return false;
++  }
++
++  static bool configured_reset_history()
++  {
++    return false;
++  }
++
+   bool denoise(void * /*mtl_command_queue*/,
+                void * /*mtl_render_buffer*/,
+                const AlbedoMetalFXDenoiseParams & /*params*/,
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+index c19cb340..1c1cbfcc 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+@@ -73,45 +73,58 @@
+   int32_t pass_denoising_depth;
+   int32_t pass_motion;
+ 
++  int32_t pass_motion_weight;
+   int32_t num_components;
+   uint32_t use_albedo;
+   uint32_t depth_reversed;
+-  float clip_start;
+ 
++  float clip_start;
+   float clip_end;
+   uint32_t depth_is_accumulated;
+   uint32_t motion_is_accumulated;
+-  uint32_t _pad2;
++
++  uint32_t depth_is_ray_length;
++  uint32_t depth_subtracts_nearclip;
++  uint32_t is_orthographic;
++  uint32_t has_camera_matrices;
++
++  uint32_t use_analytical_motion;
++  uint32_t write_sample_scale;
++  uint32_t _pad0;
++  uint32_t _pad1;
++
++  simd_float4 proj_ray_params;
++  simd_float4 cam_to_world_col0;
++  simd_float4 cam_to_world_col1;
++  simd_float4 cam_to_world_col2;
++  simd_float4x4 prev_clip_from_curr_view;
+ };
+-static_assert(sizeof(UnpackParamsHost) == 96, "UnpackParamsHost must stay 16-byte aligned");
++static_assert(sizeof(UnpackParamsHost) == 256,
++              "UnpackParamsHost must stay 256 bytes and 16-byte aligned");
+ 
+ struct PackParamsHost {
+   uint32_t in_width;
+   uint32_t in_height;
+-  int32_t in_full_x;
+-  int32_t in_full_y;
+-
+-  int32_t in_offset;
+-  int32_t in_stride;
+-  int32_t in_pass_stride;
+   uint32_t out_width;
+-
+   uint32_t out_height;
++
+   int32_t out_full_x;
+   int32_t out_full_y;
+   int32_t out_offset;
+-
+   int32_t out_stride;
++
+   int32_t out_pass_stride;
+   int32_t num_samples;
+   int32_t pass_sample_count;
+-
+-  int32_t pass_noisy_color;
+   int32_t pass_denoised_color;
++
+   int32_t num_components;
+   uint32_t use_compositing;
++  uint32_t has_sample_scale_tex;
++  uint32_t _pad0;
+ };
+-static_assert(sizeof(PackParamsHost) == 80, "PackParamsHost must stay 16-byte aligned");
++static_assert(sizeof(PackParamsHost) == 64,
++              "PackParamsHost must stay 64 bytes and 16-byte aligned");
+ 
+ static const char *const kAlbedoMetalFXShaders = R"MSL(
+ #include <metal_stdlib>
+@@ -138,59 +151,91 @@
+   int pass_denoising_depth;
+   int pass_motion;
+ 
++  int pass_motion_weight;
+   int num_components;
+   uint use_albedo;
+   uint depth_reversed;
+-  float clip_start;
+ 
++  float clip_start;
+   float clip_end;
+   uint depth_is_accumulated;
+   uint motion_is_accumulated;
+-  uint _pad2;
++
++  uint depth_is_ray_length;
++  uint depth_subtracts_nearclip;
++  uint is_orthographic;
++  uint has_camera_matrices;
++
++  uint use_analytical_motion;
++  uint write_sample_scale;
++  uint _pad0;
++  uint _pad1;
++
++  float4 proj_ray_params;
++  float4 cam_to_world_col0;
++  float4 cam_to_world_col1;
++  float4 cam_to_world_col2;
++  float4x4 prev_clip_from_curr_view;
+ };
+ 
+ struct PackParams {
+   uint in_width;
+   uint in_height;
+-  int in_full_x;
+-  int in_full_y;
+-
+-  int in_offset;
+-  int in_stride;
+-  int in_pass_stride;
+   uint out_width;
+-
+   uint out_height;
++
+   int out_full_x;
+   int out_full_y;
+   int out_offset;
+-
+   int out_stride;
++
+   int out_pass_stride;
+   int num_samples;
+   int pass_sample_count;
+-
+-  int pass_noisy_color;
+   int pass_denoised_color;
++
+   int num_components;
+   uint use_compositing;
++  uint has_sample_scale_tex;
++  uint _pad0;
+ };
+ 
+-static inline float compute_inv_sample_scale(device const float *pixel,
+-                                             int pass_sample_count,
+-                                             int num_samples) {
++static inline float compute_sample_scale(device const float *pixel,
++                                         int pass_sample_count,
++                                         int num_samples) {
+   float sc_f = float(max(num_samples, 1));
+   if (pass_sample_count >= 0) {
+     uint sc = as_type<uint>(pixel[pass_sample_count]);
+     sc_f = (sc > 0u) ? float(sc) : 0.0f;
+   }
+-  return (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
++  return sc_f;
++}
++
++static inline float encode_metal_ndc_depth(float zv,
++                                           float n,
++                                           float f,
++                                           bool is_ortho,
++                                           bool depth_reversed) {
++  const float zc = clamp(zv, n, f);
++  const float span = max(f - n, 1e-6f);
++  if (is_ortho) {
++    if (depth_reversed) {
++      return clamp((f - zc) / span, 1e-6f, 1.0f);
++    }
++    return clamp((zc - n) / span, 0.0f, 0.99999994f);
++  }
++  if (depth_reversed) {
++    return clamp((n * (f - zc)) / (zc * span), 1e-6f, 1.0f);
++  }
++  return clamp((f * (zc - n)) / (zc * span), 0.0f, 0.99999994f);
+ }
+ 
+ kernel void albedo_metalfx_unpack_spatial(
+     device const float *render_buffer [[buffer(0)]],
+     constant UnpackParams &params [[buffer(1)]],
+     texture2d<half, access::write> color_tex [[texture(0)]],
++    texture2d<half, access::write> trans_tex [[texture(1)]],
++    texture2d<float, access::write> sample_scale_tex [[texture(2)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.in_width || gid.y >= params.in_height) {
+     return;
+@@ -200,8 +245,9 @@ kernel void albedo_metalfx_unpack_spatial(
+   const long pixel_idx = long(params.in_offset) + long(int(gid.x) + params.in_full_x) +
+                          long(int(cy) + params.in_full_y) * long(params.in_stride);
+   device const float *pixel = render_buffer + ulong(pixel_idx) * ulong(params.in_pass_stride);
+-  const float inv_scale =
+-      compute_inv_sample_scale(pixel, params.pass_sample_count, params.num_samples);
++  const float sample_scale =
++      compute_sample_scale(pixel, params.pass_sample_count, params.num_samples);
++  const float inv_scale = (sample_scale > 0.0f) ? (1.0f / sample_scale) : 0.0f;
+ 
+   float3 col = float3(pixel[params.pass_noisy_color + 0],
+                       pixel[params.pass_noisy_color + 1],
+@@ -210,14 +256,18 @@ kernel void albedo_metalfx_unpack_spatial(
+   col = select(float3(0.0f), col, isfinite(col));
+   col = clamp(col, float3(0.0f), float3(65504.0f));
+ 
+-  float alpha = 1.0f;
++  float trans = 0.0f;
+   if (params.num_components >= 4) {
+-    float trans = pixel[params.pass_noisy_color + 3] * inv_scale;
+-    trans = isfinite(trans) ? trans : 0.0f;
+-    alpha = clamp(1.0f - trans, 0.0f, 1.0f);
++    trans = pixel[params.pass_noisy_color + 3] * inv_scale;
++    trans = isfinite(trans) ? clamp(trans, 0.0f, 1.0f) : 0.0f;
+   }
++  const float alpha = 1.0f - trans;
+ 
+   color_tex.write(half4(half(col.x), half(col.y), half(col.z), half(alpha)), gid);
++  trans_tex.write(half4(half(trans), 0.0h, 0.0h, 0.0h), gid);
++  if (params.write_sample_scale != 0u) {
++    sample_scale_tex.write(float4(sample_scale, 0.0f, 0.0f, 0.0f), gid);
++  }
+ }
+ 
+ kernel void albedo_metalfx_unpack_denoised(
+@@ -230,6 +280,8 @@ kernel void albedo_metalfx_unpack_denoised(
+     texture2d<half, access::write> specular_tex [[texture(4)]],
+     texture2d<half, access::write> normal_tex [[texture(5)]],
+     texture2d<half, access::write> roughness_tex [[texture(6)]],
++    texture2d<half, access::write> trans_tex [[texture(7)]],
++    texture2d<float, access::write> sample_scale_tex [[texture(8)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.in_width || gid.y >= params.in_height) {
+     return;
+@@ -239,10 +291,11 @@ kernel void albedo_metalfx_unpack_denoised(
+   const long pixel_idx = long(params.in_offset) + long(int(gid.x) + params.in_full_x) +
+                          long(int(cy) + params.in_full_y) * long(params.in_stride);
+   device const float *pixel = render_buffer + ulong(pixel_idx) * ulong(params.in_pass_stride);
+-  const float inv_scale =
+-      compute_inv_sample_scale(pixel, params.pass_sample_count, params.num_samples);
++  const float sample_scale =
++      compute_sample_scale(pixel, params.pass_sample_count, params.num_samples);
++  const float inv_scale = (sample_scale > 0.0f) ? (1.0f / sample_scale) : 0.0f;
+ 
+-  /* Color pass (linear HDR RGB + opacity). */
++  /* Color pass (linear HDR RGB + opacity) and dedicated transparency buffer for write-only pack. */
+   float3 col = float3(pixel[params.pass_noisy_color + 0],
+                       pixel[params.pass_noisy_color + 1],
+                       pixel[params.pass_noisy_color + 2]) *
+@@ -250,50 +303,119 @@ kernel void albedo_metalfx_unpack_denoised(
+   col = select(float3(0.0f), col, isfinite(col));
+   col = clamp(col, float3(0.0f), float3(65504.0f));
+ 
+-  float alpha = 1.0f;
++  float trans = 0.0f;
+   if (params.num_components >= 4) {
+-    float trans = pixel[params.pass_noisy_color + 3] * inv_scale;
+-    trans = isfinite(trans) ? trans : 0.0f;
+-    alpha = clamp(1.0f - trans, 0.0f, 1.0f);
++    trans = pixel[params.pass_noisy_color + 3] * inv_scale;
++    trans = isfinite(trans) ? clamp(trans, 0.0f, 1.0f) : 0.0f;
+   }
++  const float alpha = 1.0f - trans;
+   color_tex.write(half4(half(col.x), half(col.y), half(col.z), half(alpha)), gid);
++  trans_tex.write(half4(half(trans), 0.0h, 0.0h, 0.0h), gid);
++  if (params.write_sample_scale != 0u) {
++    sample_scale_tex.write(float4(sample_scale, 0.0f, 0.0f, 0.0f), gid);
++  }
++
++  const float2 curr_px = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
++  const float ndc_x = (curr_px.x / float(params.in_width)) * 2.0f - 1.0f;
++  const float ndc_y = 1.0f - (curr_px.y / float(params.in_height)) * 2.0f;
++  const float rx_v = fma(ndc_x, params.proj_ray_params.x, params.proj_ray_params.y);
++  const float ry_v = fma(ndc_y, params.proj_ray_params.z, params.proj_ray_params.w);
++
++  /* Read raw camera-space normal early so missing-depth fallback can still detect sky pixels. */
++  float3 raw_cam_n = float3(0.0f);
++  bool has_nonzero_normal = false;
++  if (params.pass_denoising_normal >= 0) {
++    raw_cam_n = float3(pixel[params.pass_denoising_normal + 0],
++                       pixel[params.pass_denoising_normal + 1],
++                       pixel[params.pass_denoising_normal + 2]) *
++                inv_scale;
++    raw_cam_n = select(float3(0.0f), raw_cam_n, isfinite(raw_cam_n));
++    has_nonzero_normal = (dot(raw_cam_n, raw_cam_n) > 1e-12f);
++  }
+ 
+-  /* Depth pass mapped to Metal [0, 1] NDC depth matching viewToClipMatrix. */
++  /* Depth pass mapped to Metal [0, 1] NDC depth matching viewToClipMatrix.
++   * Sky / background maps strictly to far plane (1.0 when depth_reversed == 0, 0.0 if reversed). */
+   const float n = max(params.clip_start, 1e-6f);
+   const float f = max(params.clip_end, n + 1e-4f);
++  const bool is_ortho = (params.is_orthographic != 0u);
++  const bool depth_rev = (params.depth_reversed != 0u);
++  const float sky_ndc = depth_rev ? 0.0f : 1.0f;
++  const float sky_cutoff = f * 0.999f;
++
+   bool geom_valid = true;
+-  float z_ndc;
++  float z_ndc = sky_ndc;
++  float linear_zv = 0.0f;
+   if (params.pass_denoising_depth >= 0) {
+     const float raw_z = pixel[params.pass_denoising_depth];
+     const float z = (params.depth_is_accumulated != 0u) ? (raw_z * inv_scale) : raw_z;
+-    if (!isfinite(raw_z) || !isfinite(z) || z <= 0.0f || z >= 1e9f) {
++    if (!isfinite(raw_z) || !isfinite(z) || z <= 0.0f) {
+       geom_valid = false;
+-      z_ndc = (params.depth_reversed != 0u) ? 0.0f : 1.0f;
++      z_ndc = sky_ndc;
+     } else {
+-      const float zv = clamp(z, n, f);
+-      if (params.depth_reversed != 0u) {
+-        z_ndc = clamp((n * (f - zv)) / (zv * (f - n)), 1e-6f, 1.0f);
++      float zv = z;
++      if (params.depth_is_ray_length != 0u) {
++        float cos_theta = 1.0f;
++        if (!is_ortho && params.has_camera_matrices != 0u) {
++          cos_theta = rsqrt(rx_v * rx_v + ry_v * ry_v + 1.0f);
++        }
++        zv = n + z * cos_theta;
++      } else if (params.depth_subtracts_nearclip != 0u) {
++        zv = n + z;
++      }
++
++      if (!isfinite(zv) || zv <= 0.0f || zv >= sky_cutoff) {
++        geom_valid = false;
++        z_ndc = sky_ndc;
+       } else {
+-        z_ndc = clamp((f * (zv - n)) / (zv * (f - n)), 0.0f, 0.99999994f);
++        linear_zv = clamp(zv, n, f);
++        z_ndc = encode_metal_ndc_depth(linear_zv, n, f, is_ortho, depth_rev);
+       }
+     }
+   } else {
+-    const float zv = clamp(5.0f, n, f);
+-    if (params.depth_reversed != 0u) {
+-      z_ndc = clamp((n * (f - zv)) / (zv * (f - n)), 1e-6f, 1.0f);
++    /* Without a depth pass, detect sky via zero normal or transparent alpha; never fake z=5 on sky. */
++    if ((params.pass_denoising_normal >= 0 && !has_nonzero_normal) ||
++        (params.num_components >= 4 && alpha <= 1e-4f))
++    {
++      geom_valid = false;
++      z_ndc = sky_ndc;
+     } else {
+-      z_ndc = clamp((f * (zv - n)) / (zv * (f - n)), 0.0f, 0.99999994f);
++      linear_zv = clamp(5.0f, n, f);
++      z_ndc = encode_metal_ndc_depth(linear_zv, n, f, is_ortho, depth_rev);
+     }
+   }
+   depth_tex.write(float4(z_ndc, 0.0f, 0.0f, 0.0f), gid);
+ 
+-  /* Backward motion vectors (Cycles bottom-up px -> Metal top-down px). */
++  /* Backward motion vectors (MetalFX top-down px: prev_pixel - curr_pixel).
++   * Priority:
++   *  1. Cycles PASS_DENOISING_BACKWARD_MOTION (accumulated per sample -> multiply by inv_scale)
++   *  2. Cycles raw PASS_MOTION divided safely by PASS_MOTION_WEIGHT (never unnormalized!)
++   *  3. Analytical camera reprojection from linear view-space position -> prev_view_proj */
+   float2 mv = float2(0.0f);
+   if (params.pass_motion >= 0 && geom_valid) {
+-    const float mv_scale = (params.motion_is_accumulated != 0u) ? inv_scale : 1.0f;
++    float mv_scale = 0.0f;
++    if (params.motion_is_accumulated != 0u) {
++      mv_scale = inv_scale;
++    } else if (params.pass_motion_weight >= 0) {
++      const float w = pixel[params.pass_motion_weight];
++      mv_scale = (isfinite(w) && w > 1e-6f) ? (1.0f / w) : 0.0f;
++    }
+     mv = float2(pixel[params.pass_motion + 0], -pixel[params.pass_motion + 1]) * mv_scale;
+     mv = select(float2(0.0f), mv, isfinite(mv));
+     mv = clamp(mv, float2(-65504.0f), float2(65504.0f));
++  } else if (params.use_analytical_motion != 0u && geom_valid && linear_zv > 0.0f) {
++    const float4 view_pos = is_ortho
++                                ? float4(rx_v, ry_v, -linear_zv, 1.0f)
++                                : float4(rx_v * linear_zv, ry_v * linear_zv, -linear_zv, 1.0f);
++    const float4 prev_clip = params.prev_clip_from_curr_view * view_pos;
++    if (isfinite(prev_clip.w) && prev_clip.w > 1e-6f) {
++      const float2 prev_ndc = prev_clip.xy / prev_clip.w;
++      const float prev_px_x = (prev_ndc.x * 0.5f + 0.5f) * float(params.in_width);
++      const float prev_px_y = (0.5f - prev_ndc.y * 0.5f) * float(params.in_height);
++      const float2 delta = float2(prev_px_x - curr_px.x, prev_px_y - curr_px.y);
++      if (isfinite(delta.x) && isfinite(delta.y)) {
++        mv = clamp(delta, float2(-65504.0f), float2(65504.0f));
++      }
++    }
+   }
+   motion_tex.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+ 
+@@ -311,7 +433,7 @@ kernel void albedo_metalfx_unpack_denoised(
+ 
+   /* Specular albedo pass. */
+   float3 spec_alb = float3(0.0f);
+-  if (params.use_albedo != 0u && params.pass_denoising_specular_albedo >= 0) {
++  if (params.use_albedo != 0u && params.pass_denoising_specular_albedo >= 0 && geom_valid) {
+     spec_alb = float3(pixel[params.pass_denoising_specular_albedo + 0],
+                       pixel[params.pass_denoising_specular_albedo + 1],
+                       pixel[params.pass_denoising_specular_albedo + 2]) *
+@@ -321,57 +443,66 @@ kernel void albedo_metalfx_unpack_denoised(
+   }
+   specular_tex.write(half4(half(spec_alb.x), half(spec_alb.y), half(spec_alb.z), 1.0h), gid);
+ 
+-  /* Camera-space normal (Cycles +Z forward -> Metal view-space -Z forward). */
+-  float3 nrm = geom_valid ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f);
+-  if (params.pass_denoising_normal >= 0) {
+-    float3 raw_n = float3(pixel[params.pass_denoising_normal + 0],
+-                          pixel[params.pass_denoising_normal + 1],
+-                          -pixel[params.pass_denoising_normal + 2]) *
+-                   inv_scale;
+-    raw_n = select(float3(0.0f), raw_n, isfinite(raw_n));
+-    const float len_sq = dot(raw_n, raw_n);
+-    if (geom_valid && len_sq > 1e-12f) {
+-      nrm = raw_n * rsqrt(len_sq);
++  /* Normal pass: Cycles writes PASS_DENOISING_NORMAL in Cycles camera space (+Z forward).
++   * When real camera matrices are active, rotate via Cycles cameratoworld 3x3 into world space
++   * so MTLFXTemporalDenoisedScaler's worldToViewMatrix transforms them accurately into view space. */
++  float3 nrm = float3(0.0f);
++  if (geom_valid) {
++    if (params.pass_denoising_normal >= 0) {
++      float3 out_n;
++      if (params.has_camera_matrices != 0u) {
++        out_n = params.cam_to_world_col0.xyz * raw_cam_n.x +
++                params.cam_to_world_col1.xyz * raw_cam_n.y +
++                params.cam_to_world_col2.xyz * raw_cam_n.z;
++      } else {
++        out_n = float3(raw_cam_n.x, raw_cam_n.y, -raw_cam_n.z);
++      }
++      const float len_sq = dot(out_n, out_n);
++      if (len_sq > 1e-12f) {
++        nrm = out_n * rsqrt(len_sq);
++      }
+     } else {
+-      nrm = float3(0.0f);
++      if (params.has_camera_matrices != 0u) {
++        const float3 cam_back = -params.cam_to_world_col2.xyz;
++        const float len_sq = dot(cam_back, cam_back);
++        nrm = (len_sq > 1e-12f) ? (cam_back * rsqrt(len_sq)) : float3(0.0f, 0.0f, 1.0f);
++      } else {
++        nrm = float3(0.0f, 0.0f, 1.0f);
++      }
+     }
+   }
+   normal_tex.write(half4(half(nrm.x), half(nrm.y), half(nrm.z), 0.0h), gid);
+ 
+-  /* Roughness pass. */
+-  float rough = 0.5f;
+-  if (params.pass_denoising_roughness >= 0) {
++  /* Roughness pass (sky gets 1.0 rather than 0.0 mirror roughness). */
++  float rough = geom_valid ? 0.5f : 1.0f;
++  if (geom_valid && params.pass_denoising_roughness >= 0) {
+     rough = pixel[params.pass_denoising_roughness] * inv_scale;
+     rough = isfinite(rough) ? clamp(rough, 0.0f, 1.0f) : 0.5f;
+   }
+   roughness_tex.write(half4(half(rough), 0.0h, 0.0h, 0.0h), gid);
+ }
+ 
++/* Stage 3 pack kernel: strictly WRITE-ONLY on render_buffer (never reads in_pixel), eliminating
++ * the in-place alpha data race when upscaling directly over Cycles' shared RenderBuffers MTLBuffer. */
+ kernel void albedo_metalfx_pack(
+     device float *render_buffer [[buffer(0)]],
+     constant PackParams &params [[buffer(1)]],
+     texture2d<half, access::read> out_tex [[texture(0)]],
++    texture2d<half, access::sample> trans_tex [[texture(1)]],
++    texture2d<float, access::read> sample_scale_tex [[texture(2)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.out_width || gid.y >= params.out_height) {
+     return;
+   }
+ 
+   const uint out_cy = params.out_height - 1u - gid.y;
+-  const uint in_cx = min((gid.x * params.in_width) / params.out_width, params.in_width - 1u);
+-  const uint in_cy = min((out_cy * params.in_height) / params.out_height, params.in_height - 1u);
+-
+-  const long in_pixel_idx = long(params.in_offset) + long(int(in_cx) + params.in_full_x) +
+-                            long(int(in_cy) + params.in_full_y) * long(params.in_stride);
+-  device const float *in_pixel =
+-      render_buffer + ulong(in_pixel_idx) * ulong(params.in_pass_stride);
+-
+   const long out_pixel_idx = long(params.out_offset) + long(int(gid.x) + params.out_full_x) +
+                              long(int(out_cy) + params.out_full_y) * long(params.out_stride);
+   device float *denoised_pixel =
+       render_buffer + ulong(out_pixel_idx) * ulong(params.out_pass_stride) +
+       params.pass_denoised_color;
+ 
+-  float4 denoised = float4(out_tex.read(gid));
++  const float4 denoised = float4(out_tex.read(gid));
+   float3 rgb = select(float3(0.0f), denoised.rgb, isfinite(denoised.rgb));
+   rgb = max(rgb, float3(0.0f));
+ 
+@@ -379,23 +510,31 @@ kernel void albedo_metalfx_pack(
+       (params.out_width != params.in_width) || (params.out_height != params.in_height);
+ 
+   float pixel_scale = float(max(params.num_samples, 1));
+-  if (params.pass_sample_count >= 0) {
+-    pixel_scale = float(as_type<uint>(in_pixel[params.pass_sample_count]));
++  if (params.has_sample_scale_tex != 0u && !is_upscaled) {
++    pixel_scale = sample_scale_tex.read(gid).x;
+   }
+ 
+-  const bool scale_rgb = (params.pass_sample_count < 0) || !is_upscaled;
+-  const float3 out_rgb = scale_rgb ? (rgb * pixel_scale) : rgb;
++  const bool scale_out = (params.pass_sample_count < 0) || !is_upscaled;
++  const float out_scale = scale_out ? pixel_scale : 1.0f;
++  const float3 out_rgb = rgb * out_scale;
+   denoised_pixel[0] = out_rgb.x;
+   denoised_pixel[1] = out_rgb.y;
+   denoised_pixel[2] = out_rgb.z;
+ 
+   if (params.num_components >= 4) {
+     if (params.use_compositing == 0u) {
+-      float noisy_a = in_pixel[params.pass_noisy_color + 3];
+-      if (params.pass_sample_count >= 0 && is_upscaled) {
+-        noisy_a = (pixel_scale > 0.0f) ? (noisy_a / pixel_scale) : 0.0f;
++      float trans;
++      if (is_upscaled) {
++        constexpr sampler kLinearSampler(
++            coord::normalized, address::clamp_to_edge, filter::linear);
++        const float2 uv =
++            (float2(gid) + 0.5f) / float2(float(params.out_width), float(params.out_height));
++        trans = float(trans_tex.sample(kLinearSampler, uv).x);
++      } else {
++        trans = float(trans_tex.read(gid).x);
+       }
+-      denoised_pixel[3] = noisy_a;
++      trans = isfinite(trans) ? clamp(trans, 0.0f, 1.0f) : 0.0f;
++      denoised_pixel[3] = trans * out_scale;
+     } else {
+       denoised_pixel[3] = 0.0f;
+     }
+@@ -416,6 +555,139 @@ kernel void albedo_metalfx_pack(
+   return out;
+ }
+ 
++static bool parse_bool_env(const char *name)
++{
++  const char *env = std::getenv(name);
++  if (!env || env[0] == '\0') {
++    return false;
++  }
++  const std::string val = to_lower_ascii(env);
++  return (val == "1" || val == "true" || val == "on" || val == "yes");
++}
++
++static simd_double4x4 mat4d_identity()
++{
++  return simd_matrix(simd_make_double4(1.0, 0.0, 0.0, 0.0),
++                     simd_make_double4(0.0, 1.0, 0.0, 0.0),
++                     simd_make_double4(0.0, 0.0, 1.0, 0.0),
++                     simd_make_double4(0.0, 0.0, 0.0, 1.0));
++}
++
++static simd_double4x4 mat4d_from_col_major(const float m[16])
++{
++  return simd_matrix(simd_make_double4(m[0], m[1], m[2], m[3]),
++                     simd_make_double4(m[4], m[5], m[6], m[7]),
++                     simd_make_double4(m[8], m[9], m[10], m[11]),
++                     simd_make_double4(m[12], m[13], m[14], m[15]));
++}
++
++static simd_float4x4 mat4f_from_double(const simd_double4x4 &m)
++{
++  return simd_matrix(
++      simd_make_float4(static_cast<float>(m.columns[0][0]),
++                       static_cast<float>(m.columns[0][1]),
++                       static_cast<float>(m.columns[0][2]),
++                       static_cast<float>(m.columns[0][3])),
++      simd_make_float4(static_cast<float>(m.columns[1][0]),
++                       static_cast<float>(m.columns[1][1]),
++                       static_cast<float>(m.columns[1][2]),
++                       static_cast<float>(m.columns[1][3])),
++      simd_make_float4(static_cast<float>(m.columns[2][0]),
++                       static_cast<float>(m.columns[2][1]),
++                       static_cast<float>(m.columns[2][2]),
++                       static_cast<float>(m.columns[2][3])),
++      simd_make_float4(static_cast<float>(m.columns[3][0]),
++                       static_cast<float>(m.columns[3][1]),
++                       static_cast<float>(m.columns[3][2]),
++                       static_cast<float>(m.columns[3][3])));
++}
++
++static bool mat4d_is_finite(const simd_double4x4 &m)
++{
++  for (int c = 0; c < 4; ++c) {
++    for (int r = 0; r < 4; ++r) {
++      if (!std::isfinite(m.columns[c][r])) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++static bool camera_has_projection_change(const simd_double4x4 &curr_v2c,
++                                         const simd_double4x4 &prev_v2c,
++                                         bool curr_ortho,
++                                         bool prev_ortho,
++                                         bool curr_depth_rev,
++                                         bool prev_depth_rev)
++{
++  if (curr_ortho != prev_ortho || curr_depth_rev != prev_depth_rev) {
++    return true;
++  }
++  for (int c = 0; c < 4; ++c) {
++    for (int r = 0; r < 4; ++r) {
++      const double a = curr_v2c.columns[c][r];
++      const double b = prev_v2c.columns[c][r];
++      const double tol = 1e-3 * std::max(1.0, std::max(std::fabs(a), std::fabs(b)));
++      if (std::fabs(a - b) > tol) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++static bool camera_has_large_cut(const simd_double4x4 &curr_w2v, const simd_double4x4 &prev_w2v)
++{
++  const simd_double4x4 curr_v2w = simd_inverse(curr_w2v);
++  const simd_double4x4 prev_v2w = simd_inverse(prev_w2v);
++  if (!mat4d_is_finite(curr_v2w) || !mat4d_is_finite(prev_v2w)) {
++    return true;
++  }
++
++  auto norm3 = [](simd_double3 v) -> simd_double3 {
++    const double len = simd_length(v);
++    return (len > 1e-9) ? (v / len) : simd_make_double3(0.0, 0.0, 1.0);
++  };
++
++  const simd_double3 cx = norm3(simd_make_double3(curr_v2w.columns[0][0],
++                                                  curr_v2w.columns[0][1],
++                                                  curr_v2w.columns[0][2]));
++  const simd_double3 cy = norm3(simd_make_double3(curr_v2w.columns[1][0],
++                                                  curr_v2w.columns[1][1],
++                                                  curr_v2w.columns[1][2]));
++  const simd_double3 cz = norm3(simd_make_double3(curr_v2w.columns[2][0],
++                                                  curr_v2w.columns[2][1],
++                                                  curr_v2w.columns[2][2]));
++  const simd_double3 px = norm3(simd_make_double3(prev_v2w.columns[0][0],
++                                                  prev_v2w.columns[0][1],
++                                                  prev_v2w.columns[0][2]));
++  const simd_double3 py = norm3(simd_make_double3(prev_v2w.columns[1][0],
++                                                  prev_v2w.columns[1][1],
++                                                  prev_v2w.columns[1][2]));
++  const simd_double3 pz = norm3(simd_make_double3(prev_v2w.columns[2][0],
++                                                  prev_v2w.columns[2][1],
++                                                  prev_v2w.columns[2][2]));
++
++  /* Reset on >60 degree orientation cut along any camera basis axis. */
++  if (simd_dot(cz, pz) < 0.5 || simd_dot(cy, py) < 0.5 || simd_dot(cx, px) < 0.5) {
++    return true;
++  }
++
++  const simd_double3 curr_pos = simd_make_double3(curr_v2w.columns[3][0],
++                                                  curr_v2w.columns[3][1],
++                                                  curr_v2w.columns[3][2]);
++  const simd_double3 prev_pos = simd_make_double3(prev_v2w.columns[3][0],
++                                                  prev_v2w.columns[3][1],
++                                                  prev_v2w.columns[3][2]);
++  const double delta = simd_length(curr_pos - prev_pos);
++  const double ref_scale = std::max(1.0, std::min(simd_length(curr_pos), simd_length(prev_pos)));
++  if (!std::isfinite(delta) || delta > 5.0 * ref_scale) {
++    return true;
++  }
++  return false;
++}
++
+ static simd_float4x4 mat4_from_col_major(const float m[16])
+ {
+   return simd_matrix(simd_make_float4(m[0], m[1], m[2], m[3]),
+@@ -424,15 +696,34 @@ static simd_float4x4 mat4_from_col_major(const float m[16])
+                      simd_make_float4(m[12], m[13], m[14], m[15]));
+ }
+ 
+-static simd_float4x4 make_default_view_to_clip(
+-    uint32_t width, uint32_t height, float clip_start, float clip_end, bool depth_reversed)
++static simd_float4x4 make_default_view_to_clip(uint32_t width,
++                                               uint32_t height,
++                                               float clip_start,
++                                               float clip_end,
++                                               bool is_ortho,
++                                               bool depth_reversed)
+ {
+   const float aspect = (height > 0u) ? (float(width) / float(height)) : 1.0f;
++  const float n = std::max(clip_start, 1e-6f);
++  const float f = std::max(clip_end, n + 1e-4f);
++
++  if (is_ortho) {
++    const float sx = 1.0f / std::max(aspect, 1e-4f);
++    if (depth_reversed) {
++      return simd_matrix(simd_make_float4(sx, 0.0f, 0.0f, 0.0f),
++                         simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f),
++                         simd_make_float4(0.0f, 0.0f, 1.0f / (f - n), 0.0f),
++                         simd_make_float4(0.0f, 0.0f, f / (f - n), 1.0f));
++    }
++    return simd_matrix(simd_make_float4(sx, 0.0f, 0.0f, 0.0f),
++                       simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f),
++                       simd_make_float4(0.0f, 0.0f, -1.0f / (f - n), 0.0f),
++                       simd_make_float4(0.0f, 0.0f, -n / (f - n), 1.0f));
++  }
++
+   const float fov_y = 45.0f * (3.14159265358979323846f / 180.0f);
+   const float fy = 1.0f / std::tan(0.5f * fov_y);
+   const float fx = fy / std::max(aspect, 1e-4f);
+-  const float n = std::max(clip_start, 1e-6f);
+-  const float f = std::max(clip_end, n + 1e-4f);
+ 
+   if (depth_reversed) {
+     return simd_matrix(simd_make_float4(fx, 0.0f, 0.0f, 0.0f),
+@@ -521,7 +812,8 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       !check_pass(params.pass_denoising_normal, 3, "denoising_normal") ||
+       !check_pass(params.pass_denoising_roughness, 1, "denoising_roughness") ||
+       !check_pass(params.pass_denoising_depth, 1, "denoising_depth") ||
+-      !check_pass(params.pass_motion, 2, "motion"))
++      !check_pass(params.pass_motion, 2, "motion") ||
++      !check_pass(params.pass_motion_weight, 1, "motion_weight"))
+   {
+     return false;
+   }
+@@ -562,11 +854,12 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   uint32_t out_w = 0;
+   uint32_t out_h = 0;
+   AlbedoMetalFXMode mode = AlbedoMetalFXMode::Disabled;
++  uint64_t session_tag = 0;
+ 
+   bool operator==(const CacheKey &other) const
+   {
+     return in_w == other.in_w && in_h == other.in_h && out_w == other.out_w &&
+-           out_h == other.out_h && mode == other.mode;
++           out_h == other.out_h && mode == other.mode && session_tag == other.session_tag;
+   }
+ };
+ 
+@@ -580,8 +873,16 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   id<MTLTexture> specular_tex = nil;
+   id<MTLTexture> normal_tex = nil;
+   id<MTLTexture> roughness_tex = nil;
++  id<MTLTexture> trans_tex = nil;
++  id<MTLTexture> sample_scale_tex = nil;
+   id<MTLTexture> out_tex = nil;
+   bool has_run = false;
++  bool has_prev_camera = false;
++  bool prev_is_orthographic = false;
++  bool prev_depth_reversed = false;
++  simd_double4x4 prev_world_to_view = mat4d_identity();
++  simd_double4x4 prev_view_to_clip = mat4d_identity();
++  simd_double4x4 prev_view_proj = mat4d_identity();
+ 
+   CacheEntry() = default;
+   CacheEntry(const CacheEntry &) = delete;
+@@ -605,8 +906,16 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       specular_tex = other.specular_tex;
+       normal_tex = other.normal_tex;
+       roughness_tex = other.roughness_tex;
++      trans_tex = other.trans_tex;
++      sample_scale_tex = other.sample_scale_tex;
+       out_tex = other.out_tex;
+       has_run = other.has_run;
++      has_prev_camera = other.has_prev_camera;
++      prev_is_orthographic = other.prev_is_orthographic;
++      prev_depth_reversed = other.prev_depth_reversed;
++      prev_world_to_view = other.prev_world_to_view;
++      prev_view_to_clip = other.prev_view_to_clip;
++      prev_view_proj = other.prev_view_proj;
+ 
+       other.scaler_obj = nil;
+       other.color_tex = nil;
+@@ -616,8 +925,16 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       other.specular_tex = nil;
+       other.normal_tex = nil;
+       other.roughness_tex = nil;
++      other.trans_tex = nil;
++      other.sample_scale_tex = nil;
+       other.out_tex = nil;
+       other.has_run = false;
++      other.has_prev_camera = false;
++      other.prev_is_orthographic = false;
++      other.prev_depth_reversed = false;
++      other.prev_world_to_view = mat4d_identity();
++      other.prev_view_to_clip = mat4d_identity();
++      other.prev_view_proj = mat4d_identity();
+     }
+     return *this;
+   }
+@@ -637,8 +954,16 @@ void release()
+     ALBEDO_RELEASE(specular_tex);
+     ALBEDO_RELEASE(normal_tex);
+     ALBEDO_RELEASE(roughness_tex);
++    ALBEDO_RELEASE(trans_tex);
++    ALBEDO_RELEASE(sample_scale_tex);
+     ALBEDO_RELEASE(out_tex);
+     has_run = false;
++    has_prev_camera = false;
++    prev_is_orthographic = false;
++    prev_depth_reversed = false;
++    prev_world_to_view = mat4d_identity();
++    prev_view_to_clip = mat4d_identity();
++    prev_view_proj = mat4d_identity();
+   }
+ };
+ 
+@@ -651,6 +976,7 @@ void release()
+   id<MTLComputePipelineState> pso_unpack_denoised = nil;
+   id<MTLComputePipelineState> pso_unpack_spatial = nil;
+   id<MTLComputePipelineState> pso_pack = nil;
++  id<MTLTexture> dummy_r32f_tex = nil;
+   std::deque<CacheEntry> cache;
+ 
+   ~Impl()
+@@ -662,6 +988,7 @@ void clear()
+   {
+     @autoreleasepool {
+       cache.clear();
++      ALBEDO_RELEASE(dummy_r32f_tex);
+       ALBEDO_RELEASE(pso_unpack_denoised);
+       ALBEDO_RELEASE(pso_unpack_spatial);
+       ALBEDO_RELEASE(pso_pack);
+@@ -672,7 +999,7 @@ void clear()
+ 
+   bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+   {
+-    if (device == dev && pso_unpack_denoised && pso_unpack_spatial && pso_pack) {
++    if (device == dev && pso_unpack_denoised && pso_unpack_spatial && pso_pack && dummy_r32f_tex) {
+       return true;
+     }
+ 
+@@ -713,7 +1040,16 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     pso_unpack_denoised = build_pso(@"albedo_metalfx_unpack_denoised");
+     pso_unpack_spatial = build_pso(@"albedo_metalfx_unpack_spatial");
+     pso_pack = build_pso(@"albedo_metalfx_pack");
+-    if (!pso_unpack_denoised || !pso_unpack_spatial || !pso_pack) {
++    dummy_r32f_tex = make_private_texture_2d(
++        device,
++        MTLPixelFormatR32Float,
++        1u,
++        1u,
++        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++    if (!pso_unpack_denoised || !pso_unpack_spatial || !pso_pack || !dummy_r32f_tex) {
++      if (err.empty()) {
++        err = "Failed to initialize Albedo MetalFX pipelines or dummy textures";
++      }
+       clear();
+       return false;
+     }
+@@ -842,6 +1178,12 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         key.in_w,
+         key.in_h,
+         scaler.roughnessTextureUsage | MTLTextureUsageShaderWrite);
++    entry.trans_tex = make_private_texture_2d(
++        device,
++        MTLPixelFormatR16Float,
++        key.in_w,
++        key.in_h,
++        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+     entry.out_tex = make_private_texture_2d(
+         device,
+         MTLPixelFormatRGBA16Float,
+@@ -850,7 +1192,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         scaler.outputTextureUsage | MTLTextureUsageShaderRead);
+ 
+     if (!entry.color_tex || !entry.depth_tex || !entry.motion_tex || !entry.diffuse_tex ||
+-        !entry.specular_tex || !entry.normal_tex || !entry.roughness_tex || !entry.out_tex)
++        !entry.specular_tex || !entry.normal_tex || !entry.roughness_tex || !entry.trans_tex ||
++        !entry.out_tex)
+     {
+       err = "Failed to allocate private Metal textures for MTLFXTemporalDenoisedScaler";
+       return nullptr;
+@@ -913,6 +1256,12 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         key.in_w,
+         key.in_h,
+         scaler.colorTextureUsage | MTLTextureUsageShaderWrite);
++    entry.trans_tex = make_private_texture_2d(
++        device,
++        MTLPixelFormatR16Float,
++        key.in_w,
++        key.in_h,
++        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+     entry.out_tex = make_private_texture_2d(
+         device,
+         MTLPixelFormatRGBA16Float,
+@@ -920,7 +1269,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         key.out_h,
+         scaler.outputTextureUsage | MTLTextureUsageShaderRead);
+ 
+-    if (!entry.color_tex || !entry.out_tex) {
++    if (!entry.color_tex || !entry.trans_tex || !entry.out_tex) {
+       err = "Failed to allocate private Metal textures for MTLFXSpatialScaler";
+       return nullptr;
+     }
+@@ -962,6 +1311,76 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+   return configured_mode() != AlbedoMetalFXMode::Disabled;
+ }
+ 
++bool AlbedoMetalFXDenoiser::is_upscaling_supported()
++{
++  if (!is_enabled()) {
++    return false;
++  }
++#  if !ALBEDO_HAS_METALFX_SDK
++  return false;
++#  else
++#    if defined(MAC_OS_VERSION_26_0)
++  if (@available(macOS 26.0, *)) {
++    if (NSClassFromString(@"MTLFXTemporalDenoisedScalerDescriptor") != Nil) {
++      return true;
++    }
++  }
++#    endif
++#    if defined(MAC_OS_VERSION_13_0)
++  if (@available(macOS 13.0, *)) {
++    if (NSClassFromString(@"MTLFXSpatialScalerDescriptor") != Nil) {
++      return true;
++    }
++  }
++#    endif
++  return false;
++#  endif
++}
++
++bool AlbedoMetalFXDenoiser::uses_guide_passes()
++{
++  const AlbedoMetalFXMode mode = configured_mode();
++  return (mode == AlbedoMetalFXMode::Auto || mode == AlbedoMetalFXMode::Denoised);
++}
++
++float AlbedoMetalFXDenoiser::configured_upscale_factor()
++{
++  if (!is_enabled()) {
++    return 1.0f;
++  }
++  const char *env = std::getenv("CYCLES_ALBEDO_METALFX_UPSCALE");
++  if (!env || env[0] == '\0') {
++    return 1.0f;
++  }
++  char *end = nullptr;
++  const float parsed = std::strtof(env, &end);
++  if (end == env || !std::isfinite(parsed) || parsed <= 1.0f) {
++    return 1.0f;
++  }
++  return std::clamp(parsed, 1.0f, 2.0f);
++}
++
++bool AlbedoMetalFXDenoiser::configured_temporal()
++{
++  if (!is_enabled()) {
++    return false;
++  }
++  return parse_bool_env("CYCLES_ALBEDO_METALFX_TEMPORAL");
++}
++
++bool AlbedoMetalFXDenoiser::configured_motion_pass()
++{
++  if (!is_enabled()) {
++    return false;
++  }
++  return parse_bool_env("CYCLES_ALBEDO_METALFX_MOTION");
++}
++
++bool AlbedoMetalFXDenoiser::configured_reset_history()
++{
++  return parse_bool_env("CYCLES_ALBEDO_METALFX_RESET");
++}
++
+ void AlbedoMetalFXDenoiser::clear_cache()
+ {
+   if (!impl_) {
+@@ -1034,7 +1453,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     if (requested_mode == AlbedoMetalFXMode::Denoised || requested_mode == AlbedoMetalFXMode::Auto) {
+ #    if defined(MAC_OS_VERSION_26_0)
+       if (@available(macOS 26.0, *)) {
+-        const CacheKey key{in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Denoised};
++        const CacheKey key{
++            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Denoised, params.session_tag};
+         std::string denoised_err;
+         entry = impl_->get_or_create_denoised(key, local_result.cache_hit, denoised_err);
+         if (entry) {
+@@ -1062,7 +1482,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     {
+ #    if defined(MAC_OS_VERSION_13_0)
+       if (@available(macOS 13.0, *)) {
+-        const CacheKey key{in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial};
++        const CacheKey key{
++            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial, params.session_tag};
+         std::string spatial_err;
+         entry = impl_->get_or_create_spatial(key, local_result.cache_hit, spatial_err);
+         if (entry) {
+@@ -1089,6 +1510,131 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       return finish(false);
+     }
+ 
++    const bool is_upscaled = (out_w != in_w) || (out_h != in_h);
++    const bool need_sample_scale_tex = (params.pass_sample_count >= 0) && !is_upscaled;
++    if (need_sample_scale_tex && !entry->sample_scale_tex) {
++      entry->sample_scale_tex = make_private_texture_2d(
++          dev,
++          MTLPixelFormatR32Float,
++          in_w,
++          in_h,
++          MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++      if (!entry->sample_scale_tex) {
++        local_result.error_message = "Failed to allocate sample_scale_tex for MetalFX pack";
++        return finish(false);
++      }
++    }
++    id<MTLTexture> active_sample_scale_tex =
++        need_sample_scale_tex ? entry->sample_scale_tex : impl_->dummy_r32f_tex;
++
++    const bool explicit_reset = configured_reset_history();
++    const simd_double4x4 curr_w2v_d =
++        params.has_camera_matrices ? mat4d_from_col_major(params.world_to_view) : mat4d_identity();
++    const simd_double4x4 curr_v2c_d =
++        params.has_camera_matrices ? mat4d_from_col_major(params.view_to_clip) : mat4d_identity();
++    const simd_double4x4 curr_vp_d =
++        params.has_camera_matrices ? simd_mul(curr_v2c_d, curr_w2v_d) : mat4d_identity();
++
++    bool should_reset = params.reset_history || !entry->has_run || explicit_reset;
++    if (!should_reset && use_denoised) {
++      if (params.has_camera_matrices != entry->has_prev_camera) {
++        should_reset = true;
++      } else if (params.has_camera_matrices) {
++        if (camera_has_projection_change(curr_v2c_d,
++                                         entry->prev_view_to_clip,
++                                         params.is_orthographic,
++                                         entry->prev_is_orthographic,
++                                         params.depth_reversed,
++                                         entry->prev_depth_reversed) ||
++            camera_has_large_cut(curr_w2v_d, entry->prev_world_to_view))
++        {
++          should_reset = true;
++        }
++      }
++    }
++
++    bool use_analytical_motion = false;
++    simd_float4x4 prev_clip_from_curr_view_f = matrix_identity_float4x4;
++    if (use_denoised && !should_reset && params.pass_motion < 0 &&
++        params.pass_denoising_depth >= 0 && params.has_camera_matrices && entry->has_prev_camera)
++    {
++      auto mat4d_exact_equal = [](const simd_double4x4 &a, const simd_double4x4 &b) -> bool {
++        for (int c = 0; c < 4; ++c) {
++          for (int r = 0; r < 4; ++r) {
++            if (std::fabs(a.columns[c][r] - b.columns[c][r]) > 1e-9) {
++              return false;
++            }
++          }
++        }
++        return true;
++      };
++      if (!mat4d_exact_equal(curr_w2v_d, entry->prev_world_to_view) ||
++          !mat4d_exact_equal(curr_v2c_d, entry->prev_view_to_clip))
++      {
++        const simd_double4x4 curr_v2w_d = simd_inverse(curr_w2v_d);
++        const simd_double4x4 prev_clip_from_curr_view_d =
++            simd_mul(entry->prev_view_proj, curr_v2w_d);
++        if (mat4d_is_finite(curr_v2w_d) && mat4d_is_finite(prev_clip_from_curr_view_d)) {
++          prev_clip_from_curr_view_f = mat4f_from_double(prev_clip_from_curr_view_d);
++          use_analytical_motion = true;
++        } else {
++          should_reset = true;
++        }
++      }
++    }
++
++    simd_float4 cam_to_world_col0 = simd_make_float4(1.0f, 0.0f, 0.0f, 0.0f);
++    simd_float4 cam_to_world_col1 = simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f);
++    simd_float4 cam_to_world_col2 = simd_make_float4(0.0f, 0.0f, -1.0f, 0.0f);
++    if (params.has_cam_to_world_rot) {
++      cam_to_world_col0 = simd_make_float4(params.cycles_cam_to_world_rot[0],
++                                           params.cycles_cam_to_world_rot[1],
++                                           params.cycles_cam_to_world_rot[2],
++                                           0.0f);
++      cam_to_world_col1 = simd_make_float4(params.cycles_cam_to_world_rot[3],
++                                           params.cycles_cam_to_world_rot[4],
++                                           params.cycles_cam_to_world_rot[5],
++                                           0.0f);
++      cam_to_world_col2 = simd_make_float4(params.cycles_cam_to_world_rot[6],
++                                           params.cycles_cam_to_world_rot[7],
++                                           params.cycles_cam_to_world_rot[8],
++                                           0.0f);
++    } else if (params.has_camera_matrices) {
++      /* Derive Cycles cameratoworld upper-3x3 = inverse(world_to_view) * diag(1, 1, -1). */
++      const simd_double4x4 v2w_d = simd_inverse(curr_w2v_d);
++      if (mat4d_is_finite(v2w_d)) {
++        cam_to_world_col0 = simd_make_float4(static_cast<float>(v2w_d.columns[0][0]),
++                                             static_cast<float>(v2w_d.columns[0][1]),
++                                             static_cast<float>(v2w_d.columns[0][2]),
++                                             0.0f);
++        cam_to_world_col1 = simd_make_float4(static_cast<float>(v2w_d.columns[1][0]),
++                                             static_cast<float>(v2w_d.columns[1][1]),
++                                             static_cast<float>(v2w_d.columns[1][2]),
++                                             0.0f);
++        cam_to_world_col2 = simd_make_float4(static_cast<float>(-v2w_d.columns[2][0]),
++                                             static_cast<float>(-v2w_d.columns[2][1]),
++                                             static_cast<float>(-v2w_d.columns[2][2]),
++                                             0.0f);
++      }
++    }
++
++    simd_float4 proj_ray_params = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (params.has_camera_matrices) {
++      const float m00 = params.view_to_clip[0];
++      const float m11 = params.view_to_clip[5];
++      if (std::fabs(m00) > 1e-7f && std::fabs(m11) > 1e-7f) {
++        if (!params.is_orthographic) {
++          const float m02 = params.view_to_clip[8];
++          const float m12 = params.view_to_clip[9];
++          proj_ray_params = simd_make_float4(1.0f / m00, m02 / m00, 1.0f / m11, m12 / m11);
++        } else {
++          const float m03 = params.view_to_clip[12];
++          const float m13 = params.view_to_clip[13];
++          proj_ray_params = simd_make_float4(1.0f / m00, -m03 / m00, 1.0f / m11, -m13 / m11);
++        }
++      }
++    }
++
+     UnpackParamsHost unpack_params{};
+     unpack_params.in_width = in_w;
+     unpack_params.in_height = in_h;
+@@ -1106,6 +1652,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     unpack_params.pass_denoising_roughness = params.pass_denoising_roughness;
+     unpack_params.pass_denoising_depth = params.pass_denoising_depth;
+     unpack_params.pass_motion = params.pass_motion;
++    unpack_params.pass_motion_weight = params.pass_motion_weight;
+     unpack_params.num_components = params.num_components;
+     unpack_params.use_albedo = params.use_albedo ? 1u : 0u;
+     unpack_params.depth_reversed = params.depth_reversed ? 1u : 0u;
+@@ -1113,15 +1660,21 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     unpack_params.clip_end = params.clip_end;
+     unpack_params.depth_is_accumulated = params.depth_is_accumulated ? 1u : 0u;
+     unpack_params.motion_is_accumulated = params.motion_is_accumulated ? 1u : 0u;
++    unpack_params.depth_is_ray_length = params.depth_is_ray_length ? 1u : 0u;
++    unpack_params.depth_subtracts_nearclip = params.depth_subtracts_nearclip ? 1u : 0u;
++    unpack_params.is_orthographic = params.is_orthographic ? 1u : 0u;
++    unpack_params.has_camera_matrices = params.has_camera_matrices ? 1u : 0u;
++    unpack_params.use_analytical_motion = use_analytical_motion ? 1u : 0u;
++    unpack_params.write_sample_scale = need_sample_scale_tex ? 1u : 0u;
++    unpack_params.proj_ray_params = proj_ray_params;
++    unpack_params.cam_to_world_col0 = cam_to_world_col0;
++    unpack_params.cam_to_world_col1 = cam_to_world_col1;
++    unpack_params.cam_to_world_col2 = cam_to_world_col2;
++    unpack_params.prev_clip_from_curr_view = prev_clip_from_curr_view_f;
+ 
+     PackParamsHost pack_params{};
+     pack_params.in_width = in_w;
+     pack_params.in_height = in_h;
+-    pack_params.in_full_x = params.in_full_x;
+-    pack_params.in_full_y = params.in_full_y;
+-    pack_params.in_offset = params.in_offset;
+-    pack_params.in_stride = params.in_stride;
+-    pack_params.in_pass_stride = params.in_pass_stride;
+     pack_params.out_width = out_w;
+     pack_params.out_height = out_h;
+     pack_params.out_full_x = params.out_full_x;
+@@ -1131,10 +1684,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     pack_params.out_pass_stride = params.out_pass_stride;
+     pack_params.num_samples = params.num_samples;
+     pack_params.pass_sample_count = params.pass_sample_count;
+-    pack_params.pass_noisy_color = params.pass_noisy_color;
+     pack_params.pass_denoised_color = params.pass_denoised_color;
+     pack_params.num_components = params.num_components;
+     pack_params.use_compositing = params.use_compositing ? 1u : 0u;
++    pack_params.has_sample_scale_tex = need_sample_scale_tex ? 1u : 0u;
+ 
+     id<MTLCommandBuffer> cb = [queue commandBuffer];
+     if (!cb) {
+@@ -1162,10 +1715,14 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         [ce setTexture:entry->specular_tex atIndex:4];
+         [ce setTexture:entry->normal_tex atIndex:5];
+         [ce setTexture:entry->roughness_tex atIndex:6];
++        [ce setTexture:entry->trans_tex atIndex:7];
++        [ce setTexture:active_sample_scale_tex atIndex:8];
+         dispatch_2d(ce, impl_->pso_unpack_denoised, in_w, in_h);
+       } else {
+         [ce setComputePipelineState:impl_->pso_unpack_spatial];
+         [ce setTexture:entry->color_tex atIndex:0];
++        [ce setTexture:entry->trans_tex atIndex:1];
++        [ce setTexture:active_sample_scale_tex atIndex:2];
+         dispatch_2d(ce, impl_->pso_unpack_spatial, in_w, in_h);
+       }
+       [ce endEncoding];
+@@ -1185,7 +1742,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         scaler.normalTexture = entry->normal_tex;
+         scaler.roughnessTexture = entry->roughness_tex;
+         scaler.outputTexture = entry->out_tex;
+-        scaler.shouldResetHistory = (params.reset_history || !entry->has_run) ? YES : NO;
++        scaler.shouldResetHistory = should_reset ? YES : NO;
+         scaler.depthReversed = params.depth_reversed ? YES : NO;
+         const bool valid_jitter = std::isfinite(params.jitter_x) &&
+                                   std::isfinite(params.jitter_y) &&
+@@ -1201,7 +1758,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         } else {
+           scaler.worldToViewMatrix = matrix_identity_float4x4;
+           scaler.viewToClipMatrix = make_default_view_to_clip(
+-              in_w, in_h, params.clip_start, params.clip_end, params.depth_reversed);
++              in_w, in_h, params.clip_start, params.clip_end, params.is_orthographic, params.depth_reversed);
+         }
+         [scaler encodeToCommandBuffer:cb];
+       }
+@@ -1219,7 +1776,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ #    endif
+     }
+ 
+-    /* Stage 3: Pack denoised linear float32 RGBA directly back into Cycles RenderBuffers. */
++    /* Stage 3: Pack denoised linear float32 RGBA directly back into Cycles RenderBuffers.
++     * Strictly write-only on render_buf (reads only out_tex, trans_tex, and sample_scale_tex). */
+     {
+       id<MTLComputeCommandEncoder> pe = [cb computeCommandEncoder];
+       if (!pe) {
+@@ -1231,6 +1789,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       [pe setBuffer:render_buf offset:0 atIndex:0];
+       [pe setBytes:&pack_params length:sizeof(pack_params) atIndex:1];
+       [pe setTexture:entry->out_tex atIndex:0];
++      [pe setTexture:entry->trans_tex atIndex:1];
++      [pe setTexture:active_sample_scale_tex atIndex:2];
+       dispatch_2d(pe, impl_->pso_pack, out_w, out_h);
+       [pe endEncoding];
+     }
+@@ -1248,6 +1808,16 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+ 
+     entry->has_run = true;
++    if (use_denoised && params.has_camera_matrices) {
++      entry->has_prev_camera = true;
++      entry->prev_is_orthographic = params.is_orthographic;
++      entry->prev_depth_reversed = params.depth_reversed;
++      entry->prev_world_to_view = curr_w2v_d;
++      entry->prev_view_to_clip = curr_v2c_d;
++      entry->prev_view_proj = curr_vp_d;
++    } else {
++      entry->has_prev_camera = false;
++    }
+     local_result.used_temporal_denoised = use_denoised;
+     local_result.used_spatial = use_spatial;
+     const double gpu_start = cb.GPUStartTime;
+diff --git a/intern/cycles/integrator/denoiser_gpu.cpp b/intern/cycles/integrator/denoiser_gpu.cpp
+index ed1228fd..96b92463 100644
+--- a/intern/cycles/integrator/denoiser_gpu.cpp
++++ b/intern/cycles/integrator/denoiser_gpu.cpp
+@@ -9,7 +9,10 @@
+ #include "device/memory.h"
+ #include "device/queue.h"
+ #if defined(WITH_METAL) && defined(__APPLE__)
++#  include <cmath>
++#  include <functional>
+ #  include "device/metal/albedo_metalfx_denoiser.h"
++#  include "kernel/types.h"
+ #endif
+ 
+ #include "integrator/pass_accessor_gpu.h"
+@@ -76,6 +79,8 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
+   }
+ 
+   RenderBuffers *const active_buffers = local_buffer_used ? &local_render_buffers : render_buffers;
++  const bool is_upscaled = (denoised_buffer_params.width != buffer_params.width) ||
++                           (denoised_buffer_params.height != buffer_params.height);
+   bool denoised_by_metalfx = false;
+ #if defined(WITH_METAL) && defined(__APPLE__)
+   if (denoiser_device->info.type == DEVICE_METAL && AlbedoMetalFXDenoiser::is_enabled()) {
+@@ -85,6 +90,14 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
+ #endif
+ 
+   if (!denoised_by_metalfx) {
++    if (is_upscaled && params_.type != DENOISER_OPTIX) {
++      LOG_WARNING << "Cannot fall back to 1:1 GPU denoiser for upscaled buffer ("
++                  << buffer_params.width << "x" << buffer_params.height << " -> "
++                  << denoised_buffer_params.width << "x" << denoised_buffer_params.height
++                  << "); aborting denoise to prevent buffer corruption.";
++      return false;
++    }
++
+     DenoiseContext context(denoiser_device,
+                            params_,
+                            buffer_params,
+@@ -132,6 +145,193 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
+ }
+ 
+ #if defined(WITH_METAL) && defined(__APPLE__)
++void DenoiserGPU::set_metalfx_scene_context(const KernelCamera &cam,
++                                            const bool denoising_follow_reflections,
++                                            const uint64_t scene_session_tag)
++{
++  metalfx_scene_ctx_.valid = true;
++  metalfx_scene_ctx_.camera_type = cam.type;
++  metalfx_scene_ctx_.nearclip = cam.nearclip;
++  metalfx_scene_ctx_.cliplength = cam.cliplength;
++  metalfx_scene_ctx_.cameratoworld = cam.cameratoworld;
++  metalfx_scene_ctx_.worldtocamera = cam.worldtocamera;
++  metalfx_scene_ctx_.worldtoraster = cam.worldtoraster;
++  metalfx_scene_ctx_.denoising_follow_reflections = denoising_follow_reflections;
++  metalfx_scene_ctx_.scene_session_tag = scene_session_tag;
++}
++
++void DenoiserGPU::clear_metalfx_scene_context()
++{
++  metalfx_scene_ctx_ = MetalFXSceneContext{};
++}
++
++static bool populate_metalfx_camera_matrices(const BufferParams &buffer_params,
++                                             const int camera_type,
++                                             const float nearclip,
++                                             const float cliplength,
++                                             const Transform &cameratoworld,
++                                             const Transform &worldtocamera,
++                                             const ProjectionTransform &worldtoraster,
++                                             AlbedoMetalFXDenoiseParams &fx_params)
++{
++  const float clip_start = (std::isfinite(nearclip) && nearclip > 1e-6f) ? nearclip : 0.1f;
++  const float clip_end = (std::isfinite(cliplength) && cliplength > 1e-4f && cliplength < 1e9f) ?
++                             (clip_start + cliplength) :
++                             std::max(clip_start * 10000.0f, 10000.0f);
++  fx_params.clip_start = clip_start;
++  fx_params.clip_end = clip_end;
++
++  if (camera_type != CAMERA_PERSPECTIVE && camera_type != CAMERA_ORTHOGRAPHIC) {
++    fx_params.has_camera_matrices = false;
++    fx_params.has_cam_to_world_rot = false;
++    fx_params.is_orthographic = false;
++    return false;
++  }
++
++  if (buffer_params.width <= 0 || buffer_params.height <= 0) {
++    return false;
++  }
++
++  const bool is_ortho = (camera_type == CAMERA_ORTHOGRAPHIC);
++  fx_params.is_orthographic = is_ortho;
++
++  /* Cycles camera space uses +Z forward; MetalFX right-handed view space uses -Z forward.
++   * world_to_view = diag(1, 1, -1, 1) * worldtocamera (stored column-major). */
++  const Transform &w2c = worldtocamera;
++  fx_params.world_to_view[0] = w2c.x.x;
++  fx_params.world_to_view[1] = w2c.y.x;
++  fx_params.world_to_view[2] = -w2c.z.x;
++  fx_params.world_to_view[3] = 0.0f;
++
++  fx_params.world_to_view[4] = w2c.x.y;
++  fx_params.world_to_view[5] = w2c.y.y;
++  fx_params.world_to_view[6] = -w2c.z.y;
++  fx_params.world_to_view[7] = 0.0f;
++
++  fx_params.world_to_view[8] = w2c.x.z;
++  fx_params.world_to_view[9] = w2c.y.z;
++  fx_params.world_to_view[10] = -w2c.z.z;
++  fx_params.world_to_view[11] = 0.0f;
++
++  fx_params.world_to_view[12] = w2c.x.w;
++  fx_params.world_to_view[13] = w2c.y.w;
++  fx_params.world_to_view[14] = -w2c.z.w;
++  fx_params.world_to_view[15] = 1.0f;
++
++  /* Upper-3x3 of Cycles cameratoworld (column-major) rotates Cycles camera-space
++   * PASS_DENOISING_NORMAL (+Z forward) directly into world space. */
++  const Transform &c2w = cameratoworld;
++  fx_params.cycles_cam_to_world_rot[0] = c2w.x.x;
++  fx_params.cycles_cam_to_world_rot[1] = c2w.y.x;
++  fx_params.cycles_cam_to_world_rot[2] = c2w.z.x;
++
++  fx_params.cycles_cam_to_world_rot[3] = c2w.x.y;
++  fx_params.cycles_cam_to_world_rot[4] = c2w.y.y;
++  fx_params.cycles_cam_to_world_rot[5] = c2w.z.y;
++
++  fx_params.cycles_cam_to_world_rot[6] = c2w.x.z;
++  fx_params.cycles_cam_to_world_rot[7] = c2w.y.z;
++  fx_params.cycles_cam_to_world_rot[8] = c2w.z.z;
++  fx_params.has_cam_to_world_rot = true;
++
++  /* Compose view_to_clip in double precision from Cycles worldtoraster * cameratoworld * S_z
++   * followed by Cycles raster [in_full_x..in_full_x+W] x [in_full_y..in_full_y+H] -> Metal NDC
++   * [-1, 1] x [-1, 1]. This preserves exact FOV, aspect ratio, lens shift, and render border. */
++  const double W2R[4][4] = {
++      {worldtoraster.x.x, worldtoraster.x.y, worldtoraster.x.z, worldtoraster.x.w},
++      {worldtoraster.y.x, worldtoraster.y.y, worldtoraster.y.z, worldtoraster.y.w},
++      {worldtoraster.z.x, worldtoraster.z.y, worldtoraster.z.z, worldtoraster.z.w},
++      {worldtoraster.w.x, worldtoraster.w.y, worldtoraster.w.z, worldtoraster.w.w},
++  };
++  /* view_to_world = cameratoworld * diag(1, 1, -1, 1). */
++  const double V2W[4][4] = {
++      {c2w.x.x, c2w.x.y, -c2w.x.z, c2w.x.w},
++      {c2w.y.x, c2w.y.y, -c2w.y.z, c2w.y.w},
++      {c2w.z.x, c2w.z.y, -c2w.z.z, c2w.z.w},
++      {0.0, 0.0, 0.0, 1.0},
++  };
++
++  double V2R[4][4] = {};
++  for (int r = 0; r < 4; ++r) {
++    for (int c = 0; c < 4; ++c) {
++      double acc = 0.0;
++      for (int k = 0; k < 4; ++k) {
++        acc += W2R[r][k] * V2W[k][c];
++      }
++      V2R[r][c] = acc;
++    }
++  }
++
++  const double w = double(buffer_params.width);
++  const double h = double(buffer_params.height);
++  const double sx = 2.0 / w;
++  const double tx = -1.0 - 2.0 * double(buffer_params.full_x) / w;
++  const double sy = 2.0 / h;
++  const double ty = -1.0 - 2.0 * double(buffer_params.full_y) / h;
++
++  double V2C[4][4] = {};
++  for (int c = 0; c < 4; ++c) {
++    V2C[0][c] = sx * V2R[0][c] + tx * V2R[3][c];
++    V2C[1][c] = sy * V2R[1][c] + ty * V2R[3][c];
++  }
++
++  const double n = double(clip_start);
++  const double f = double(clip_end);
++  if (!is_ortho) {
++    if (fx_params.depth_reversed) {
++      V2C[2][2] = n / (f - n);
++      V2C[2][3] = (f * n) / (f - n);
++    }
++    else {
++      V2C[2][2] = -f / (f - n);
++      V2C[2][3] = -(f * n) / (f - n);
++    }
++    V2C[3][2] = -1.0;
++  }
++  else {
++    if (fx_params.depth_reversed) {
++      V2C[2][2] = 1.0 / (f - n);
++      V2C[2][3] = f / (f - n);
++    }
++    else {
++      V2C[2][2] = -1.0 / (f - n);
++      V2C[2][3] = -n / (f - n);
++    }
++    V2C[3][3] = 1.0;
++  }
++
++  for (int c = 0; c < 4; ++c) {
++    for (int r = 0; r < 4; ++r) {
++      const float val = static_cast<float>(V2C[r][c]);
++      if (!std::isfinite(val)) {
++        fx_params.has_camera_matrices = false;
++        fx_params.has_cam_to_world_rot = false;
++        return false;
++      }
++      fx_params.view_to_clip[c * 4 + r] = val;
++    }
++  }
++
++  for (int i = 0; i < 16; ++i) {
++    if (!std::isfinite(fx_params.world_to_view[i])) {
++      fx_params.has_camera_matrices = false;
++      fx_params.has_cam_to_world_rot = false;
++      return false;
++    }
++  }
++
++  if (std::fabs(fx_params.view_to_clip[0]) <= 1e-7f ||
++      std::fabs(fx_params.view_to_clip[5]) <= 1e-7f)
++  {
++    fx_params.has_camera_matrices = false;
++    fx_params.has_cam_to_world_rot = false;
++    return false;
++  }
++
++  fx_params.has_camera_matrices = true;
++  return true;
++}
++
+ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+                                          const BufferParams &denoised_buffer_params,
+                                          RenderBuffers *render_buffers,
+@@ -185,17 +385,50 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+   const int pass_roughness = buffer_params.get_pass_offset(PASS_DENOISING_ROUGHNESS);
+   int pass_depth = buffer_params.get_pass_offset(PASS_DENOISING_DEPTH);
+   bool depth_is_accumulated = true;
++  bool depth_is_ray_length = metalfx_scene_ctx_.valid &&
++                             metalfx_scene_ctx_.denoising_follow_reflections;
++  bool depth_subtracts_nearclip = true;
+   if (pass_depth == PASS_UNUSED) {
+     pass_depth = buffer_params.get_pass_offset(PASS_DEPTH);
+     depth_is_accumulated = false;
++    depth_is_ray_length = false;
++    depth_subtracts_nearclip = false;
+   }
++
++  /* Prefer Cycles' per-sample accumulated PASS_DENOISING_BACKWARD_MOTION.
++   * When falling back to raw PASS_MOTION, require PASS_MOTION_WEIGHT and divide safely;
++   * never treat raw PASS_MOTION as pre-normalized. */
+   int pass_motion = buffer_params.get_pass_offset(PASS_DENOISING_BACKWARD_MOTION);
++  int pass_motion_weight = PASS_UNUSED;
+   bool motion_is_accumulated = true;
+   if (pass_motion == PASS_UNUSED) {
+-    pass_motion = buffer_params.get_pass_offset(PASS_MOTION);
+-    motion_is_accumulated = false;
++    const int raw_motion = buffer_params.get_pass_offset(PASS_MOTION);
++    const int raw_motion_weight = buffer_params.get_pass_offset(PASS_MOTION_WEIGHT);
++    if (raw_motion != PASS_UNUSED && raw_motion_weight != PASS_UNUSED) {
++      pass_motion = raw_motion;
++      pass_motion_weight = raw_motion_weight;
++      motion_is_accumulated = false;
++    }
+   }
+ 
++  uint64_t base_session_tag = metalfx_scene_ctx_.scene_session_tag;
++  if (base_session_tag == 0) {
++    base_session_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
++  }
++  const uint64_t layer_hash = static_cast<uint64_t>(
++      std::hash<std::string>{}(std::string(buffer_params.layer)));
++  const uint64_t view_hash = static_cast<uint64_t>(
++      std::hash<std::string>{}(std::string(buffer_params.view)));
++  base_session_tag ^= (layer_hash * 0x9E3779B97F4A7C15ULL) ^
++                      (view_hash * 0xBF58476D1CE4E5B9ULL);
++
++  const bool temporal_requested = params_.temporally_stable ||
++                                  AlbedoMetalFXDenoiser::configured_temporal();
++  const bool explicit_reset = AlbedoMetalFXDenoiser::configured_reset_history();
++
++  const bool is_upscaled = (denoised_buffer_params.width != buffer_params.width) ||
++                           (denoised_buffer_params.height != buffer_params.height);
++
+   const PassType target_passes[] = {PASS_COMBINED, PASS_SHADOW_CATCHER_MATTE};
+   for (const PassType pass_type : target_passes) {
+     const DenoisePass pass(pass_type, buffer_params);
+@@ -239,21 +472,61 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+     fx_params.pass_denoising_roughness = pass_roughness;
+     fx_params.pass_denoising_depth = pass_depth;
+     fx_params.pass_motion = pass_motion;
++    fx_params.pass_motion_weight = pass_motion_weight;
+     fx_params.depth_is_accumulated = depth_is_accumulated;
+     fx_params.motion_is_accumulated = motion_is_accumulated;
++    fx_params.depth_is_ray_length = depth_is_ray_length;
++    fx_params.depth_subtracts_nearclip = depth_subtracts_nearclip;
+ 
+     const bool has_valid_jitter = std::isfinite(pixel_jitter.x) && std::isfinite(pixel_jitter.y) &&
+                                   std::fabs(pixel_jitter.x) <= 2.0f &&
+                                   std::fabs(pixel_jitter.y) <= 2.0f;
+     fx_params.jitter_x = has_valid_jitter ? pixel_jitter.x : 0.0f;
+     fx_params.jitter_y = has_valid_jitter ? pixel_jitter.y : 0.0f;
+-    fx_params.reset_history = !params_.temporally_stable || (pass_type != PASS_COMBINED);
++    fx_params.depth_reversed = false;
++    fx_params.reset_history = !temporal_requested || explicit_reset ||
++                              (pass_type != PASS_COMBINED);
++    fx_params.session_tag = base_session_tag ^
++                            (static_cast<uint64_t>(pass_type) * 0x94D049BB133111EBULL);
+     fx_params.mode = mode;
+ 
++    if (metalfx_scene_ctx_.valid) {
++      populate_metalfx_camera_matrices(buffer_params,
++                                       metalfx_scene_ctx_.camera_type,
++                                       metalfx_scene_ctx_.nearclip,
++                                       metalfx_scene_ctx_.cliplength,
++                                       metalfx_scene_ctx_.cameratoworld,
++                                       metalfx_scene_ctx_.worldtocamera,
++                                       metalfx_scene_ctx_.worldtoraster,
++                                       fx_params);
++    }
++
+     AlbedoMetalFXResult result;
+-    if (!metalfx_denoiser_->denoise(mtl_queue, mtl_buffer, fx_params, &result)) {
+-      LOG_WARNING << "Albedo MetalFX denoiser failed (" << result.error_message
+-                  << "), falling back to stock Cycles GPU denoiser.";
++    bool ok = metalfx_denoiser_->denoise(mtl_queue, mtl_buffer, fx_params, &result);
++    if (!ok && is_upscaled && fx_params.mode != AlbedoMetalFXMode::Spatial) {
++      LOG_WARNING << "Albedo MetalFX denoiser failed while upscaling (" << result.error_message
++                  << "), retrying with MetalFX Spatial scaler.";
++      AlbedoMetalFXDenoiseParams spatial_params = fx_params;
++      spatial_params.mode = AlbedoMetalFXMode::Spatial;
++      AlbedoMetalFXResult spatial_result;
++      ok = metalfx_denoiser_->denoise(mtl_queue, mtl_buffer, spatial_params, &spatial_result);
++      if (ok) {
++        result = std::move(spatial_result);
++      }
++      else {
++        result.error_message += "; spatial retry failed: " + spatial_result.error_message;
++      }
++    }
++    if (!ok) {
++      if (is_upscaled) {
++        LOG_WARNING << "Albedo MetalFX denoiser failed while upscaling (" << result.error_message
++                    << ") across all MetalFX modes; refusing 1:1 fallback on mismatched "
++                       "dimensions.";
++      }
++      else {
++        LOG_WARNING << "Albedo MetalFX denoiser failed (" << result.error_message
++                    << "), falling back to stock Cycles GPU denoiser.";
++      }
+       return false;
+     }
+ 
+@@ -261,6 +534,8 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+               << fx_params.in_width << "x" << fx_params.in_height << " -> "
+               << fx_params.out_width << "x" << fx_params.out_height << ", "
+               << (result.used_temporal_denoised ? "temporal-denoised" : "spatial-hdr")
++              << ", cam=" << fx_params.has_camera_matrices
++              << ", reset=" << fx_params.reset_history
+               << ", cache_hit=" << result.cache_hit << ") in " << result.gpu_time_ms << " ms.";
+   }
+ 
+diff --git a/intern/cycles/integrator/denoiser_gpu.h b/intern/cycles/integrator/denoiser_gpu.h
+index 88b22f77..3487272a 100644
+--- a/intern/cycles/integrator/denoiser_gpu.h
++++ b/intern/cycles/integrator/denoiser_gpu.h
+@@ -7,11 +7,15 @@
+ #include "integrator/denoiser.h"
+ 
+ #include "session/buffers.h"
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "util/projection.h"
++#endif
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+ #if defined(WITH_METAL) && defined(__APPLE__)
+ class AlbedoMetalFXDenoiser;
++struct KernelCamera;
+ #endif
+ 
+ /* Implementation of Denoiser which uses a device-specific denoising implementation, running on a
+@@ -29,6 +33,14 @@ class DenoiserGPU : public Denoiser {
+                       bool allow_inplace_modification,
+                       float2 pixel_jitter) override;
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  /* Provide live camera and film denoising options for in-process MetalFX reconstruction. */
++  void set_metalfx_scene_context(const KernelCamera &cam,
++                                 bool denoising_follow_reflections,
++                                 uint64_t scene_session_tag);
++  void clear_metalfx_scene_context();
++#endif
++
+  protected:
+   class DenoisePass;
+   class DenoiseContext;
+@@ -74,6 +86,18 @@ class DenoiserGPU : public Denoiser {
+   unique_ptr<DeviceQueue> denoiser_queue_;
+ 
+ #if defined(WITH_METAL) && defined(__APPLE__)
++  struct MetalFXSceneContext {
++    bool valid = false;
++    int camera_type = 0;
++    float nearclip = 0.1f;
++    float cliplength = 1000.0f;
++    Transform cameratoworld = transform_identity();
++    Transform worldtocamera = transform_identity();
++    ProjectionTransform worldtoraster = projection_identity();
++    bool denoising_follow_reflections = false;
++    uint64_t scene_session_tag = 0;
++  };
++
+   bool denoise_buffer_metalfx(const BufferParams &buffer_params,
+                               const BufferParams &denoised_buffer_params,
+                               RenderBuffers *render_buffers,
+@@ -81,6 +105,7 @@ class DenoiserGPU : public Denoiser {
+                               float2 pixel_jitter);
+ 
+   unique_ptr<AlbedoMetalFXDenoiser> metalfx_denoiser_;
++  MetalFXSceneContext metalfx_scene_ctx_;
+ #endif
+ 
+   class DenoisePass {
+diff --git a/intern/cycles/integrator/path_trace.cpp b/intern/cycles/integrator/path_trace.cpp
+index 0beaaced..e4ced742 100644
+--- a/intern/cycles/integrator/path_trace.cpp
++++ b/intern/cycles/integrator/path_trace.cpp
+@@ -7,6 +7,7 @@
+ #include "device/cpu/device.h"
+ #include "device/device.h"
+ 
++#include "integrator/denoiser_gpu.h"
+ #include "integrator/pass_accessor.h"
+ #include "integrator/path_trace_display.h"
+ #include "integrator/path_trace_tile.h"
+@@ -696,6 +697,24 @@ void PathTrace::denoise(const RenderWork &render_work)
+     buffer_to_denoise = path_trace_works_.front()->get_render_buffers();
+   }
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  if (DenoiserGPU *denoiser_gpu = dynamic_cast<DenoiserGPU *>(denoiser_.get())) {
++    if (device_scene_) {
++      const bool follow_reflections = (device_scene_->data.film.denoising_pass_options_flag &
++                                       DENOISING_PASS_FOLLOW_REFLECTIONS) != 0;
++      const uint64_t session_tag =
++          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) ^
++          (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_scene_)) *
++           0x9E3779B97F4A7C15ULL);
++      denoiser_gpu->set_metalfx_scene_context(
++          device_scene_->data.cam, follow_reflections, session_tag);
++    }
++    else {
++      denoiser_gpu->clear_metalfx_scene_context();
++    }
++  }
++#endif
++
+   if (denoiser_->denoise_buffer(render_state_.effective_big_tile_params,
+                                 render_state_.effective_denoised_big_tile_params,
+                                 buffer_to_denoise,
+@@ -1173,6 +1192,12 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
+      *    ensure proper denoiser is used. */
+     set_denoiser_params(denoise_params);
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++    if (DenoiserGPU *denoiser_gpu = dynamic_cast<DenoiserGPU *>(denoiser_.get())) {
++      denoiser_gpu->clear_metalfx_scene_context();
++    }
++#endif
++
+     /* Number of samples doesn't matter too much, since the samples count pass will be used. */
+     denoiser_->denoise_buffer(
+         full_frame_buffers.params, full_frame_buffers.params, &full_frame_buffers, 0, false);
+diff --git a/intern/cycles/integrator/path_trace_tile.cpp b/intern/cycles/integrator/path_trace_tile.cpp
+index 31b7c48b..c31b327f 100644
+--- a/intern/cycles/integrator/path_trace_tile.cpp
++++ b/intern/cycles/integrator/path_trace_tile.cpp
+@@ -11,6 +11,21 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++namespace {
++
++struct PathTraceStateAccess : PathTrace {
++  static constexpr auto render_state_member()
++  {
++    return &PathTraceStateAccess::render_state_;
++  }
++  static constexpr auto full_frame_state_member()
++  {
++    return &PathTraceStateAccess::full_frame_state_;
++  }
++};
++
++}  // namespace
++
+ PathTraceTile::PathTraceTile(PathTrace &path_trace)
+     : OutputDriver::Tile(path_trace.get_render_tile_offset(),
+                          path_trace.get_render_tile_size(),
+@@ -67,6 +82,22 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
+   pass_access_info.use_approximate_shadow_catcher_background =
+       pass_access_info.use_approximate_shadow_catcher && !buffer_params.use_transparent_background;
+ 
++  const auto &full_frame_state = path_trace_.*PathTraceStateAccess::full_frame_state_member();
++  const auto &render_state = path_trace_.*PathTraceStateAccess::render_state_member();
++  const bool is_upscaled = (full_frame_state.render_buffers == nullptr) &&
++                           (render_state.effective_denoised_big_tile_params.width !=
++                                render_state.effective_big_tile_params.width ||
++                            render_state.effective_denoised_big_tile_params.height !=
++                                render_state.effective_big_tile_params.height);
++  if (pass_access_info.mode == PassMode::DENOISED && !is_volume_guiding_pass(pass->type) &&
++      is_upscaled)
++  {
++    /* Avoid using sample count to filter pass after upscaling, since PASS_SAMPLE_COUNT is stored
++     * at the reduced render resolution. Matches PathTraceWork::get_display_pass_access_info(). */
++    pass_access_info.use_sample_count = false;
++    pass_access_info.use_approximate_shadow_catcher_background = false;
++  }
++
+   const PassAccessorCPU pass_accessor(pass_access_info, exposure, num_samples);
+   const PassAccessor::Destination destination(pixels, num_channels);
+ 
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index 859b5bcd..0d0d1a3b 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -5,6 +5,9 @@
+ #include <cstdlib>
+ 
+ #include "device/device.h"
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "device/metal/albedo_metalfx_denoiser.h"
++#endif
+ 
+ #include "scene/background.h"
+ #include "scene/bake.h"
+@@ -25,6 +28,10 @@
+ 
+ #include "util/hash.h"
+ #include "util/log.h"
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "util/map.h"
++#  include "util/thread.h"
++#endif
+ #include "util/task.h"
+ #include "util/time.h"
+ 
+@@ -53,6 +60,34 @@ static int albedo_restir_di_candidates_from_env()
+   return static_cast<int>(value);
+ }
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++struct AlbedoMetalFXPreflightState {
++  bool valid = false;
++  bool allow_upscale = false;
++};
++
++static thread_mutex g_metalfx_preflight_mutex;
++static map<const Integrator *, AlbedoMetalFXPreflightState> g_metalfx_preflight_state;
++
++static bool albedo_metalfx_device_supported(const Device *device)
++{
++  if (!device) {
++    return false;
++  }
++  if (device->info.type == DEVICE_METAL) {
++    return true;
++  }
++  if (device->info.type == DEVICE_MULTI) {
++    for (const DeviceInfo &sub : device->info.multi_devices) {
++      if (sub.type == DEVICE_METAL) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++#endif
++
+ /* Halton sequence generator using only integer numbers.
+  * See https://doi.org/10.1016/0010-4655(91)90064-R for details. */
+ static float halton(int &a, int &b, int base)
+@@ -224,7 +259,13 @@ NODE_DEFINE(Integrator)
+ 
+ Integrator::Integrator() : Node(get_node_type()) {}
+ 
+-Integrator::~Integrator() = default;
++Integrator::~Integrator()
++{
++#if defined(WITH_METAL) && defined(__APPLE__)
++  thread_scoped_lock lock(g_metalfx_preflight_mutex);
++  g_metalfx_preflight_state.erase(this);
++#endif
++}
+ 
+ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene)
+ {
+@@ -435,9 +476,53 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     dscene->sample_pattern_lut.copy_to_device();
+   }
+ 
+-  kintegrator->has_shadow_catcher = scene->has_shadow_catcher();
++  const bool has_shadow_catcher = scene->has_shadow_catcher();
++  kintegrator->has_shadow_catcher = has_shadow_catcher;
+   kintegrator->albedo_restir_candidates = albedo_restir_di_candidates_from_env();
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  const bool metalfx_enabled = use_denoise && denoise_use_gpu && denoiser_type != DENOISER_OPTIX &&
++                               albedo_metalfx_device_supported(device) &&
++                               AlbedoMetalFXDenoiser::is_enabled();
++  const bool allow_metalfx_upscale = metalfx_enabled && !has_shadow_catcher &&
++                                     AlbedoMetalFXDenoiser::is_upscaling_supported();
++  {
++    thread_scoped_lock lock(g_metalfx_preflight_mutex);
++    g_metalfx_preflight_state[this] = {true, allow_metalfx_upscale};
++  }
++
++  bool film_passes_changed = false;
++  if (allow_metalfx_upscale) {
++    const float upscale_val = AlbedoMetalFXDenoiser::configured_upscale_factor();
++    if (upscale_val > 1.0f && denoiser_upscale_factor <= 1.0f) {
++      denoiser_upscale_factor = upscale_val;
++      film_passes_changed = true;
++    }
++  }
++  else if (denoiser_upscale_factor > 1.0f && denoiser_type != DENOISER_OPTIX) {
++    if (has_shadow_catcher) {
++      LOG_INFO << "Disabling MetalFX upscaling because scene has shadow catcher objects.";
++    }
++    denoiser_upscale_factor = 1.0f;
++    film_passes_changed = true;
++  }
++
++  if (metalfx_enabled && !has_shadow_catcher && AlbedoMetalFXDenoiser::uses_guide_passes()) {
++    DenoiserPassMask required_passes = DENOISER_PASS_METALFX_GUIDE_MASK;
++    if (AlbedoMetalFXDenoiser::configured_motion_pass()) {
++      required_passes |= DENOISER_PASS_BACKWARD_MOTION;
++    }
++    if ((denoiser_passes & required_passes) != required_passes) {
++      denoiser_passes |= required_passes;
++      film_passes_changed = true;
++    }
++  }
++  if (film_passes_changed && scene && scene->film) {
++    scene->film->tag_modified();
++    scene->film->update_passes(scene);
++  }
++#endif
++
+   if (use_pixel_jitter) {
+     if (use_custom_pixel_jitter_sample) {
+       kintegrator->pixel_jitter = make_float2(custom_pixel_jitter_sample[0],
+@@ -521,8 +606,37 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
+ 
+   adaptive_sampling.use = use_adaptive_sampling;
+ 
++  float effective_upscale_factor = denoiser_upscale_factor;
++#if defined(WITH_METAL) && defined(__APPLE__)
++  bool preflight_valid = false;
++  bool preflight_allow_upscale = true;
++  {
++    thread_scoped_lock lock(g_metalfx_preflight_mutex);
++    const auto it = g_metalfx_preflight_state.find(this);
++    if (it != g_metalfx_preflight_state.end()) {
++      preflight_valid = it->second.valid;
++      preflight_allow_upscale = it->second.allow_upscale;
++    }
++  }
++
++  const bool metalfx_enabled = use_denoise && denoise_use_gpu && denoiser_type != DENOISER_OPTIX &&
++                               AlbedoMetalFXDenoiser::is_enabled();
++  const bool allow_metalfx_upscale = metalfx_enabled &&
++                                     AlbedoMetalFXDenoiser::is_upscaling_supported() &&
++                                     (!preflight_valid || preflight_allow_upscale);
++  if (allow_metalfx_upscale) {
++    const float upscale_val = AlbedoMetalFXDenoiser::configured_upscale_factor();
++    if (upscale_val > 1.0f && effective_upscale_factor <= 1.0f) {
++      effective_upscale_factor = upscale_val;
++    }
++  }
++  else if (effective_upscale_factor > 1.0f && denoiser_type != DENOISER_OPTIX) {
++    effective_upscale_factor = 1.0f;
++  }
++#endif
++
+   /* Disable sample count pass with upscaling. */
+-  if (use_denoise && denoiser_upscale_factor != 1.0f) {
++  if (use_denoise && effective_upscale_factor != 1.0f) {
+     adaptive_sampling.use = false;
+   }
+ 
+@@ -591,6 +705,52 @@ DenoiseParams Integrator::get_denoise_params() const
+   denoise_params.quality = denoiser_quality;
+   denoise_params.upscale_factor = denoiser_upscale_factor;
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  bool preflight_valid = false;
++  bool preflight_allow_upscale = true;
++  {
++    thread_scoped_lock lock(g_metalfx_preflight_mutex);
++    const auto it = g_metalfx_preflight_state.find(this);
++    if (it != g_metalfx_preflight_state.end()) {
++      preflight_valid = it->second.valid;
++      preflight_allow_upscale = it->second.allow_upscale;
++    }
++  }
++
++  const bool metalfx_enabled = denoise_params.use && denoise_params.use_gpu &&
++                               denoise_params.type != DENOISER_OPTIX &&
++                               AlbedoMetalFXDenoiser::is_enabled();
++  const bool allow_metalfx_upscale = metalfx_enabled &&
++                                     AlbedoMetalFXDenoiser::is_upscaling_supported() &&
++                                     (!preflight_valid || preflight_allow_upscale);
++
++  if (metalfx_enabled) {
++    if (AlbedoMetalFXDenoiser::uses_guide_passes()) {
++      denoise_params.passes |= DENOISER_PASS_METALFX_GUIDE_MASK;
++      if (AlbedoMetalFXDenoiser::configured_motion_pass()) {
++        denoise_params.passes |= DENOISER_PASS_BACKWARD_MOTION;
++      }
++    }
++
++    if (allow_metalfx_upscale) {
++      const float upscale_val = AlbedoMetalFXDenoiser::configured_upscale_factor();
++      if (upscale_val > 1.0f && denoise_params.upscale_factor <= 1.0f) {
++        denoise_params.upscale_factor = upscale_val;
++      }
++    }
++    else if (denoise_params.upscale_factor > 1.0f) {
++      denoise_params.upscale_factor = 1.0f;
++    }
++
++    if (AlbedoMetalFXDenoiser::configured_temporal()) {
++      denoise_params.temporally_stable = true;
++    }
++  }
++  else if (denoise_params.upscale_factor > 1.0f && denoise_params.type != DENOISER_OPTIX) {
++    denoise_params.upscale_factor = 1.0f;
++  }
++#endif
++
+   return denoise_params;
+ }
+ 

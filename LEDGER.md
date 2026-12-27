@@ -78,7 +78,7 @@ Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU ana
 - **Full Roofline Suite (`tests/test_m4_roofline.py --tiger panthera_tigris.blend --res 1920x1440`, `ok = true`):**
   - **489,531-Hair Tiger `1920×1440` (2K, `AgX - Punchy`, `exposure = -0.22`):**
     - Stock 64-spp Cycles MetalRT + OIDN: `20.97 s`.
-    - `render.turbo` (`fast_agx` + 33³ OCIO 3D LUT, `16 spp`, `0.5×`): **`1.91 s` (`11.00×` speedup)**, **`28.40 dB`** PSNR (`MAE = 0.01584` vs `blender_exact` `28.38 dB` / `0.01587` — exact OCIO parity!).
+    - `render.turbo` (`fast_agx` + 33³ OCIO 3D LUT, `mode="denoised"`, `8 spp`, `0.5×`, `jitter_frames=1`, PNG fidelity vs stock 64-spp PNG): **`1.91 s` (`11.00×` speedup)**, **`28.40 dB`** PSNR (`MAE = 0.01584` vs `blender_exact` `28.38 dB` / `0.01587` — exact OCIO parity!). *(Sample metadata corrected from `16 spp` to match `tests/test_m4_roofline.py:134–145`, which requests `samples=8`, `jitter_frames=1`.)*
     - `render.sequence` (8-frame `45°` temporal MetalFX orbit, `16 → 4 spp`, GPU analytical motion + 33³ OCIO LUT): **`14.80 s` total** (`1,497.9 ms` steady = **`14.0×` steady**, `1,850.4 ms` avg = **`11.33×` full-sequence**; CLI 4-frame orbit steady min **`1.02 s` / `0.86 s` = `20×–24×`**).
     - `render.lookdev` (6-angle `1920×1440` EEVEE-Next Metal burst): **`836.4 ms/frame`** (`5.02 s` total = **`25.05×`** speedup).
   - **Studio Roofline (`640×480` & `1280×960`):**
@@ -117,6 +117,7 @@ Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU ana
 - **Adversarial Review & Hardening (M5):** All 8 P1 findings from read-only adversarial audit fixed and verified live on M3 (float32 cancellation guard for weak lights, NRC coherent staging/publish in `integrator_reset`, NRC lightgroup+PRB bypass, deferred post-unlink hair-LOD eviction, `blake2b` curve topology/attribute cache invalidation, shared `Curves` datablock per-object material overrides, unscaled raw `PASS_DEPTH`/`PASS_MOTION` in `0019`, and `IMAGE_ALPHA_IGNORE` fallback in `0021`).
 
 ## Compiled 23-Patch Apple Silicon `Blender.app` Head-to-Head A/B Results (Apple M3, 8 GB RAM)
+- **Measurement Hygiene & Version Attribution Note:** The A/B comparisons below measure stock **Blender 5.2.1 LTS** against compiled patched **Blender 5.2.6 LTS** (`blender-v5.2-release` @ `7ff2de0b` + patches `0001`–`0023`). Isolating patch-only deltas from upstream `5.2.1 → 5.2.6` changes requires an unpatched baseline compiled from the identical `7ff2de0b` source; raw vs denoised tiger comparisons must likewise match synchronization, PSO specialization, sampling, and uninstrumented (`CYCLES_METAL_PROFILING` unset) state.
 - **Full Native Build (`Blender 5.2.6 LTS` @ `7ff2de0b` + all 23 patches `0001`–`0023`):**
   - Built locally via Ninja + `WITH_UNITY_BUILD=ON` + `WITH_CYCLES_DEVICE_METAL=ON` + `WITH_METAL_BACKEND=ON` + `WITH_ALBEDO_PRB=ON` + weak-linked `MetalFX.framework` (`175 MB` ARM64 Mach-O, `7,967` targets compiled cleanly with `37 GiB` disk remaining).
 - **Live-Silicon Verification Fixes Caught & Resolved:**
@@ -141,6 +142,36 @@ Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU ana
   - `CYCLES_ALBEDO_RESTIR_DI=8` on 32-light 100×-contrast scene (`16 spp` vs `512 spp` ref): MSE `0.335869 → 0.058676` (**`5.72×`** real Apple M3 GPU variance reduction, `1.76%` mean sampling diff).
   - `WITH_ALBEDO_PRB=ON` live Metal render emitted exact `ALBEDOGR` gradients (`dBaseRGB=(-0.12510, -0.06248, +0.00014)`, `dRough=+0.01840`, `dEnergy=+0.000178`) matching exact target direction (`(0.3,0.5,0.7) → (0.8,0.5,0.2)`).
 
+## Wave 5 — Speed-of-Light Finishing Wave (28 Patches `0001`–`0028` + Fair Arbiter + End-to-End Wiring)
+All numbers below were measured live on the same 8 GB Apple M3 MacBook (`Blender 5.2.6 LTS` @ `7ff2de0b` + `0001`–`0028` installed at `~/Applications/Albedo-Blender.app`) with matched controls (`use_persistent_data=True`, `use_adaptive_sampling=False`, uninstrumented wall time separated from `CYCLES_METAL_PROFILING=1`):
+
+- **Native Half-Res `0.5× → 1.0×` In-Process Cycles `0024` MetalFX (`panthera_tigris.blend`, 489,531 hairs):**
+  - Eliminated in-place `render_buffer` alpha data race via dedicated write-only `trans_tex` (`alpha_max_diff = 0.0`, `nan_count = 0`), wired double-precision camera matrices + world-space normal rotation + `PASS_MOTION_WEIGHT` normalization + sky NDC depth contract + analytical orbit camera motion.
+  - **2K (`1920×1440`) 489k Tiger (Stock `64 spp` OIDN = `37.65 s` warm / `101.81 s` steady under 8 GB swap, `1,464.6 MB` RSS):**
+    - Native `0.5× → 1.0×` `16 spp` (`CYCLES_ALBEDO_METALFX=1 CYCLES_ALBEDO_METALFX_UPSCALE=2.0`): **`1.368 s` steady** (`2.77 s` warm, **`928.4 MB` RSS — `536 MB` less RAM than Stock**; **`27.5×` vs Stock warm / `74.4×` vs Stock steady**; `30.60 dB` display PSNR / `27.87 dB` eye crop, `+1.02 dB` full-frame & `+3.25 dB` eye-crop over M4 external half-res!).
+    - Full end-to-end `albedo turbo --res 1920x1440 --samples 16 --inprocess-metalfx true --upscale-factor 2.0 --shm-direct true` (CLI → Arbiter → Worker → GPU MetalFX → `0016` SHM → PNG on disk): **`1.819 s`** (`20.7×–56.0×` end-to-end!).
+    - Native `0.5× → 1.0×` `64 spp`: **`4.795 s` steady** (`5.57 s` warm, **`930.8 MB` RSS**; **`7.85×` vs Stock warm / `21.2×` vs Stock steady**; `32.13 dB` display PSNR / `29.01 dB` eye crop).
+    - Native `1:1` `64 spp` with all 6 G-buffers + camera matrices: **`14.35 s` steady** (`34.98 dB` display PSNR, `+0.49 dB` over M5 `34.49 dB`).
+  - **`960×720` 489k Tiger (Stock `64 spp` OIDN = `4,068.5 ms` steady, `1,283.5 MB` RSS):**
+    - Native `0.5× → 1.0×` `16 spp`: **`537.6 ms` steady** (`873.0 MB` RSS, **`7.57×`**); **4-frame Temporal Camera Orbit (`CYCLES_ALBEDO_METALFX_TEMPORAL=1`)**: **`427.1 ms` steady (`2.34 FPS`, `9.53×`)**.
+    - Native `0.5× → 1.0×` `64 spp`: **`1,404.9 ms` steady** (`2.90×`, `31.99 dB` display PSNR); Native `1:1` `64 spp`: **`3,822.8 ms` steady** (`36.37 dB` display PSNR / `33.87 dB` eye crop).
+- **Raw `E0/E1` Hair Kernels + Fused Unoccluded `INTERSECT_SHADOW` (`0025`):**
+  - Live `CYCLES_METAL_PROFILING=1` verified **`integrator_shade_shadow = 0`**, **`integrator_compact_shadow_states = 0`**, **`integrator_compact_shadow_paths_array = 0`** — all 3 shadow kernels completely eliminated from the wavefront pipeline on opaque scenes!
+  - Matched `960×720` `16 spp` raw 489k tiger (`persistent=True`, zero opt-in flags): **`864.6–866.7 ms` steady / `1,648.6 ms` warm** vs Stock `5.2.1` `981.3–1,057.9 ms` steady / `2,154.4 ms` warm (**`1.18×` steady / `1.31×` warm**; exact energy parity `0.30044` vs `0.30035`, `0.029%` diff; `0016` `shm_ok=True`).
+  - Synced-PSO `bench-ab-blender.py --strict` (`640×480`, 320 shaders + 32k Chiang hairs, `32 spp`): **`1.065×`** warm render, **`1.059×`** hair re-render, **`1.069×`** cold boot, **`6.92×`** `foreach_get()` (`0 B` vs `50.5 MiB` CoW saved), **`55.12–55.15 dB`** PSNR (`MAE 0.00046`, all 6 frames PASS).
+  - Upgraded `0020` ReSTIR DI (winner BSDF dedup + 1-light guard): `1-light` guard verified `0.000015` max diff; 32-light `M=8` cost only `1.35×` (`190.6 ms` vs `141.2 ms`) at `0.03%` mean parity.
+  - Rebuilt `0022` NRC (`4 MiB` fp16 tangent-hashed table, low-spp auto-off `<= 16 spp`): recovers `-203 ms` low-spp regression; remains strictly opt-in (`CYCLES_ALBEDO_NRC=1`, off by default) since dense fur still pays post-SVM lookup cost.
+- **Unified 8 GB RAM (`0026`), EEVEE Metal GPU (`0027`), & Fingerprinted Auto-ASTC (`0028`):**
+  - Extended `0014` NoCopy to all 44 `MEM_GLOBAL` scene arrays + page-roundup, eliminated 3 giant CPU `std::vector` copies in `build_BLAS_hair`, capped `<= 10 GiB` Macs at `2,097,152` path states (dropping 2K tiger RSS from `1,465 MB → 928 MB`).
+  - Bounded `0023` PRB replay to `<= 128 MiB` sample chunks (eliminating `3.96–11.87 GiB` 2K64 OOM!), added atomic `.meta.json` shader/light/image sidecar, and enabled persistent-worker on-demand PRB PSO toggling (`normal_before = 899.9 ms` → `PRB chunked = 486.2 ms` steady → `normal_after = 126.3 ms` in the same process, **`8.2×` faster** than M5 `4.0 s`!).
+  - Zero-subprocess macOS ImageIO `ctypes` ASTC 4×4 → KTX2 v2 sidecar generator (`scene.compress astc_sidecars=True`) + FIPS 180-4 SHA-256 sidecar verification in `albedo_ktx2_loader.cpp` (`8/8` fingerprint tests, verified live on M3 `MTLPixelFormatASTC_4x4_LDR`, `4.0×` vs RGBA8).
+  - `solve.differentiable` `GPUOffScreen` EEVEE SPSA: **`4.91×` live speedup** (`353.8 ms` vs `1,738.6 ms` at identical `34.25 dB` PSNR).
+- **Fair Multi-Agent Rust Arbiter + Worker Caches (`69/69` Rust tests, `0` clippy `-D warnings`):**
+  - Idle daemon + worker RAM: **`105.7 MiB`** (`1.29%` of 8 GB); live child helper footprint tracking (`proc_listchildpids`, `helper_ram_mb = 126.6 MB`); fair round-robin per-session scheduler with `queue_wait_p95_ms = 0.30 ms`, same-session lookdev coalescing, and interruptible `render.sequence` checkpoints.
+  - Arbiter revision-checked read-only cache: `scene.skeleton` served directly in **`3.76 ms` CLI / `<0.1 ms` server** (`read_cache_hits = 1`).
+  - Lookdev revision fast-path + zero-copy `memoryview` digest: 489k-hair lookup dropped to **`0.026–0.053 ms` (26–53 µs!)** with honest timing.
+  - Inverse-light linear transport basis cache (`<= 192 MiB` LRU): 489k tiger `solve-light` dropped from **`4,344.9 ms` → `48.25 ms` (`90.0×` faster iterative relighting, `basis_render_ms = 0.0 ms`, `solve_ms = 25.2 ms`)**!
+
 ## Next Steps
-1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`) to `projects.blender.org`.
-2. Wire `ALBEDO_BLENDER` to the compiled 23-patch `Blender.app` for zero-config default use across all MCP agents.
+1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`) to `projects.blender.org`.
+2. Build optional unpatched `7ff2de0b` control binary when preparing public benchmark publication for exact same-revision patch attribution.

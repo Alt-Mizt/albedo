@@ -447,6 +447,26 @@ impl SolveDiffMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SolveDiffBackend {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "prb")]
+    Prb,
+    #[value(name = "spsa")]
+    Spsa,
+}
+
+impl SolveDiffBackend {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Prb => "prb",
+            Self::Spsa => "spsa",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HairLod {
     #[value(name = "auto")]
     Auto,
@@ -495,6 +515,18 @@ pub struct RenderArgs {
     /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
     #[arg(long)]
     pub shm_out: bool,
+
+    /// Native Cycles MetalFX internal upscale factor (e.g. `2.0` for half-res tracing).
+    #[arg(long)]
+    pub upscale_factor: Option<f32>,
+
+    /// Enable in-process Cycles MetalFX denoising/upscaling directly on GPU render buffers.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub inprocess_metalfx: Option<bool>,
+
+    /// Export Cycles Combined output directly via `ALBEDO01` shared memory without EXR disk I/O.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub shm_direct: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -547,6 +579,18 @@ pub struct RenderTurboArgs {
     /// Also emit a zero-copy `ALBEDO01` binary shared-memory frame alongside the output file.
     #[arg(long)]
     pub shm_out: bool,
+
+    /// Native Cycles MetalFX internal upscale factor (e.g. `2.0`).
+    #[arg(long)]
+    pub upscale_factor: Option<f32>,
+
+    /// Enable in-process Cycles MetalFX denoising/upscaling directly on GPU render buffers.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub inprocess_metalfx: Option<bool>,
+
+    /// Transfer Cycles Combined output directly via `ALBEDO01` shared memory without EXR disk I/O.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub shm_direct: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -604,6 +648,10 @@ pub struct RenderSequenceArgs {
     /// Also emit zero-copy `ALBEDO01` binary shared-memory frames alongside image files.
     #[arg(long)]
     pub shm_out: bool,
+
+    /// Optional frame chunk size for interruptible multi-agent sequence scheduling (`0` disables chunking).
+    #[arg(long)]
+    pub checkpoint_frames: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -694,6 +742,12 @@ pub enum MemoryCommand {
         /// Optional Cycles curve/hair primitive shape override (`RIBBONS` or `THICK`).
         #[arg(long, value_enum)]
         curve_shape: Option<CurveShape>,
+        /// Generate GPU-compressed KTX2 ASTC sidecar textures for eligible LDR color maps.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        astc_sidecars: Option<bool>,
+        /// ASTC block size for KTX2 sidecar generation (default `4x4`).
+        #[arg(long)]
+        astc_block_size: Option<String>,
     },
 }
 
@@ -736,6 +790,14 @@ pub struct SolveDiffArgs {
     /// Optional deterministic RNG seed for gradient estimation.
     #[arg(long)]
     pub seed: Option<u64>,
+
+    /// Gradient estimation backend (`auto`, `prb`, or `spsa`).
+    #[arg(long, value_enum)]
+    pub backend: Option<SolveDiffBackend>,
+
+    /// Maximum unified memory budget in MiB for bounded wavefront PRB sample chunks.
+    #[arg(long)]
+    pub prb_max_mem_mb: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -1517,6 +1579,8 @@ mod tests {
                         no_dedup_meshes,
                         no_purge_orphans,
                         curve_shape,
+                        astc_sidecars,
+                        astc_block_size,
                     },
             }) => {
                 assert_eq!(session, "heavy");
@@ -1525,6 +1589,8 @@ mod tests {
                 assert!(no_dedup_meshes);
                 assert!(no_purge_orphans);
                 assert_eq!(curve_shape, Some(CurveShape::Ribbons));
+                assert!(astc_sidecars.is_none());
+                assert!(astc_block_size.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1759,5 +1825,109 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_wave5_proto_extension_flags() {
+        let render = Cli::try_parse_from([
+            "albedo",
+            "render",
+            "--out",
+            "tiger.png",
+            "--upscale-factor",
+            "2.0",
+            "--inprocess-metalfx",
+            "--shm-direct",
+        ])
+        .expect("parse wave5 render flags");
+        match render.command {
+            Commands::Render(args) => {
+                assert_eq!(args.upscale_factor, Some(2.0));
+                assert_eq!(args.inprocess_metalfx, Some(true));
+                assert_eq!(args.shm_direct, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let turbo = Cli::try_parse_from([
+            "albedo",
+            "turbo",
+            "--out",
+            "turbo.png",
+            "--upscale-factor",
+            "2.0",
+            "--inprocess-metalfx=false",
+            "--shm-direct=true",
+        ])
+        .expect("parse wave5 turbo flags");
+        match turbo.command {
+            Commands::Turbo(args) => {
+                assert_eq!(args.upscale_factor, Some(2.0));
+                assert_eq!(args.inprocess_metalfx, Some(false));
+                assert_eq!(args.shm_direct, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let seq = Cli::try_parse_from([
+            "albedo",
+            "sequence",
+            "--out-dir",
+            "/tmp/seq",
+            "--checkpoint-frames",
+            "2",
+        ])
+        .expect("parse wave5 sequence checkpoint-frames");
+        match seq.command {
+            Commands::Sequence(args) => {
+                assert_eq!(args.checkpoint_frames, Some(2));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let comp = Cli::try_parse_from([
+            "albedo",
+            "memory",
+            "compress",
+            "--astc-sidecars",
+            "--astc-block-size",
+            "4x4",
+        ])
+        .expect("parse wave5 compress astc flags");
+        match comp.command {
+            Commands::Memory(MemoryArgs {
+                action:
+                    MemoryCommand::Compress {
+                        astc_sidecars,
+                        astc_block_size,
+                        ..
+                    },
+            }) => {
+                assert_eq!(astc_sidecars, Some(true));
+                assert_eq!(astc_block_size.as_deref(), Some("4x4"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sdiff = Cli::try_parse_from([
+            "albedo",
+            "solve-diff",
+            "--target-image",
+            "ref.png",
+            "--params-json",
+            "[]",
+            "--backend",
+            "prb",
+            "--prb-max-mem-mb",
+            "256",
+        ])
+        .expect("parse wave5 solve-diff prb flags");
+        match sdiff.command {
+            Commands::SolveDiff(args) => {
+                assert_eq!(args.backend, Some(SolveDiffBackend::Prb));
+                assert_eq!(args.prb_max_mem_mb, Some(256));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import secrets
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +24,7 @@ try:
 except Exception:
     _OIIO = None
 
-from .shm import get_shm_dir, read_shm_frame, write_shm_frame
+from .shm import DTYPE_F32, HEADER_FMT, HEADER_SIZE, SHM_MAGIC, get_shm_dir, read_shm_frame, write_shm_frame
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
@@ -35,9 +38,229 @@ _METALFX_RUNTIME_CAPS: dict[tuple[str, int, int], dict[str, bool]] = {}
 _SESSION_TEMPORAL_STATE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
 
 _VALID_MODES = frozenset({"auto", "denoised", "spatial"})
+_VALID_BACKENDS = frozenset({"auto", "external_metalfx", "inprocess_metalfx", "external", "inprocess"})
 _VALID_COLOR_PIPELINES = frozenset({"blender_exact", "fast_agx"})
 _FAST_AGX_EXTS = frozenset({".png", ".jpg", ".jpeg"})
 _SKY_DEPTH_THRESHOLD = 1e9
+_MIN_EXTERNAL_SCALE = 0.35
+_NATIVE_METALFX_MAX_UPSCALE = 2.0
+_TRUTHY_ENV = frozenset({"1", "true", "on", "yes", "auto", "denoised", "spatial"})
+_FALSY_ENV = frozenset({"0", "false", "off", "no", "none"})
+
+
+@contextlib.contextmanager
+def _scoped_env(updates: dict[str, str | None]):
+    """Temporarily set or unset environment variables and restore them atomically."""
+    prev: dict[str, str | None] = {}
+    for key, val in updates.items():
+        prev[key] = os.environ.get(key)
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(val)
+    try:
+        yield
+    finally:
+        for key, old_val in prev.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
+
+
+def _validate_albedo01_shm(
+    path: str,
+    expected_w: int,
+    expected_h: int,
+    expected_channels: int = 4,
+) -> dict[str, Any] | None:
+    """Validate an ALBEDO01 float32 SHM file header, size, and dimensions."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        file_size = int(os.stat(path).st_size)
+        if file_size < HEADER_SIZE:
+            return None
+        with open(path, "rb") as fh:
+            hdr = fh.read(HEADER_SIZE)
+        if len(hdr) != HEADER_SIZE:
+            return None
+        magic, width, height, channels, dtype_code, byte_len = struct.unpack(HEADER_FMT, hdr)
+        if magic != SHM_MAGIC or dtype_code != DTYPE_F32:
+            return None
+        if (
+            int(width) != int(expected_w)
+            or int(height) != int(expected_h)
+            or int(channels) != int(expected_channels)
+        ):
+            return None
+        expected_len = int(width) * int(height) * int(channels) * 4
+        if int(byte_len) != expected_len or file_size != HEADER_SIZE + expected_len:
+            return None
+        return {
+            "shm_path": os.path.abspath(path),
+            "shm_bytes": file_size,
+            "width": int(width),
+            "height": int(height),
+            "channels": int(channels),
+            "dtype": "f32",
+            "byte_len": int(byte_len),
+        }
+    except OSError:
+        return None
+
+
+def _try_save_render_result(scene: bpy.types.Scene, target_path: str) -> bool:
+    """Save Blender's in-memory 'Render Result' image to disk without re-rendering."""
+    rr = bpy.data.images.get("Render Result")
+    if rr is None:
+        return False
+    prev_sig = _file_stat_sig(target_path)
+    try:
+        rr.save_render(target_path, scene=scene)
+    except Exception:
+        return False
+    return _was_file_written(target_path, prev_sig)
+
+
+def _render_combined_direct_shm(
+    scene: bpy.types.Scene,
+    expected_w: int,
+    expected_h: int,
+    shm_prefix: str,
+    fallback_exr_path: str,
+    extra_env: dict[str, str | None] | None = None,
+) -> tuple[str, int, float, float, bool]:
+    """Render Cycles Combined pass directly via 0016 SHM, falling back to EXR only if unwritten.
+
+    Returns (shm_path, shm_bytes, cycles_ms, extract_ms, shm_direct_used).
+    """
+    direct_shm_path = _allocate_shm_output_path(shm_prefix)
+    owned_shm_paths: list[str] = [direct_shm_path]
+    transferred_shm: str | None = None
+    env_updates: dict[str, str | None] = {"CYCLES_ALBEDO_SHM_OUT": direct_shm_path}
+    if extra_env:
+        env_updates.update(extra_env)
+
+    try:
+        t_c0 = time.perf_counter()
+        with _scoped_env(env_updates):
+            bpy.ops.render.render(write_still=False, scene=scene.name)
+        cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+
+        t_g0 = time.perf_counter()
+        meta = _validate_albedo01_shm(direct_shm_path, expected_w=expected_w, expected_h=expected_h)
+        if meta is not None:
+            extract_ms = (time.perf_counter() - t_g0) * 1000.0
+            transferred_shm = os.path.abspath(meta["shm_path"])
+            return meta["shm_path"], int(meta["shm_bytes"]), cycles_ms, extract_ms, True
+
+        # Fallback for stock Blender or tiled renders where patch 0016 did not publish SHM.
+        try:
+            if os.path.exists(direct_shm_path):
+                os.unlink(direct_shm_path)
+        except OSError:
+            pass
+
+        scene.render.filepath = fallback_exr_path
+        _set_image_settings(
+            scene,
+            file_format="OPEN_EXR",
+            color_depth="32",
+            color_mode="RGBA",
+            media_type="IMAGE",
+            exr_codec="NONE",
+        )
+        if not _try_save_render_result(scene, fallback_exr_path):
+            t_c1 = time.perf_counter()
+            bpy.ops.render.render(write_still=True, scene=scene.name)
+            cycles_ms += (time.perf_counter() - t_c1) * 1000.0
+
+        try:
+            low_rgba = _load_exr_rgba_f32_fast(fallback_exr_path)
+        finally:
+            try:
+                if os.path.exists(fallback_exr_path):
+                    os.unlink(fallback_exr_path)
+            except OSError:
+                pass
+        shm_info = write_shm_frame(low_rgba, prefix=shm_prefix)
+        out_path = str(shm_info["shm_path"])
+        owned_shm_paths.append(out_path)
+        extract_ms = (time.perf_counter() - t_g0) * 1000.0
+        transferred_shm = os.path.abspath(out_path)
+        return out_path, int(shm_info["shm_bytes"]), cycles_ms, extract_ms, False
+    finally:
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
+            try:
+                if p and os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+
+
+def _detect_inprocess_metalfx_auto() -> bool:
+    """Return True when environment signals patched Blender 0019 in-process MetalFX should run."""
+    if sys.platform != "darwin":
+        return False
+    inproc_env = os.environ.get("ALBEDO_INPROCESS_METALFX", "").strip().lower()
+    if inproc_env in _FALSY_ENV:
+        return False
+    if inproc_env in _TRUTHY_ENV:
+        return True
+    mfx_env = os.environ.get("CYCLES_ALBEDO_METALFX", "").strip().lower()
+    if mfx_env in _TRUTHY_ENV:
+        return True
+    upscale_env = os.environ.get("CYCLES_ALBEDO_METALFX_UPSCALE", "").strip()
+    if upscale_env:
+        try:
+            if float(upscale_env) > 1.0:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _resolve_turbo_backend(
+    backend: str,
+    inprocess_metalfx: bool | None,
+    mode_req: str,
+    jitter_frames: int | None,
+    session_history: bool,
+) -> str:
+    """Resolve requested backend ('auto', 'external_metalfx', 'inprocess_metalfx')."""
+    norm = str(backend or "auto").strip().lower()
+    if norm not in _VALID_BACKENDS:
+        raise ValueError(
+            f"Unsupported render.turbo backend '{backend}' "
+            "(expected 'auto', 'external_metalfx', or 'inprocess_metalfx')"
+        )
+    if norm == "external":
+        norm = "external_metalfx"
+    elif norm == "inprocess":
+        norm = "inprocess_metalfx"
+
+    if inprocess_metalfx is False or norm == "external_metalfx":
+        return "external_metalfx"
+    if inprocess_metalfx is True or norm == "inprocess_metalfx":
+        return "inprocess_metalfx" if sys.platform == "darwin" else "external_metalfx"
+
+    # backend == "auto" and inprocess_metalfx is None:
+    # Enable native 0019 fast-path automatically when patched Blender advertises 0019 support
+    # and the request is single-frame (multi-frame jitter batches remain on external helper).
+    if (
+        _detect_inprocess_metalfx_auto()
+        and mode_req in ("auto", "denoised", "spatial")
+        and (jitter_frames is None or int(jitter_frames) <= 1)
+    ):
+        if not session_history:
+            return "inprocess_metalfx"
+        temp_env = os.environ.get("CYCLES_ALBEDO_METALFX_TEMPORAL", "").strip().lower()
+        if temp_env in _TRUTHY_ENV:
+            return "inprocess_metalfx"
+    return "external_metalfx"
 
 
 class _MetalFXServerClient:
@@ -476,7 +699,7 @@ def _resolve_color_pipeline(color_pipeline: str) -> str:
 
 
 def _compute_internal_res(out_w: int, out_h: int, scale: float) -> tuple[int, int]:
-    clamped_scale = max(0.35, min(1.0, float(scale)))
+    clamped_scale = max(_MIN_EXTERNAL_SCALE, min(1.0, float(scale)))
     in_w = min(out_w, max(64, (int(round(out_w * clamped_scale)) // 2) * 2))
     in_h = min(out_h, max(64, (int(round(out_h * clamped_scale)) // 2) * 2))
     return in_w, in_h
@@ -1219,72 +1442,89 @@ def _invoke_metalfx_spatial(
 
     out_shm_path: str | None = None
     shm_bytes = 0
+    owned_shm_paths: list[str] = []
+    transferred_shm: str | None = None
 
-    if try_fast_agx:
-        prev_sig = _file_stat_sig(abs_out)
-        req = dict(base_req)
-        req["png_out"] = abs_out
-        req["agx"] = True
-        lut_path = _get_ocio_lut_shm(scene)
-        if lut_path:
-            req["lut_path"] = lut_path
-        if shm_out:
-            out_shm_path = _allocate_shm_output_path("turbo_sp_out")
-            req["out"] = out_shm_path
+    try:
+        if try_fast_agx:
+            prev_sig = _file_stat_sig(abs_out)
+            req = dict(base_req)
+            req["png_out"] = abs_out
+            req["agx"] = True
+            lut_path = _get_ocio_lut_shm(scene)
+            if lut_path:
+                req["lut_path"] = lut_path
+            if shm_out:
+                out_shm_path = _allocate_shm_output_path("turbo_sp_out")
+                owned_shm_paths.append(out_shm_path)
+                req["out"] = out_shm_path
 
-        try:
-            t_m0 = time.perf_counter()
-            resp = _METALFX_SERVER.call(metalfx_bin, req)
-            wall_ms = (time.perf_counter() - t_m0) * 1000.0
-            if _was_file_written(abs_out, prev_sig):
-                caps["png_out"] = True
-                mfx_ms, enc_ms = _split_metalfx_and_encode_ms(resp, wall_ms)
-                if shm_out and out_shm_path is not None and os.path.exists(out_shm_path):
-                    shm_bytes = int(os.path.getsize(out_shm_path))
-                return "fast_agx", out_shm_path, shm_bytes, mfx_ms, enc_ms
+            try:
+                t_m0 = time.perf_counter()
+                resp = _METALFX_SERVER.call(metalfx_bin, req)
+                wall_ms = (time.perf_counter() - t_m0) * 1000.0
+                if _was_file_written(abs_out, prev_sig):
+                    caps["png_out"] = True
+                    mfx_ms, enc_ms = _split_metalfx_and_encode_ms(resp, wall_ms)
+                    if shm_out and out_shm_path is not None and os.path.exists(out_shm_path):
+                        shm_bytes = int(os.path.getsize(out_shm_path))
+                        transferred_shm = os.path.abspath(out_shm_path)
+                    return "fast_agx", out_shm_path, shm_bytes, mfx_ms, enc_ms
 
-            # Binary succeeded but ignored png_out (older build with shm_out=True).
-            caps["png_out"] = False
-            if out_shm_path is not None and os.path.exists(out_shm_path):
-                t_e0 = time.perf_counter()
-                meta, out_arr = read_shm_frame(out_shm_path)
-                try:
-                    shm_bytes = int(meta["shm_bytes"])
-                    _save_linear_rgba_via_blender(scene, out_arr, abs_out)
-                finally:
-                    _close_mmap_view(out_arr)
-                    del out_arr
-                enc_ms = (time.perf_counter() - t_e0) * 1000.0
-                return "blender_exact", out_shm_path, shm_bytes, wall_ms, enc_ms
-        except RuntimeError:
-            caps["png_out"] = False
-            if out_shm_path is not None and os.path.exists(out_shm_path):
-                try:
-                    os.unlink(out_shm_path)
-                except OSError:
-                    pass
+                # Binary succeeded but ignored png_out (older build with shm_out=True).
+                caps["png_out"] = False
+                if out_shm_path is not None and os.path.exists(out_shm_path):
+                    t_e0 = time.perf_counter()
+                    meta, out_arr = read_shm_frame(out_shm_path)
+                    try:
+                        shm_bytes = int(meta["shm_bytes"])
+                        _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+                    finally:
+                        _close_mmap_view(out_arr)
+                        del out_arr
+                    enc_ms = (time.perf_counter() - t_e0) * 1000.0
+                    transferred_shm = os.path.abspath(out_shm_path)
+                    return "blender_exact", out_shm_path, shm_bytes, wall_ms, enc_ms
+            except RuntimeError:
+                caps["png_out"] = False
+                if out_shm_path is not None and os.path.exists(out_shm_path):
+                    try:
+                        os.unlink(out_shm_path)
+                    except OSError:
+                        pass
                 out_shm_path = None
 
-    # Fallback / blender_exact path: write SHM output and encode via Blender's exact AgX view transform.
-    out_shm_path = _allocate_shm_output_path("turbo_sp_out")
-    req = dict(base_req)
-    req["out"] = out_shm_path
-    t_m0 = time.perf_counter()
-    _METALFX_SERVER.call(metalfx_bin, req)
-    mfx_ms = (time.perf_counter() - t_m0) * 1000.0
+        # Fallback / blender_exact path: write SHM output and encode via Blender's exact AgX view transform.
+        out_shm_path = _allocate_shm_output_path("turbo_sp_out")
+        owned_shm_paths.append(out_shm_path)
+        req = dict(base_req)
+        req["out"] = out_shm_path
+        t_m0 = time.perf_counter()
+        _METALFX_SERVER.call(metalfx_bin, req)
+        mfx_ms = (time.perf_counter() - t_m0) * 1000.0
 
-    t_e0 = time.perf_counter()
-    meta, out_arr = read_shm_frame(out_shm_path)
-    try:
-        shm_bytes = int(meta["shm_bytes"])
-        if abs_out:
-            _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+        t_e0 = time.perf_counter()
+        meta, out_arr = read_shm_frame(out_shm_path)
+        try:
+            shm_bytes = int(meta["shm_bytes"])
+            if abs_out:
+                _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+        finally:
+            _close_mmap_view(out_arr)
+            del out_arr
+        enc_ms = (time.perf_counter() - t_e0) * 1000.0
+        effective_cp = "blender_exact" if abs_out else color_pipeline_req
+        transferred_shm = os.path.abspath(out_shm_path)
+        return effective_cp, out_shm_path, shm_bytes, mfx_ms, enc_ms
     finally:
-        _close_mmap_view(out_arr)
-        del out_arr
-    enc_ms = (time.perf_counter() - t_e0) * 1000.0
-    effective_cp = "blender_exact" if abs_out else color_pipeline_req
-    return effective_cp, out_shm_path, shm_bytes, mfx_ms, enc_ms
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
+            try:
+                if p and os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
 
 
 def _strip_analytical_motion_fields(manifest_payload: dict[str, Any]) -> dict[str, Any]:
@@ -1366,68 +1606,85 @@ def _invoke_metalfx_denoised(
 
     out_shm_path: str | None = None
     shm_bytes = 0
+    owned_shm_paths: list[str] = []
+    transferred_shm: str | None = None
 
-    if try_fast_agx:
-        prev_sig = _file_stat_sig(abs_out)
-        req = dict(base_req)
-        req["png_out"] = abs_out
-        req["agx"] = True
-        lut_path = _get_ocio_lut_shm(scene)
-        if lut_path:
-            req["lut_path"] = lut_path
-        if shm_out:
-            out_shm_path = _allocate_shm_output_path("turbo_dn_out")
-            req["out"] = out_shm_path
+    try:
+        if try_fast_agx:
+            prev_sig = _file_stat_sig(abs_out)
+            req = dict(base_req)
+            req["png_out"] = abs_out
+            req["agx"] = True
+            lut_path = _get_ocio_lut_shm(scene)
+            if lut_path:
+                req["lut_path"] = lut_path
+            if shm_out:
+                out_shm_path = _allocate_shm_output_path("turbo_dn_out")
+                owned_shm_paths.append(out_shm_path)
+                req["out"] = out_shm_path
 
-        try:
-            resp, wall_ms = _call_with_analytical_fallback(req)
-            if _was_file_written(abs_out, prev_sig):
-                caps["png_out"] = True
-                mfx_ms, enc_ms = _split_metalfx_and_encode_ms(resp, wall_ms)
-                if shm_out and out_shm_path is not None and os.path.exists(out_shm_path):
-                    shm_bytes = int(os.path.getsize(out_shm_path))
-                return "fast_agx", out_shm_path, shm_bytes, mfx_ms, enc_ms
+            try:
+                resp, wall_ms = _call_with_analytical_fallback(req)
+                if _was_file_written(abs_out, prev_sig):
+                    caps["png_out"] = True
+                    mfx_ms, enc_ms = _split_metalfx_and_encode_ms(resp, wall_ms)
+                    if shm_out and out_shm_path is not None and os.path.exists(out_shm_path):
+                        shm_bytes = int(os.path.getsize(out_shm_path))
+                        transferred_shm = os.path.abspath(out_shm_path)
+                    return "fast_agx", out_shm_path, shm_bytes, mfx_ms, enc_ms
 
-            # Older binary ignored png_out but wrote SHM output.
-            caps["png_out"] = False
-            if out_shm_path is not None and os.path.exists(out_shm_path):
-                t_e0 = time.perf_counter()
-                meta, out_arr = read_shm_frame(out_shm_path)
-                try:
-                    shm_bytes = int(meta["shm_bytes"])
-                    _save_linear_rgba_via_blender(scene, out_arr, abs_out)
-                finally:
-                    _close_mmap_view(out_arr)
-                    del out_arr
-                enc_ms = (time.perf_counter() - t_e0) * 1000.0
-                return "blender_exact", out_shm_path, shm_bytes, wall_ms, enc_ms
-        except RuntimeError:
-            caps["png_out"] = False
-            if out_shm_path is not None and os.path.exists(out_shm_path):
-                try:
-                    os.unlink(out_shm_path)
-                except OSError:
-                    pass
+                # Older binary ignored png_out but wrote SHM output.
+                caps["png_out"] = False
+                if out_shm_path is not None and os.path.exists(out_shm_path):
+                    t_e0 = time.perf_counter()
+                    meta, out_arr = read_shm_frame(out_shm_path)
+                    try:
+                        shm_bytes = int(meta["shm_bytes"])
+                        _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+                    finally:
+                        _close_mmap_view(out_arr)
+                        del out_arr
+                    enc_ms = (time.perf_counter() - t_e0) * 1000.0
+                    transferred_shm = os.path.abspath(out_shm_path)
+                    return "blender_exact", out_shm_path, shm_bytes, wall_ms, enc_ms
+            except RuntimeError:
+                caps["png_out"] = False
+                if out_shm_path is not None and os.path.exists(out_shm_path):
+                    try:
+                        os.unlink(out_shm_path)
+                    except OSError:
+                        pass
                 out_shm_path = None
 
-    # Fallback / blender_exact path.
-    out_shm_path = _allocate_shm_output_path("turbo_dn_out")
-    req = dict(base_req)
-    req["out"] = out_shm_path
-    _, mfx_ms = _call_with_analytical_fallback(req)
+        # Fallback / blender_exact path.
+        out_shm_path = _allocate_shm_output_path("turbo_dn_out")
+        owned_shm_paths.append(out_shm_path)
+        req = dict(base_req)
+        req["out"] = out_shm_path
+        _, mfx_ms = _call_with_analytical_fallback(req)
 
-    t_e0 = time.perf_counter()
-    meta, out_arr = read_shm_frame(out_shm_path)
-    try:
-        shm_bytes = int(meta["shm_bytes"])
-        if abs_out:
-            _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+        t_e0 = time.perf_counter()
+        meta, out_arr = read_shm_frame(out_shm_path)
+        try:
+            shm_bytes = int(meta["shm_bytes"])
+            if abs_out:
+                _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+        finally:
+            _close_mmap_view(out_arr)
+            del out_arr
+        enc_ms = (time.perf_counter() - t_e0) * 1000.0
+        effective_cp = "blender_exact" if abs_out else color_pipeline_req
+        transferred_shm = os.path.abspath(out_shm_path)
+        return effective_cp, out_shm_path, shm_bytes, mfx_ms, enc_ms
     finally:
-        _close_mmap_view(out_arr)
-        del out_arr
-    enc_ms = (time.perf_counter() - t_e0) * 1000.0
-    effective_cp = "blender_exact" if abs_out else color_pipeline_req
-    return effective_cp, out_shm_path, shm_bytes, mfx_ms, enc_ms
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
+            try:
+                if p and os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
 
 
 def render_turbo(
@@ -1445,8 +1702,13 @@ def render_turbo(
     session_history: bool = False,
     reset_history: bool | None = None,
     session_id: str | None = None,
+    backend: str = "auto",
+    inprocess_metalfx: bool | None = None,
+    upscale_factor: float | None = None,
+    shm_direct: bool = False,
 ) -> dict[str, Any]:
     """Render `scene` with low-res Cycles MetalRT + 6 G-buffers + native Apple MetalFX."""
+    shm_out = bool(shm_out or shm_direct)
     if not output_path and not shm_out:
         raise ValueError("render.turbo requires a non-empty 'output_path' (or shm_out=True)")
 
@@ -1464,7 +1726,14 @@ def render_turbo(
 
     color_pipeline_req = _resolve_color_pipeline(color_pipeline)
     req_samples = max(1, int(samples))
-    in_w, in_h = _compute_internal_res(out_w, out_h, scale)
+    if upscale_factor is not None:
+        ext_upscale = max(1.0, min(_NATIVE_METALFX_MAX_UPSCALE, float(upscale_factor)))
+        ext_scale = max(_MIN_EXTERNAL_SCALE, min(1.0, 1.0 / ext_upscale))
+    else:
+        ext_scale = max(_MIN_EXTERNAL_SCALE, min(1.0, float(scale)))
+        ext_upscale = max(1.0, min(round(1.0 / _MIN_EXTERNAL_SCALE, 4), round(1.0 / ext_scale, 4)))
+    in_w, in_h = _compute_internal_res(out_w, out_h, ext_scale)
+    eff_upscale = ext_upscale
 
     t_total0 = time.perf_counter()
     depsgraph = activate_scene(scene)
@@ -1483,11 +1752,26 @@ def render_turbo(
     metalfx_bin = _find_metalfx_binary()
     mfx_info = _query_metalfx_info(metalfx_bin) if metalfx_bin else {}
     selected_mode = _resolve_turbo_mode(mode_req, metalfx_bin, mfx_info)
+    selected_backend = _resolve_turbo_backend(
+        backend=backend,
+        inprocess_metalfx=inprocess_metalfx,
+        mode_req=mode_req,
+        jitter_frames=jitter_frames,
+        session_history=bool(session_history),
+    )
 
-    use_session_hist = bool(session_history) and selected_mode == "metalfx_denoised"
+    use_session_hist = bool(session_history) and (
+        selected_mode == "metalfx_denoised" or selected_backend == "inprocess_metalfx"
+    )
     sid = str(session_id) if session_id else f"scene:{scene.name}"
 
-    if selected_mode == "metalfx_denoised":
+    if selected_backend == "inprocess_metalfx":
+        n_jitter = 1
+        per_frame_spp = req_samples
+        executed_samples = req_samples
+        eff_upscale = max(1.0, min(_NATIVE_METALFX_MAX_UPSCALE, float(ext_upscale)))
+        eff_in_w, eff_in_h = _compute_internal_res(out_w, out_h, 1.0 / eff_upscale)
+    elif selected_mode == "metalfx_denoised":
         if jitter_frames is None:
             n_jitter = 1 if use_session_hist else (2 if req_samples >= 4 else 1)
         else:
@@ -1530,6 +1814,10 @@ def render_turbo(
     orig_denoiser = getattr(scene.cycles, "denoiser", None)
     orig_denoise_gpu = getattr(scene.cycles, "denoising_use_gpu", None)
     orig_denoise_qual = getattr(scene.cycles, "denoising_quality", None)
+    orig_denoise_passes = getattr(scene.cycles, "denoising_input_passes", None)
+    orig_vl_use_denoise = (
+        getattr(vl.cycles, "use_denoising", None) if hasattr(vl, "cycles") else None
+    )
     orig_curve_shape = getattr(scene.cycles_curves, "shape", None) if hasattr(scene, "cycles_curves") else None
 
     orig_shift_x = float(cam.data.shift_x)
@@ -1544,15 +1832,19 @@ def render_turbo(
 
     tmpdir = tempfile.mkdtemp(prefix="albedo_turbo_")
     gbuf_pipe: _DenoisedGBufferPipeline | None = None
-    temp_shm_files: list[str] = []
+    owned_shm_paths: list[str] = []
     out_shm_path: str | None = None
-    keep_out_shm = False
+    transferred_shm: str | None = None
 
     cycles_ms = 0.0
     gbuffer_ms = 0.0
-    metalfx_ms = 0.0
+    metalfx_ms: float | None = 0.0
     encode_ms = 0.0
     effective_color_pipeline = "blender_exact"
+    backend_used = "cycles_fallback"
+    shm_direct_used = False
+    inprocess_completed = False
+    inprocess_requested = bool(selected_backend == "inprocess_metalfx")
 
     try:
         metalrt = configure_cycles_metalrt(scene)
@@ -1565,7 +1857,129 @@ def render_turbo(
 
         shm_bytes = 0
 
-        if selected_mode == "cycles_fallback":
+        # Native in-process 0019/0024 half-res MetalFX fast-path:
+        # Cycles traces at (1/upscale_factor), reconstructs 1.0x natively inside Metal on GPU
+        # with zero CPU G-buffer round-trips, and publishes final 1.0x frame via 0016 SHM.
+        if selected_backend == "inprocess_metalfx" and metalrt:
+            direct_inproc_shm = _allocate_shm_output_path("turbo_inproc_out")
+            owned_shm_paths.append(direct_inproc_shm)
+            scene.render.resolution_x = out_w
+            scene.render.resolution_y = out_h
+            scene.cycles.samples = req_samples
+            _enable_cycles_oidn(scene, metalrt)
+            if hasattr(scene.cycles, "denoising_input_passes"):
+                try:
+                    scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+                except Exception:
+                    pass
+            if hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
+                try:
+                    vl.cycles.use_denoising = True
+                except Exception:
+                    pass
+            scene.compositing_node_group = None
+            scene.render.use_compositing = False
+            scene.render.use_file_extension = False
+
+            mfx_env_mode = (
+                "spatial"
+                if mode_req == "spatial"
+                else ("denoised" if mode_req == "denoised" else "1")
+            )
+            inproc_env: dict[str, str | None] = {
+                "CYCLES_ALBEDO_METALFX": mfx_env_mode,
+                "CYCLES_ALBEDO_METALFX_UPSCALE": f"{eff_upscale:.4g}",
+                "CYCLES_ALBEDO_METALFX_TEMPORAL": "1" if use_session_hist else "0",
+                "CYCLES_ALBEDO_METALFX_RESET": "1" if bool(reset_history) else None,
+                "CYCLES_ALBEDO_SHM_OUT": direct_inproc_shm,
+            }
+
+            t_c0 = time.perf_counter()
+            with _scoped_env(inproc_env):
+                bpy.ops.render.render(write_still=False, scene=scene.name)
+            inproc_cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+
+            meta = _validate_albedo01_shm(direct_inproc_shm, expected_w=out_w, expected_h=out_h)
+            if meta is not None:
+                cycles_ms = inproc_cycles_ms
+                gbuffer_ms = 0.0
+                # In-process MetalFX GPU time is folded directly into cycles_ms;
+                # never fabricate a fake non-zero metalfx_ms.
+                metalfx_ms = None
+                shm_direct_used = True
+                backend_used = "inprocess_metalfx"
+                selected_mode = (
+                    "metalfx_spatial_oidn" if mode_req == "spatial" else "metalfx_denoised"
+                )
+                inprocess_completed = True
+
+                if abs_out:
+                    t_e0 = time.perf_counter()
+                    file_fmt, depth, color_mode = _infer_image_format(abs_out)
+                    saved_ims = _snapshot_image_settings(scene)
+                    try:
+                        _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
+                        saved_direct = _try_save_render_result(scene, abs_out)
+                    finally:
+                        _restore_image_settings(scene, saved_ims)
+                    if not saved_direct:
+                        _m, out_arr = read_shm_frame(direct_inproc_shm)
+                        try:
+                            _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+                        finally:
+                            _close_mmap_view(out_arr)
+                            del out_arr
+                    encode_ms = (time.perf_counter() - t_e0) * 1000.0
+                    effective_color_pipeline = "blender_exact"
+                else:
+                    effective_color_pipeline = color_pipeline_req
+
+                if shm_out:
+                    out_shm_path = meta["shm_path"]
+                    shm_bytes = int(meta["shm_bytes"])
+            else:
+                # Patched 0016/0019 did not publish SHM (e.g. stock Blender); unlink partial file,
+                # restore denoising overrides, and fall back cleanly to external albedo-metalfx.
+                try:
+                    if os.path.exists(direct_inproc_shm):
+                        os.unlink(direct_inproc_shm)
+                except OSError:
+                    pass
+                if orig_vl_use_denoise is not None and hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
+                    try:
+                        vl.cycles.use_denoising = orig_vl_use_denoise
+                    except Exception:
+                        pass
+                if orig_denoise_passes is not None and hasattr(scene.cycles, "denoising_input_passes"):
+                    try:
+                        scene.cycles.denoising_input_passes = orig_denoise_passes
+                    except Exception:
+                        pass
+                eff_upscale = ext_upscale
+                # Re-resolve jitter/sample split for external fallback path.
+                if selected_mode == "metalfx_denoised":
+                    if jitter_frames is None:
+                        n_jitter = 1 if use_session_hist else (2 if req_samples >= 4 else 1)
+                    else:
+                        n_jitter = max(1, min(8, int(jitter_frames)))
+                    per_frame_spp = max(2, req_samples // n_jitter) if n_jitter > 1 else req_samples
+                    executed_samples = per_frame_spp * n_jitter
+                    eff_in_w, eff_in_h = in_w, in_h
+                elif selected_mode == "metalfx_spatial_oidn":
+                    n_jitter = 1
+                    per_frame_spp = req_samples
+                    executed_samples = req_samples
+                    eff_in_w, eff_in_h = in_w, in_h
+                else:
+                    n_jitter = 1
+                    per_frame_spp = req_samples
+                    executed_samples = req_samples
+                    eff_in_w, eff_in_h = out_w, out_h
+
+        if inprocess_completed:
+            pass
+        elif selected_mode == "cycles_fallback":
+            backend_used = "cycles_fallback"
             scene.render.resolution_x = out_w
             scene.render.resolution_y = out_h
             scene.cycles.samples = per_frame_spp
@@ -1575,23 +1989,48 @@ def render_turbo(
             file_fmt, depth, color_mode = _infer_image_format(render_target)
             scene.render.filepath = render_target
             _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
-
-            t_c0 = time.perf_counter()
-            bpy.ops.render.render(write_still=True, scene=scene.name)
-            cycles_ms = (time.perf_counter() - t_c0) * 1000.0
             effective_color_pipeline = "blender_exact"
 
             if shm_out:
+                direct_fb_shm = _allocate_shm_output_path("turbo_fallback")
+                owned_shm_paths.append(direct_fb_shm)
+                write_still_flag = bool(abs_out)
+                t_c0 = time.perf_counter()
+                with _scoped_env({"CYCLES_ALBEDO_SHM_OUT": direct_fb_shm}):
+                    bpy.ops.render.render(write_still=write_still_flag, scene=scene.name)
+                cycles_ms = (time.perf_counter() - t_c0) * 1000.0
+
                 t_e0 = time.perf_counter()
-                rgba = load_image_rgba_f32(render_target)
-                shm_info = write_shm_frame(rgba, prefix="turbo_fallback")
-                out_shm_path = shm_info["shm_path"]
-                shm_bytes = int(shm_info["shm_bytes"])
-                keep_out_shm = True
+                meta = _validate_albedo01_shm(direct_fb_shm, expected_w=out_w, expected_h=out_h)
+                if meta is not None:
+                    out_shm_path = meta["shm_path"]
+                    shm_bytes = int(meta["shm_bytes"])
+                    shm_direct_used = True
+                else:
+                    try:
+                        if os.path.exists(direct_fb_shm):
+                            os.unlink(direct_fb_shm)
+                    except OSError:
+                        pass
+                    if not write_still_flag:
+                        if not _try_save_render_result(scene, render_target):
+                            t_c1 = time.perf_counter()
+                            bpy.ops.render.render(write_still=True, scene=scene.name)
+                            cycles_ms += (time.perf_counter() - t_c1) * 1000.0
+                    rgba = load_image_rgba_f32(render_target)
+                    shm_info = write_shm_frame(rgba, prefix="turbo_fallback")
+                    out_shm_path = shm_info["shm_path"]
+                    owned_shm_paths.append(out_shm_path)
+                    shm_bytes = int(shm_info["shm_bytes"])
                 encode_ms = (time.perf_counter() - t_e0) * 1000.0
+            else:
+                t_c0 = time.perf_counter()
+                bpy.ops.render.render(write_still=True, scene=scene.name)
+                cycles_ms = (time.perf_counter() - t_c0) * 1000.0
 
         elif selected_mode == "metalfx_spatial_oidn":
             assert metalfx_bin is not None
+            backend_used = "external_metalfx"
             scene.render.resolution_x = eff_in_w
             scene.render.resolution_y = eff_in_h
             scene.cycles.samples = per_frame_spp
@@ -1601,26 +2040,16 @@ def render_turbo(
             scene.render.use_file_extension = False
 
             low_exr = os.path.join(tmpdir, "spatial_in.exr")
-            scene.render.filepath = low_exr
-            _set_image_settings(
-                scene,
-                file_format="OPEN_EXR",
-                color_depth="32",
-                color_mode="RGBA",
-                media_type="IMAGE",
-                exr_codec="NONE",
+            in_shm_path, _in_shm_bytes, cycles_ms, gbuffer_ms, shm_direct_used = (
+                _render_combined_direct_shm(
+                    scene=scene,
+                    expected_w=eff_in_w,
+                    expected_h=eff_in_h,
+                    shm_prefix="turbo_sp_in",
+                    fallback_exr_path=low_exr,
+                )
             )
-
-            t_c0 = time.perf_counter()
-            bpy.ops.render.render(write_still=True, scene=scene.name)
-            cycles_ms = (time.perf_counter() - t_c0) * 1000.0
-
-            t_g0 = time.perf_counter()
-            low_rgba = _load_exr_rgba_f32_fast(low_exr)
-            in_shm_info = write_shm_frame(low_rgba, prefix="turbo_sp_in")
-            in_shm_path = in_shm_info["shm_path"]
-            temp_shm_files.append(in_shm_path)
-            gbuffer_ms = (time.perf_counter() - t_g0) * 1000.0
+            owned_shm_paths.append(in_shm_path)
 
             effective_color_pipeline, out_shm_path, shm_bytes, metalfx_ms, encode_ms = (
                 _invoke_metalfx_spatial(
@@ -1635,11 +2064,13 @@ def render_turbo(
                     color_pipeline_req=color_pipeline_req,
                 )
             )
-            keep_out_shm = bool(shm_out) and (out_shm_path is not None)
+            if out_shm_path is not None:
+                owned_shm_paths.append(out_shm_path)
 
         else:
             # Mode: metalfx_denoised (Apple MTLFXTemporalDenoisedScaler + 6 Cycles G-buffers)
             assert metalfx_bin is not None
+            backend_used = "external_metalfx"
             scene.render.resolution_x = eff_in_w
             scene.render.resolution_y = eff_in_h
             scene.cycles.samples = per_frame_spp
@@ -1692,7 +2123,7 @@ def render_turbo(
             t_g0 = time.perf_counter()
             motion_zeros = np.zeros((eff_in_h, eff_in_w, 2), dtype=np.float32)
             motion_shm_path = write_shm_frame(motion_zeros, prefix="turbo_mot")["shm_path"]
-            temp_shm_files.append(motion_shm_path)
+            owned_shm_paths.append(motion_shm_path)
             gbuffer_ms += (time.perf_counter() - t_g0) * 1000.0
 
             manifest_frames: list[dict[str, Any]] = []
@@ -1727,7 +2158,7 @@ def render_turbo(
                 )
                 cycles_ms += f_cycles_ms
                 gbuffer_ms += f_gbuf_ms
-                temp_shm_files.extend(shm_paths.values())
+                owned_shm_paths.extend(shm_paths.values())
 
                 frame_reset = first_reset_history if frame_idx == 0 else False
                 frame_entry: dict[str, Any] = {
@@ -1787,7 +2218,8 @@ def render_turbo(
                     session_id=native_session_id,
                 )
             )
-            keep_out_shm = bool(shm_out) and (out_shm_path is not None)
+            if out_shm_path is not None:
+                owned_shm_paths.append(out_shm_path)
 
             if use_session_hist:
                 # Prune stale resolution entries for this session_id and save latest view_proj.
@@ -1808,10 +2240,15 @@ def render_turbo(
             "samples": int(executed_samples),
             "jitter_frames": int(n_jitter),
             "mode_used": selected_mode,
+            "backend_used": backend_used,
+            "inprocess_metalfx": bool(inprocess_completed),
+            "inprocess_metalfx_requested": bool(inprocess_requested),
+            "upscale_factor": round(float(eff_upscale), 4),
+            "shm_direct": bool(shm_direct_used),
             "color_pipeline": effective_color_pipeline,
             "cycles_ms": round(cycles_ms, 3),
             "gbuffer_ms": round(gbuffer_ms, 3),
-            "metalfx_ms": round(metalfx_ms, 3),
+            "metalfx_ms": round(metalfx_ms, 3) if metalfx_ms is not None else None,
             "encode_ms": round(encode_ms, 3),
             "total_ms": round(total_ms, 3),
             "effective_ray_reduction": round(pixel_reduction, 4),
@@ -1820,6 +2257,7 @@ def render_turbo(
         if shm_out and out_shm_path is not None:
             result["shm_path"] = out_shm_path
             result["shm_bytes"] = shm_bytes
+            transferred_shm = os.path.abspath(out_shm_path)
         return result
 
     finally:
@@ -1828,6 +2266,11 @@ def render_turbo(
         cam.data.shift_y = orig_shift_y
 
         vl.cycles.denoising_store_passes = orig_store_denoise_passes
+        if orig_vl_use_denoise is not None and hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
+            try:
+                vl.cycles.use_denoising = orig_vl_use_denoise
+            except Exception:
+                pass
         vl.use_pass_diffuse_color = orig_pass_diff_col
         vl.use_pass_glossy_color = orig_pass_gloss_col
         vl.use_pass_z = orig_pass_z
@@ -1870,23 +2313,23 @@ def render_turbo(
                 scene.cycles.denoising_quality = orig_denoise_qual
             except Exception:
                 pass
+        if orig_denoise_passes is not None and hasattr(scene.cycles, "denoising_input_passes"):
+            try:
+                scene.cycles.denoising_input_passes = orig_denoise_passes
+            except Exception:
+                pass
         if orig_curve_shape is not None and hasattr(scene, "cycles_curves"):
             try:
                 scene.cycles_curves.shape = orig_curve_shape
             except Exception:
                 pass
 
-        for p in temp_shm_files:
+        for p in owned_shm_paths:
+            if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
+                continue
             try:
-                if os.path.exists(p):
+                if p and os.path.exists(p):
                     os.unlink(p)
-            except OSError:
-                pass
-
-        if out_shm_path is not None and not keep_out_shm:
-            try:
-                if os.path.exists(out_shm_path):
-                    os.unlink(out_shm_path)
             except OSError:
                 pass
 

@@ -1,10 +1,11 @@
 # Blender 5.2 patch queue
 
-The 23 patches target `blender-v5.2-release` at `7ff2de0b`. Each patch applies
-to that revision independently. Use numeric order for the full build.
+The 28 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
+apply to that revision independently; Wave 5 patches `0024`–`0028` layer cleanly
+on top of `0001`–`0023`. Use numeric order for the full build.
 `E0` preserves computation or scene semantics; `E1` preserves the unbiased
 light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
-`P0` enables opt-in perceptual acceleration (`0019` MetalFX, `0022` NRC).
+`P0` enables opt-in perceptual acceleration (`0019`/`0024` MetalFX, `0022` NRC).
 
 | Patch | Upstream files | Change | Class |
 |---|---|---|---|
@@ -31,6 +32,11 @@ light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
 | [0021](0021-cycles-metal-astc-bc7-textures.patch) | `scene/albedo_ktx2_loader.{h,cpp}`, `util/types_image.h`, `device/metal/device_impl.mm`, `scene/image*.cpp` | Opt-in zero-decompression KTX2 hardware ASTC 4×4 and BC7 texture upload directly into Metal GPU VRAM (`4×–16×` VRAM savings). | E0 off, E1 on |
 | [0022](0022-cycles-metal-hash-radiance-cache.patch) | `kernel/integrator/albedo_nrc.h`, `kernel/types.h`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_surface.h` | Opt-in 12 MiB lock-free multi-resolution spatial hash-grid radiance cache terminating diffuse/rough-hair bounces `≥ 2` in `O(1)`. | E0 off, P0 on |
 | [0023](0023-cycles-metal-wavefront-prb.patch) | `kernel/integrator/albedo_prb.h`, `integrator/albedo_prb_host.{h,cpp}`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_*.h` | Opt-in 2-pass `O(1)`-memory Wavefront Path-Replay Backpropagation differentiating Principled BSDF, Principled Hair `melanin`, UV texels, lights, and shading normals. | E0 off, Adjoint on |
+| [0024](0024-cycles-metal-native-halfres-metalfx-temporal.patch) | `device/denoise.h`, `blender/sync.cpp`, `scene/integrator.cpp`, `integrator/{path_trace,denoiser_gpu}.*`, `device/metal/albedo_metalfx_denoiser.*` | Native `0.5× → 1.0×` Cycles MetalFX upscaling, real double-precision camera matrices, world-space normal rotation, write-only `trans_tex` pack (zero in-place alpha race), `PASS_MOTION_WEIGHT` normalization, sky NDC depth, and analytical orbit reprojection. | E0 off, P0 on |
+| [0025](0025-cycles-metal-hair-e0-shadow-fusion-restir-nrc.patch) | `kernel/types.h`, `scene/object.cpp`, `kernel/device/metal/{bvh.h,kernel.metal}`, `kernel/geom/curve_intersect.h`, `bsdf_principled_hair_chiang.h`, `intersect_shadow.h`, `gpu/kernel.h`, `albedo_restir_di.h`, `albedo_nrc.h`, `shade_surface.h`, `path_trace_work_gpu.cpp` | Exact `E0` radius-bound `curve_ribbon_accept` bypass, self-prim ordering, per-object opaque-shadow fast-path, `curve_shader_setup` clamp reuse + deferred `curve_ribbon_v`, Horner minimax Chiang `bessel_I0`, fused unoccluded `INTERSECT_SHADOW` direct-light writeback, `INIT→INTERSECT` chaining, `0020` ReSTIR winner BSDF dedup + 1-light guard, and `0022` 4 MiB fp16 tangent-hashed NRC rebuild. | E0 / E1 / P0 |
+| [0026](0026-cycles-metal-unified-ram-direct-blas-bounded-prb.patch) | `device/memory.cpp`, `device/metal/{device_impl.*,bvh.mm,queue.mm}`, `integrator/albedo_prb_host.*` | Extend `0014` NoCopy to `MEM_GLOBAL` + page-roundup, pack MetalRT hair BLAS directly into shared `MTLBuffer`s, cap `<=10 GiB` path states at 2M, bound `0023` PRB replay to `<=128 MiB` sample chunks with atomic `.meta.json` name-index sidecar, and enable persistent-worker on-demand PRB PSO switching. | E0 / RAM / Adjoint |
+| [0027](0027-gpu-metal-single-finish-readback-and-uma-vbo.patch) | `source/blender/gpu/metal/{mtl_texture.mm,mtl_vertex_buffer.mm}` | Replace redundant pre-blit `GPU_finish()` in `MTLTexture::read_internal` with encoder end and enable zero-copy `MTLResourceStorageModeShared` `MTLVertBuf` backing for `GPU_USAGE_STATIC` on Apple Silicon UMA. | E0 / RAM |
+| [0028](0028-cycles-ktx2-sidecar-sha256-fingerprint.patch) | `intern/cycles/scene/albedo_ktx2_loader.cpp` | FIPS 180-4 SHA-256 + KVD/`.meta` content-identity verification in `AlbedoKTX2Loader` rejecting stale or modified ASTC/BC7 sidecars. | E0 |
 
 ## Check the queue
 
@@ -41,11 +47,13 @@ These checks leave the source files untouched.
 set -eu
 test "$(git -C "$BLENDER_SRC" rev-parse HEAD)" = 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f
 set -- "$PWD"/patches/blender-5.2/*.patch
-test "$#" -eq 23
+test "$#" -eq 28
+TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
+trap 'rm -f "$TMP_IDX"' EXIT
+cp "$BLENDER_SRC/.git/index" "$TMP_IDX"
 for patch do
-  git -C "$BLENDER_SRC" apply --check "$patch"
+  GIT_INDEX_FILE="$TMP_IDX" git -C "$BLENDER_SRC" apply --cached "$patch"
 done
-git -C "$BLENDER_SRC" apply --check "$@"
 ```
 
 For a build, apply the queue to a separate disposable checkout. Regenerate
