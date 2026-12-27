@@ -628,7 +628,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..3b425e80fbc02cb8849857175c228033a159b8e5
 --- /dev/null
 +++ b/intern/cycles/kernel/integrator/albedo_prb.h
-@@ -0,0 +1,864 @@
+@@ -0,0 +1,872 @@
 +/* SPDX-License-Identifier: Apache-2.0 */
 +
 +#pragma once
@@ -1194,18 +1194,26 @@ index 0000000000000000000000000000000000000000..3b425e80fbc02cb8849857175c228033
 +
 +ccl_device void prb_material(thread float *stack,
 +                             const device SVMNodePrincipledBsdfData &data,
++                             float3 shading_N,
++                             float3 eff_N,
 +                             float3 base,
 +                             float roughness,
 +                             float metallic,
 +                             float weight)
 +{
-+  if (prb_inputs.weight != 0 || stack_load(stack, data.anisotropic) != 0 ||
-+      stack_valid(data.normal_offset) || stack_valid(data.coat_normal_offset) ||
++  const float coat_weight = stack_load(stack, data.coat_weight);
++  bool custom_normal = dot(eff_N, shading_N) < 0.999999f;
++  if (!custom_normal && coat_weight > 0.0f && stack_valid(data.coat_normal_offset)) {
++    const float3 cn = safe_normalize_fallback(
++        stack_load_float3_default(stack, data.coat_normal_offset, eff_N), shading_N);
++    custom_normal = dot(cn, shading_N) < 0.999999f;
++  }
++  if (prb_inputs.weight != 0 || stack_load(stack, data.anisotropic) != 0 || custom_normal ||
 +      stack_load(stack, data.sheen_weight) > 0 || stack_load(stack, data.transmission_weight) > 0 ||
 +      stack_load(stack, data.subsurface_weight) > 0 ||
 +      stack_load(stack, data.thin_film_thickness) > THINFILM_THICKNESS_CUTOFF ||
 +      !diffuse_roughness_is_almost_zero(stack_load(stack, data.diffuse_roughness)) ||
-+      (stack_load(stack, data.coat_weight) > 0 &&
++      (coat_weight > 0 &&
 +       (!isequal(stack_load(stack, data.coat_tint), one_float3()) ||
 +        stack_load(stack, data.emission_strength) != 0)))
 +  {
@@ -1631,7 +1639,7 @@ index b1cda2cc59fc5927d5bb99e45b2bfa0920a40562..1ee644afad4b4c30eba070aaad823383
        const float metallic = saturatef(stack_load(stack, data.metallic));
 +#if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
 +      if (kernel_data.integrator.albedo_prb_active == 2) {
-+        prb_material(stack, data, base_color, roughness, metallic, mix_weight);
++        prb_material(stack, data, sd->N, N, base_color, roughness, metallic, mix_weight);
 +      }
 +#endif
        if (metallic > CLOSURE_WEIGHT_CUTOFF) {

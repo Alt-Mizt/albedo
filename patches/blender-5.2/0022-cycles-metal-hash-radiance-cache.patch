@@ -52,7 +52,7 @@ index f493940c..7e3f192f 100644
 +                           prb_grad != nullptr && prb_grad[0] != '\0');
 +  const bool has_lightgroups = (device_scene_->data.film.pass_lightgroup != PASS_UNUSED);
 +  if (!device_scene_->data.integrator.use_albedo_nrc || prb_active || has_lightgroups) {
-+    if (albedo_nrc_table_.size() != 0) {
++    if (albedo_nrc_table_.data_size != 0) {
 +      albedo_nrc_table_.free();
 +      albedo_nrc_path_state_.free();
 +      albedo_nrc_shadow_state_.free();
@@ -63,14 +63,14 @@ index f493940c..7e3f192f 100644
 +    return;
 +  }
 +
-+  if (albedo_nrc_table_.size() != kAlbedoNrcTableSize) {
++  if (albedo_nrc_table_.data_size != kAlbedoNrcTableSize) {
 +    albedo_nrc_table_.alloc_to_device(kAlbedoNrcTableSize);
 +    queue_->zero_to_device(albedo_nrc_table_);
 +  }
-+  if (albedo_nrc_path_state_.size() != size_t(max_num_paths_)) {
++  if (albedo_nrc_path_state_.data_size != size_t(max_num_paths_)) {
 +    albedo_nrc_path_state_.alloc_to_device(max_num_paths_);
 +  }
-+  if (albedo_nrc_shadow_state_.size() != size_t(max_num_paths_)) {
++  if (albedo_nrc_shadow_state_.data_size != size_t(max_num_paths_)) {
 +    albedo_nrc_shadow_state_.alloc_to_device(max_num_paths_);
 +  }
 +
@@ -96,7 +96,7 @@ index f493940c..7e3f192f 100644
                               device_scene_->data.integrator.scrambling_distance);
  
 -  enqueue_reset();
-+  const bool nrc_active = (albedo_nrc_table_.size() != 0);
++  const bool nrc_active = (albedo_nrc_table_.data_size != 0);
 +  if (start_sample == 0 && nrc_active) {
 +    queue_->zero_to_device(albedo_nrc_table_);
 +  }

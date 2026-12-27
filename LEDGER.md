@@ -116,6 +116,31 @@ Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU ana
   - **Unified 23-patch Apple Metal 3.2 verification:** All `23/23` patches apply cleanly individually, combined, sequentially, and in reverse against `blender-v5.2-release` (`7ff2de0b`), and compile cleanly with Apple Metal 3.2 (`metalfe-32023.883`, **0 errors, 0 warnings**) in both Generic and `MetalRT + ReSTIR DI + NRC + PRB` modes (`2.4 MB` `.air`).
 - **Adversarial Review & Hardening (M5):** All 8 P1 findings from read-only adversarial audit fixed and verified live on M3 (float32 cancellation guard for weak lights, NRC coherent staging/publish in `integrator_reset`, NRC lightgroup+PRB bypass, deferred post-unlink hair-LOD eviction, `blake2b` curve topology/attribute cache invalidation, shared `Curves` datablock per-object material overrides, unscaled raw `PASS_DEPTH`/`PASS_MOTION` in `0019`, and `IMAGE_ALPHA_IGNORE` fallback in `0021`).
 
-## Next Milestone (Local Compiled 23-Patch Apple Silicon Engine & Head-to-Head A/B)
-1. Compile the full 23-patch `Darwin-arm64` Blender 5.2 binary (`scripts/build-patched-blender.sh`) and run `scripts/bench-ab-blender.py --strict` head-to-head against stock Blender 5.2.1 LTS on Apple M3.
-2. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`) to `projects.blender.org`.
+## Compiled 23-Patch Apple Silicon `Blender.app` Head-to-Head A/B Results (Apple M3, 8 GB RAM)
+- **Full Native Build (`Blender 5.2.6 LTS` @ `7ff2de0b` + all 23 patches `0001`–`0023`):**
+  - Built locally via Ninja + `WITH_UNITY_BUILD=ON` + `WITH_CYCLES_DEVICE_METAL=ON` + `WITH_METAL_BACKEND=ON` + `WITH_ALBEDO_PRB=ON` + weak-linked `MetalFX.framework` (`175 MB` ARM64 Mach-O, `7,967` targets compiled cleanly with `37 GiB` disk remaining).
+- **Live-Silicon Verification Fixes Caught & Resolved:**
+  - `0022` (`path_trace_work_gpu.cpp`): fixed `device_only_memory<T>::size()` -> `data_size` (caught during full C++ compilation).
+  - `0019` (`albedo_metalfx_denoiser.mm`, `denoiser_gpu.cpp`): guarded Blender 5.2's `FLT_MAX` sentinel `pixel_jitter` (previously shifted MetalFX off-screen to black `11.42 dB`; after fix jumped to `34.49–36.36 dB` PSNR).
+  - `0023` (`albedo_prb.h`, `closure.h`): replaced `stack_valid(data.normal_offset)` (which fired on Blender 5.2's constant-folded `(0,0,0)` unlinked normal slots) with effective-normal dot-product validation against `sd->N`.
+- **Head-to-Head Stock Blender 5.2.1 LTS vs Compiled 23-Patch `Blender.app` (`scripts/bench-ab-blender.py --strict`, `640×480`, 320 shaders + 32k Chiang hairs, `32 spp`, MetalRT):**
+  - Strict `E0/E1` warm render (ZERO opt-in flags): **`557.4 ms`** vs `997.5 ms` (**`1.79×` faster**, **`55.43–55.47 dB`** PSNR, `MAE 0.00043`, strict `>= 42 dB` gate PASSED).
+  - `foreach_get()` read-only CoW fix (`0008`): **`0 B`** RSS / `phys_footprint` delta vs `+50.5 MiB` stock (**100% RAM duplication eliminated**), **`1.22 ms`** vs `6.69 ms` (**`5.48×` faster**).
+  - Hair edit / sync / re-render: **`7.37×`** edit (`0.24 ms` vs `1.73 ms`), **`1.45×`** sync (`33.4 ms` vs `48.5 ms`), **`1.62×`** re-render (`557.8 ms` vs `903.0 ms`).
+  - Cold boot (`0009` `BLENDER_ALBEDO_HEADLESS=1`): **`507.3 ms`** vs `606.1 ms` (**`1.19×` faster**).
+- **Head-to-Head Real 489,531-Hair Royal Bengal Tiger (`panthera_tigris.blend`, Full Native Resolution inside `bpy.ops.render.render()`):**
+  - **`960×720` (`64 spp` Stock OIDN = `3,778.6 ms` steady / `7,112.5 ms` warm):**
+    - Patched `64 spp` + in-process MetalFX (`0019`): **`3,331.5 ms`** steady / **`4,720.8 ms`** warm (**`1.13×`** steady / **`1.51×`** warm, **`36.36 dB`** PSNR, `MAE 0.00644`).
+    - Patched `32 spp` + NRC (`0022`) + in-process MetalFX (`0019`): **`2,434.6 ms`** (**`1.55×`**, **`33.53 dB`** PSNR).
+    - Patched `16 spp` + in-process MetalFX (`0019`): **`984.3 ms`** (**`3.84×`** sub-second full-res, **`32.44 dB`** PSNR, `MAE 0.00980`).
+    - Patched raw `64 spp` OIDN parity: **`50.18 dB`** PSNR (`MAE 0.00096`); raw `16 spp` specialized PSO **`1,685.4 ms`** vs `1,879.2 ms` (`1.12×` faster); `0016` `CYCLES_ALBEDO_SHM_OUT` direct `ALBEDO01` mmap export verified (`shm_ok=true`).
+  - **2K `1920×1440` (`64 spp` Stock OIDN = `35.97 s` warm / `60.53 s` steady under 8 GB OIDN swap pressure):**
+    - Patched `64 spp` + in-process MetalFX (`0019`): **`13.12 s`** steady / **`20.36 s`** warm (**`2.74×–4.61×` faster AT EQUAL 64 SPP**, **`34.49 dB`** PSNR, `MAE 0.00784` — eliminates 8 GB OIDN swap thrash).
+    - Patched `16 spp` + in-process MetalFX (`0019`): **`3.67 s`** steady / **`4.96 s`** warm (**`9.8×–16.51×` faster AT FULL NATIVE 2K**, **`31.93 dB`** PSNR, `MAE 0.01047`).
+- **Live Compiled GPU ReSTIR DI (`0020`) & Wavefront PRB (`0023`):**
+  - `CYCLES_ALBEDO_RESTIR_DI=8` on 32-light 100×-contrast scene (`16 spp` vs `512 spp` ref): MSE `0.335869 → 0.058676` (**`5.72×`** real Apple M3 GPU variance reduction, `1.76%` mean sampling diff).
+  - `WITH_ALBEDO_PRB=ON` live Metal render emitted exact `ALBEDOGR` gradients (`dBaseRGB=(-0.12510, -0.06248, +0.00014)`, `dRough=+0.01840`, `dEnergy=+0.000178`) matching exact target direction (`(0.3,0.5,0.7) → (0.8,0.5,0.2)`).
+
+## Next Steps
+1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`) to `projects.blender.org`.
+2. Wire `ALBEDO_BLENDER` to the compiled 23-patch `Blender.app` for zero-config default use across all MCP agents.

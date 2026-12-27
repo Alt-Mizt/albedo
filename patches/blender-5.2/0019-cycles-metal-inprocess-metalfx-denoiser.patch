@@ -220,7 +220,7 @@ new file mode 100644
 index 00000000..311d6a1c
 --- /dev/null
 +++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
-@@ -0,0 +1,1264 @@
+@@ -0,0 +1,1268 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Foundation
 + *
 + * SPDX-License-Identifier: Apache-2.0 */
@@ -1410,8 +1410,12 @@ index 00000000..311d6a1c
 +        scaler.outputTexture = entry->out_tex;
 +        scaler.shouldResetHistory = (params.reset_history || !entry->has_run) ? YES : NO;
 +        scaler.depthReversed = params.depth_reversed ? YES : NO;
-+        scaler.jitterOffsetX = params.jitter_x;
-+        scaler.jitterOffsetY = -params.jitter_y;
++        const bool valid_jitter = std::isfinite(params.jitter_x) &&
++                                  std::isfinite(params.jitter_y) &&
++                                  std::fabs(params.jitter_x) <= 2.0f &&
++                                  std::fabs(params.jitter_y) <= 2.0f;
++        scaler.jitterOffsetX = valid_jitter ? params.jitter_x : 0.0f;
++        scaler.jitterOffsetY = valid_jitter ? -params.jitter_y : 0.0f;
 +        scaler.motionVectorScaleX = 1.0f;
 +        scaler.motionVectorScaleY = 1.0f;
 +        if (params.has_camera_matrices) {
@@ -1523,7 +1527,7 @@ index bc057a80..1dac715d 100644
                             num_samples,
                             local_buffer_used || allow_inplace_modification,
                             pixel_jitter);
-@@ -119,6 +131,140 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
+@@ -119,6 +131,143 @@ bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
    return true;
  }
  
@@ -1638,8 +1642,11 @@ index bc057a80..1dac715d 100644
 +    fx_params.depth_is_accumulated = depth_is_accumulated;
 +    fx_params.motion_is_accumulated = motion_is_accumulated;
 +
-+    fx_params.jitter_x = pixel_jitter.x;
-+    fx_params.jitter_y = pixel_jitter.y;
++    const bool has_valid_jitter = std::isfinite(pixel_jitter.x) && std::isfinite(pixel_jitter.y) &&
++                                  std::fabs(pixel_jitter.x) <= 2.0f &&
++                                  std::fabs(pixel_jitter.y) <= 2.0f;
++    fx_params.jitter_x = has_valid_jitter ? pixel_jitter.x : 0.0f;
++    fx_params.jitter_y = has_valid_jitter ? pixel_jitter.y : 0.0f;
 +    fx_params.reset_history = !params_.temporally_stable || (pass_type != PASS_COMBINED);
 +    fx_params.mode = mode;
 +
