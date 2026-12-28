@@ -1,0 +1,790 @@
+From 11d910570cc364ca3fbe270d17530ebd462a4e79 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:10:00 +0200
+Subject: [PATCH 35/35] cycles: metal: add native-resolution primary edge and emission guide
+
+Add opt-in ALBEDO_NATIVE_PRIMARY_EDGE=1 support for MetalFX upscaling.
+Reuses the active PathTraceWorkGPU (swapping RenderBuffers with zero
+duplicate integrator SoA allocation) to trace a 1 spp native-resolution
+primary-only pass capturing direct emission, primary depth, and albedo
+(zero shadow rays, zero indirect bounces). Subtracts half-res
+PASS_EMISSION before MetalFX upscaling, performs depth-aware bilateral
+silhouette refinement and exact sky replacement in albedo_metalfx_pack,
+and restores crisp native-resolution directly-visible emission so 2-4 px
+emissive windows and sharp edges are preserved without smearing.
+---
+ intern/cycles/device/metal/albedo_metalfx_denoiser.h  |   23 +++++++++++++++++++++++
+ intern/cycles/device/metal/albedo_metalfx_denoiser.mm |  241 ++++++++++++++++++++++++++++++++++++++++
+ intern/cycles/integrator/denoiser_gpu.cpp             |   43 ++++++++++++++++++++++++++++++++++++++++
+ intern/cycles/integrator/denoiser_gpu.h               |    7 +++++++
+ intern/cycles/integrator/path_trace.cpp               |  119 ++++++++++++++++++++++++++++++++++++++++
+ intern/cycles/integrator/path_trace.h                 |    9 +++++++++
+ intern/cycles/integrator/path_trace_work.h            |    7 +++++++
+ intern/cycles/integrator/path_trace_work_gpu.cpp      |    4 +++-
+ intern/cycles/kernel/data_template.h                  |    2 ++
+ intern/cycles/kernel/integrator/shade_surface.h       |    6 ++++++
+ intern/cycles/scene/film.cpp                          |    9 +++++++++
+ 11 files changed, 459 insertions(+), 11 deletions(-)
+
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.h b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+index 51d3c18..a194946 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.h
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+@@ -74,6 +74,21 @@ struct AlbedoMetalFXDenoiseParams {
+   int pass_denoising_depth = -1;
+   int pass_motion = -1;
+   int pass_motion_weight = -1;
++  int pass_emission = -1;
++
++  /* Optional 1 spp native-resolution primary visibility & direct-emission guide buffer
++   * (ALBEDO_NATIVE_PRIMARY_EDGE=1 during upscaling). */
++  void *native_edge_mtl_buffer = nullptr;
++  uint64_t native_edge_buffer_length = 0;
++  int native_offset = 0;
++  int native_stride = 0;
++  int native_pass_stride = 0;
++  int native_pass_combined = -1;
++  int native_pass_emission = -1;
++  int native_pass_depth = -1;
++  int native_pass_albedo = -1;
++  bool native_depth_is_ray_length = false;
++  bool native_depth_subtracts_nearclip = false;
+   /* PASS_DENOISING_DEPTH / PASS_DENOISING_BACKWARD_MOTION are accumulated across SPP;
+    * raw PASS_DEPTH is written once at sample 0; raw PASS_MOTION must be divided by
+    * PASS_MOTION_WEIGHT. */
+@@ -174,6 +189,9 @@ class AlbedoMetalFXDenoiser {
+   /* Parse CYCLES_ALBEDO_METALFX_RESET (defaults to false). */
+   static bool configured_reset_history();
+ 
++  /* Parse ALBEDO_NATIVE_PRIMARY_EDGE (defaults to false). */
++  static bool configured_native_primary_edge();
++
+   /* Execute in-process MetalFX denoising directly on Cycles' live MTLBuffer and MTLCommandQueue.
+    * Returns true on success; returns false on unsupported hardware/OS or error so caller can fall
+    * back cleanly. */
+@@ -249,6 +267,11 @@ class AlbedoMetalFXDenoiser {
+     return false;
+   }
+ 
++  static bool configured_native_primary_edge()
++  {
++    return false;
++  }
++
+   bool denoise(void * /*mtl_command_queue*/,
+                void * /*mtl_render_buffer*/,
+                const AlbedoMetalFXDenoiseParams & /*params*/,
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+index 858662d..febb0ca 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+@@ -90,8 +90,8 @@
+ 
+   uint32_t use_analytical_motion;
+   uint32_t write_sample_scale;
+-  uint32_t _pad0;
+-  uint32_t _pad1;
++  int32_t pass_emission;
++  uint32_t subtract_low_emission;
+ 
+   simd_float4 proj_ray_params;
+   simd_float4 cam_to_world_col0;
+@@ -122,9 +122,29 @@
+   uint32_t use_compositing;
+   uint32_t has_sample_scale_tex;
+   uint32_t _pad0;
++
++  uint32_t has_native_edge;
++  uint32_t has_low_depth_tex;
++  int32_t native_offset;
++  int32_t native_stride;
++
++  int32_t native_pass_stride;
++  int32_t native_pass_combined;
++  int32_t native_pass_emission;
++  int32_t native_pass_depth;
++
++  int32_t native_pass_albedo;
++  uint32_t native_depth_is_ray_length;
++  uint32_t native_depth_subtracts_nearclip;
++  uint32_t depth_reversed;
++
++  uint32_t is_orthographic;
++  float clip_start;
++  float clip_end;
++  uint32_t restore_emission;
+ };
+-static_assert(sizeof(PackParamsHost) == 64,
+-              "PackParamsHost must stay 64 bytes and 16-byte aligned");
++static_assert(sizeof(PackParamsHost) == 128,
++              "PackParamsHost must stay 128 bytes and 16-byte aligned");
+ 
+ static const char *const kAlbedoMetalFXShaders = R"MSL(
+ #include <metal_stdlib>
+@@ -168,8 +188,8 @@
+ 
+   uint use_analytical_motion;
+   uint write_sample_scale;
+-  uint _pad0;
+-  uint _pad1;
++  int pass_emission;
++  uint subtract_low_emission;
+ 
+   float4 proj_ray_params;
+   float4 cam_to_world_col0;
+@@ -198,6 +218,26 @@
+   uint use_compositing;
+   uint has_sample_scale_tex;
+   uint _pad0;
++
++  uint has_native_edge;
++  uint has_low_depth_tex;
++  int native_offset;
++  int native_stride;
++
++  int native_pass_stride;
++  int native_pass_combined;
++  int native_pass_emission;
++  int native_pass_depth;
++
++  int native_pass_albedo;
++  uint native_depth_is_ray_length;
++  uint native_depth_subtracts_nearclip;
++  uint depth_reversed;
++
++  uint is_orthographic;
++  float clip_start;
++  float clip_end;
++  uint restore_emission;
+ };
+ 
+ static inline float compute_sample_scale(device const float *pixel,
+@@ -230,6 +270,27 @@ static inline float encode_metal_ndc_depth(float zv,
+   return clamp((f * (zc - n)) / (zc * span), 0.0f, 0.99999994f);
+ }
+ 
++static inline float decode_metal_ndc_depth(float z_ndc,
++                                           float n,
++                                           float f,
++                                           bool is_ortho,
++                                           bool depth_reversed,
++                                           thread bool &out_is_sky) {
++  out_is_sky = depth_reversed ? (z_ndc <= 1e-4f) : (z_ndc >= 0.9999f);
++  if (out_is_sky || !isfinite(z_ndc)) {
++    out_is_sky = true;
++    return f;
++  }
++  const float span = max(f - n, 1e-6f);
++  if (is_ortho) {
++    return depth_reversed ? (f - z_ndc * span) : (n + z_ndc * span);
++  }
++  if (depth_reversed) {
++    return (n * f) / max(n + z_ndc * span, 1e-6f);
++  }
++  return (n * f) / max(f - z_ndc * span, 1e-6f);
++}
++
+ kernel void albedo_metalfx_unpack_spatial(
+     device const float *render_buffer [[buffer(0)]],
+     constant UnpackParams &params [[buffer(1)]],
+@@ -254,6 +315,14 @@ kernel void albedo_metalfx_unpack_spatial(
+                       pixel[params.pass_noisy_color + 2]) *
+                inv_scale;
+   col = select(float3(0.0f), col, isfinite(col));
++  if (params.subtract_low_emission != 0u && params.pass_emission >= 0) {
++    float3 emiss = float3(pixel[params.pass_emission + 0],
++                          pixel[params.pass_emission + 1],
++                          pixel[params.pass_emission + 2]) *
++                   inv_scale;
++    emiss = select(float3(0.0f), max(emiss, float3(0.0f)), isfinite(emiss));
++    col = max(col - emiss, float3(0.0f));
++  }
+   col = clamp(col, float3(0.0f), float3(65504.0f));
+ 
+   float trans = 0.0f;
+@@ -301,6 +370,14 @@ kernel void albedo_metalfx_unpack_denoised(
+                       pixel[params.pass_noisy_color + 2]) *
+                inv_scale;
+   col = select(float3(0.0f), col, isfinite(col));
++  if (params.subtract_low_emission != 0u && params.pass_emission >= 0) {
++    float3 emiss = float3(pixel[params.pass_emission + 0],
++                          pixel[params.pass_emission + 1],
++                          pixel[params.pass_emission + 2]) *
++                   inv_scale;
++    emiss = select(float3(0.0f), max(emiss, float3(0.0f)), isfinite(emiss));
++    col = max(col - emiss, float3(0.0f));
++  }
+   col = clamp(col, float3(0.0f), float3(65504.0f));
+ 
+   float trans = 0.0f;
+@@ -487,9 +564,11 @@ kernel void albedo_metalfx_unpack_denoised(
+ kernel void albedo_metalfx_pack(
+     device float *render_buffer [[buffer(0)]],
+     constant PackParams &params [[buffer(1)]],
++    device const float *native_render_buffer [[buffer(2)]],
+     texture2d<half, access::read> out_tex [[texture(0)]],
+     texture2d<half, access::sample> trans_tex [[texture(1)]],
+     texture2d<float, access::read> sample_scale_tex [[texture(2)]],
++    texture2d<float, access::read> low_depth_tex [[texture(3)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.out_width || gid.y >= params.out_height) {
+     return;
+@@ -506,6 +585,96 @@ kernel void albedo_metalfx_pack(
+   float3 rgb = select(float3(0.0f), denoised.rgb, isfinite(denoised.rgb));
+   rgb = max(rgb, float3(0.0f));
+ 
++  /* Opt-in native-resolution primary visibility & direct-emission composite (ALBEDO_NATIVE_PRIMARY_EDGE=1).
++   * Preserves crisp 2-4 px emissive windows and silhouette edges during 2x MetalFX upscaling. */
++  if (params.has_native_edge != 0u) {
++    const long nat_idx = long(params.native_offset) + long(int(gid.x) + params.out_full_x) +
++                         long(int(out_cy) + params.out_full_y) * long(params.native_stride);
++    device const float *nat_px = native_render_buffer + ulong(nat_idx) * ulong(params.native_pass_stride);
++
++    const float n = max(params.clip_start, 1e-6f);
++    const float f = max(params.clip_end, n + 1e-4f);
++    const bool is_ortho = (params.is_orthographic != 0u);
++    const bool depth_rev = (params.depth_reversed != 0u);
++    bool native_is_sky = false;
++    float native_z = 0.0f;
++    if (params.native_pass_depth >= 0) {
++      const float raw_nz = nat_px[params.native_pass_depth];
++      if (!isfinite(raw_nz) || raw_nz <= 0.0f) {
++        native_is_sky = true;
++      } else {
++        native_z = params.native_depth_subtracts_nearclip != 0u ? (n + raw_nz) : raw_nz;
++        if (!isfinite(native_z) || native_z >= f * 0.999f) {
++          native_is_sky = true;
++        }
++      }
++    }
++
++    if (params.native_pass_depth >= 0 && native_is_sky && params.native_pass_combined >= 0) {
++      float3 nat_bg = float3(nat_px[params.native_pass_combined + 0],
++                             nat_px[params.native_pass_combined + 1],
++                             nat_px[params.native_pass_combined + 2]);
++      nat_bg = select(float3(0.0f), max(nat_bg, float3(0.0f)), isfinite(nat_bg));
++      rgb = nat_bg;
++    } else if (params.native_pass_depth >= 0 && !native_is_sky && params.has_low_depth_tex != 0u) {
++      const int2 low_center = int2(
++          clamp(int((float(gid.x) + 0.5f) * float(params.in_width) / float(params.out_width)),
++                0,
++                int(params.in_width) - 1),
++          clamp(int((float(gid.y) + 0.5f) * float(params.in_height) / float(params.out_height)),
++                0,
++                int(params.in_height) - 1));
++      bool low_is_sky = false;
++      const float low_z = decode_metal_ndc_depth(
++          low_depth_tex.read(uint2(low_center)).x, n, f, is_ortho, depth_rev, low_is_sky);
++      const float rel_dz = fabs(native_z - low_z) / max(native_z, 1e-3f);
++      if (low_is_sky || rel_dz > 0.05f) {
++        float3 acc_rgb = float3(0.0f);
++        float w_sum = 0.0f;
++        for (int dy = -1; dy <= 1; ++dy) {
++          for (int dx = -1; dx <= 1; ++dx) {
++            const int nx = clamp(int(gid.x) + dx, 0, int(params.out_width) - 1);
++            const int ny = clamp(int(gid.y) + dy, 0, int(params.out_height) - 1);
++            const int2 nl = int2(
++                clamp(int((float(nx) + 0.5f) * float(params.in_width) / float(params.out_width)),
++                      0,
++                      int(params.in_width) - 1),
++                clamp(int((float(ny) + 0.5f) * float(params.in_height) / float(params.out_height)),
++                      0,
++                      int(params.in_height) - 1));
++            bool nl_sky = false;
++            const float nl_z = decode_metal_ndc_depth(
++                low_depth_tex.read(uint2(nl)).x, n, f, is_ortho, depth_rev, nl_sky);
++            if (nl_sky) {
++              continue;
++            }
++            const float dz = fabs(native_z - nl_z) / max(native_z, 1e-3f);
++            const float spatial_w = exp(-float(dx * dx + dy * dy) / 1.5f);
++            const float depth_w = exp(-(dz * dz) / 0.0025f);
++            const float w = spatial_w * depth_w;
++            if (w > 1e-4f) {
++              float3 tap = float3(out_tex.read(uint2(uint(nx), uint(ny))).rgb);
++              tap = select(float3(0.0f), max(tap, float3(0.0f)), isfinite(tap));
++              acc_rgb += tap * w;
++              w_sum += w;
++            }
++          }
++        }
++        if (w_sum > 1e-4f) {
++          rgb = acc_rgb / w_sum;
++        }
++      }
++    }
++
++    if (params.restore_emission != 0u && params.native_pass_emission >= 0) {
++      float3 nat_emiss = float3(nat_px[params.native_pass_emission + 0],
++                                nat_px[params.native_pass_emission + 1],
++                                nat_px[params.native_pass_emission + 2]);
++      nat_emiss = select(float3(0.0f), max(nat_emiss, float3(0.0f)), isfinite(nat_emiss));
++      rgb = max(rgb, float3(0.0f)) + nat_emiss;
++    }
++  }
++
+   const bool is_upscaled =
+       (params.out_width != params.in_width) || (params.out_height != params.in_height);
+ 
+@@ -817,7 +986,8 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       !check_pass(params.pass_denoising_roughness, 1, "denoising_roughness") ||
+       !check_pass(params.pass_denoising_depth, 1, "denoising_depth") ||
+       !check_pass(params.pass_motion, 2, "motion") ||
+-      !check_pass(params.pass_motion_weight, 1, "motion_weight"))
++      !check_pass(params.pass_motion_weight, 1, "motion_weight") ||
++      !check_pass(params.pass_emission, 3, "emission"))
+   {
+     return false;
+   }
+@@ -1429,6 +1599,11 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+   return parse_bool_env("CYCLES_ALBEDO_METALFX_RESET");
+ }
+ 
++bool AlbedoMetalFXDenoiser::configured_native_primary_edge()
++{
++  return parse_bool_env("ALBEDO_NATIVE_PRIMARY_EDGE");
++}
++
+ void AlbedoMetalFXDenoiser::clear_cache()
+ {
+   if (!impl_) {
+@@ -1690,6 +1865,38 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       }
+     }
+ 
++    bool use_native_edge = false;
++    id<MTLBuffer> native_buf = render_buf;
++    if (params.native_edge_mtl_buffer != nullptr && params.native_pass_stride > 0 &&
++        params.native_stride > 0 && is_upscaled)
++    {
++      const int64_t nat_min_idx = int64_t(params.native_offset) + int64_t(params.out_full_x) +
++                                  int64_t(params.out_full_y) * int64_t(params.native_stride);
++      const int64_t nat_max_idx = int64_t(params.native_offset) +
++                                  int64_t(params.out_width - 1 + params.out_full_x) +
++                                  int64_t(params.out_height - 1 + params.out_full_y) *
++                                      int64_t(params.native_stride);
++      if (nat_min_idx >= 0 && nat_max_idx >= nat_min_idx) {
++        const uint64_t nat_bytes =
++            (uint64_t(nat_max_idx) + 1u) * uint64_t(params.native_pass_stride) * sizeof(float);
++        const bool offsets_ok =
++            (params.native_pass_combined < 0 ||
++             params.native_pass_combined + 3 <= params.native_pass_stride) &&
++            (params.native_pass_emission < 0 ||
++             params.native_pass_emission + 3 <= params.native_pass_stride) &&
++            (params.native_pass_depth < 0 ||
++             params.native_pass_depth + 1 <= params.native_pass_stride) &&
++            (params.native_pass_albedo < 0 ||
++             params.native_pass_albedo + 3 <= params.native_pass_stride);
++        if (offsets_ok && nat_bytes <= params.native_edge_buffer_length) {
++          use_native_edge = true;
++          native_buf = ALBEDO_BRIDGE_ID(id<MTLBuffer>, params.native_edge_mtl_buffer);
++        }
++      }
++    }
++    const bool separate_emission = use_native_edge && (params.pass_emission >= 0) &&
++                                   (params.native_pass_emission >= 0);
++
+     UnpackParamsHost unpack_params{};
+     unpack_params.in_width = in_w;
+     unpack_params.in_height = in_h;
+@@ -1721,6 +1928,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     unpack_params.has_camera_matrices = params.has_camera_matrices ? 1u : 0u;
+     unpack_params.use_analytical_motion = use_analytical_motion ? 1u : 0u;
+     unpack_params.write_sample_scale = need_sample_scale_tex ? 1u : 0u;
++    unpack_params.pass_emission = params.pass_emission;
++    unpack_params.subtract_low_emission = separate_emission ? 1u : 0u;
+     unpack_params.proj_ray_params = proj_ray_params;
+     unpack_params.cam_to_world_col0 = cam_to_world_col0;
+     unpack_params.cam_to_world_col1 = cam_to_world_col1;
+@@ -1744,6 +1953,22 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     pack_params.num_components = params.num_components;
+     pack_params.use_compositing = params.use_compositing ? 1u : 0u;
+     pack_params.has_sample_scale_tex = need_sample_scale_tex ? 1u : 0u;
++    pack_params.has_native_edge = use_native_edge ? 1u : 0u;
++    pack_params.has_low_depth_tex = use_denoised ? 1u : 0u;
++    pack_params.native_offset = params.native_offset;
++    pack_params.native_stride = params.native_stride;
++    pack_params.native_pass_stride = params.native_pass_stride;
++    pack_params.native_pass_combined = params.native_pass_combined;
++    pack_params.native_pass_emission = params.native_pass_emission;
++    pack_params.native_pass_depth = params.native_pass_depth;
++    pack_params.native_pass_albedo = params.native_pass_albedo;
++    pack_params.native_depth_is_ray_length = params.native_depth_is_ray_length ? 1u : 0u;
++    pack_params.native_depth_subtracts_nearclip = params.native_depth_subtracts_nearclip ? 1u : 0u;
++    pack_params.depth_reversed = params.depth_reversed ? 1u : 0u;
++    pack_params.is_orthographic = params.is_orthographic ? 1u : 0u;
++    pack_params.clip_start = params.clip_start;
++    pack_params.clip_end = params.clip_end;
++    pack_params.restore_emission = separate_emission ? 1u : 0u;
+ 
+     id<MTLCommandBuffer> cb = [queue commandBuffer];
+     if (!cb) {
+@@ -1846,9 +2071,11 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       [pe setComputePipelineState:impl_->pso_pack];
+       [pe setBuffer:render_buf offset:0 atIndex:0];
+       [pe setBytes:&pack_params length:sizeof(pack_params) atIndex:1];
++      [pe setBuffer:native_buf offset:0 atIndex:2];
+       [pe setTexture:entry->out_tex atIndex:0];
+       [pe setTexture:entry->trans_tex atIndex:1];
+       [pe setTexture:active_sample_scale_tex atIndex:2];
++      [pe setTexture:(use_denoised ? entry->depth_tex : impl_->dummy_r32f_tex) atIndex:3];
+       dispatch_2d(pe, impl_->pso_pack, out_w, out_h);
+       [pe endEncoding];
+     }
+diff --git a/intern/cycles/integrator/denoiser_gpu.cpp b/intern/cycles/integrator/denoiser_gpu.cpp
+index 752bb07..2149acf 100644
+--- a/intern/cycles/integrator/denoiser_gpu.cpp
++++ b/intern/cycles/integrator/denoiser_gpu.cpp
+@@ -165,6 +165,19 @@ void DenoiserGPU::clear_metalfx_scene_context()
+   metalfx_scene_ctx_ = MetalFXSceneContext{};
+ }
+ 
++void DenoiserGPU::set_metalfx_native_edge_buffer(RenderBuffers *native_buffers,
++                                                 const BufferParams &native_params)
++{
++  metalfx_native_edge_buffers_ = native_buffers;
++  metalfx_native_edge_params_ = native_params;
++}
++
++void DenoiserGPU::clear_metalfx_native_edge_buffer()
++{
++  metalfx_native_edge_buffers_ = nullptr;
++  metalfx_native_edge_params_ = BufferParams{};
++}
++
+ static bool populate_metalfx_camera_matrices(const BufferParams &buffer_params,
+                                              const int camera_type,
+                                              const float nearclip,
+@@ -515,11 +528,41 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+     fx_params.pass_denoising_depth = pass_depth;
+     fx_params.pass_motion = pass_motion;
+     fx_params.pass_motion_weight = pass_motion_weight;
++    fx_params.pass_emission = buffer_params.get_pass_offset(PASS_EMISSION);
+     fx_params.depth_is_accumulated = depth_is_accumulated;
+     fx_params.motion_is_accumulated = motion_is_accumulated;
+     fx_params.depth_is_ray_length = depth_is_ray_length;
+     fx_params.depth_subtracts_nearclip = depth_subtracts_nearclip;
+ 
++    if (is_upscaled && pass_type == PASS_COMBINED && metalfx_native_edge_buffers_ != nullptr &&
++        metalfx_native_edge_buffers_->buffer.device_pointer &&
++        metalfx_native_edge_buffers_->buffer.device == denoiser_device)
++    {
++      void *nat_mtl_buf = denoiser_device->get_native_buffer(
++          metalfx_native_edge_buffers_->buffer.device_pointer);
++      if (nat_mtl_buf != nullptr) {
++        fx_params.native_edge_mtl_buffer = nat_mtl_buf;
++        fx_params.native_edge_buffer_length = uint64_t(
++            metalfx_native_edge_buffers_->buffer.memory_size());
++        fx_params.native_offset = metalfx_native_edge_params_.offset;
++        fx_params.native_stride = metalfx_native_edge_params_.stride;
++        fx_params.native_pass_stride = metalfx_native_edge_params_.pass_stride;
++        fx_params.native_pass_combined = metalfx_native_edge_params_.get_pass_offset(
++            PASS_COMBINED, PassMode::NOISY);
++        fx_params.native_pass_emission = metalfx_native_edge_params_.get_pass_offset(
++            PASS_EMISSION);
++        int nat_depth = metalfx_native_edge_params_.get_pass_offset(PASS_DENOISING_DEPTH);
++        if (nat_depth == PASS_UNUSED) {
++          nat_depth = metalfx_native_edge_params_.get_pass_offset(PASS_DEPTH);
++        }
++        fx_params.native_pass_depth = nat_depth;
++        fx_params.native_pass_albedo = metalfx_native_edge_params_.get_pass_offset(
++            PASS_DENOISING_ALBEDO);
++        fx_params.native_depth_is_ray_length = false;
++        fx_params.native_depth_subtracts_nearclip = false;
++      }
++    }
++
+     const bool has_valid_jitter = std::isfinite(pixel_jitter.x) && std::isfinite(pixel_jitter.y) &&
+                                   std::fabs(pixel_jitter.x) <= 2.0f &&
+                                   std::fabs(pixel_jitter.y) <= 2.0f;
+diff --git a/intern/cycles/integrator/denoiser_gpu.h b/intern/cycles/integrator/denoiser_gpu.h
+index 722554f..3ea0272 100644
+--- a/intern/cycles/integrator/denoiser_gpu.h
++++ b/intern/cycles/integrator/denoiser_gpu.h
+@@ -40,6 +40,11 @@ class DenoiserGPU : public Denoiser {
+                                  uint64_t scene_session_tag);
+   void clear_metalfx_scene_context();
+ 
++  /* Optional 1 spp native-resolution primary visibility & direct-emission guide buffer. */
++  void set_metalfx_native_edge_buffer(RenderBuffers *native_buffers,
++                                      const BufferParams &native_params);
++  void clear_metalfx_native_edge_buffer();
++
+   /* Run one microframe of in-session Halton temporal MetalFX denoising directly on GPU. */
+   bool denoise_buffer_metalfx_subframe(const BufferParams &buffer_params,
+                                        const BufferParams &denoised_buffer_params,
+@@ -126,6 +131,8 @@ class DenoiserGPU : public Denoiser {
+ 
+   unique_ptr<AlbedoMetalFXDenoiser> metalfx_denoiser_;
+   MetalFXSceneContext metalfx_scene_ctx_;
++  RenderBuffers *metalfx_native_edge_buffers_ = nullptr;
++  BufferParams metalfx_native_edge_params_{};
+ #endif
+ 
+   class DenoisePass {
+diff --git a/intern/cycles/integrator/path_trace.cpp b/intern/cycles/integrator/path_trace.cpp
+index 0d77c88..0e57ba5 100644
+--- a/intern/cycles/integrator/path_trace.cpp
++++ b/intern/cycles/integrator/path_trace.cpp
+@@ -196,6 +196,9 @@ void PathTrace::device_free()
+   for (auto &&path_trace_work : path_trace_works_) {
+     path_trace_work->get_render_buffers()->reset(empty_params);
+   }
++#if defined(WITH_METAL) && defined(__APPLE__)
++  native_edge_buffers_.reset();
++#endif
+   render_state_.need_reset_params = true;
+ }
+ 
+@@ -871,6 +874,89 @@ void PathTrace::cryptomatte_postprocess(const RenderWork &render_work)
+   });
+ }
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++bool PathTrace::render_native_primary_edge_guide(PathTraceWork *path_trace_work,
++                                                 const BufferParams &low_params,
++                                                 const BufferParams &native_params)
++{
++  if (!path_trace_work || !device_scene_ || low_params.width <= 0 || low_params.height <= 0 ||
++      native_params.width <= 0 || native_params.height <= 0)
++  {
++    return false;
++  }
++
++  Device *work_device = path_trace_work->get_device();
++  if (!work_device || work_device->info.type != DEVICE_METAL) {
++    return false;
++  }
++
++  if (!native_edge_buffers_ || native_edge_buffers_->buffer.device != work_device) {
++    native_edge_buffers_ = make_unique<RenderBuffers>(work_device);
++  }
++  native_edge_buffers_->reset(native_params);
++
++  const KernelCamera saved_cam = device_scene_->data.cam;
++  const float2 saved_jitter = device_scene_->data.integrator.pixel_jitter;
++  const int saved_primary_only = device_scene_->data.integrator.albedo_native_primary_only;
++  const BufferParams saved_big_tile = render_state_.effective_big_tile_params;
++  const BufferParams saved_denoised_big_tile = render_state_.effective_denoised_big_tile_params;
++
++  /* Scale camera raster mapping from low-res to native-res so every full-res primary ray aligns
++   * exactly with the upscaled frustum without modifying the user's camera. */
++  const float sx = float(low_params.width) / float(native_params.width);
++  const float sy = float(low_params.height) / float(native_params.height);
++  const float inv_sx = 1.0f / sx;
++  const float inv_sy = 1.0f / sy;
++
++  KernelCamera &cam = device_scene_->data.cam;
++  cam.width = float(native_params.width);
++  cam.height = float(native_params.height);
++  cam.rastertocamera.x.x *= sx;
++  cam.rastertocamera.y.x *= sx;
++  cam.rastertocamera.z.x *= sx;
++  cam.rastertocamera.w.x *= sx;
++  cam.rastertocamera.x.y *= sy;
++  cam.rastertocamera.y.y *= sy;
++  cam.rastertocamera.z.y *= sy;
++  cam.rastertocamera.w.y *= sy;
++  cam.rastertoworld.x.x *= sx;
++  cam.rastertoworld.y.x *= sx;
++  cam.rastertoworld.z.x *= sx;
++  cam.rastertoworld.w.x *= sx;
++  cam.rastertoworld.x.y *= sy;
++  cam.rastertoworld.y.y *= sy;
++  cam.rastertoworld.z.y *= sy;
++  cam.rastertoworld.w.y *= sy;
++  cam.worldtoraster.x *= inv_sx;
++  cam.worldtoraster.y *= inv_sy;
++  cam.dx *= sx;
++  cam.dy *= sy;
++
++  device_scene_->data.integrator.pixel_jitter = zero_float2();
++  device_scene_->data.integrator.albedo_native_primary_only = 1;
++  device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++
++  path_trace_work->swap_render_buffers(native_edge_buffers_);
++  const auto restore_state = make_scoped_defer([&]() {
++    path_trace_work->swap_render_buffers(native_edge_buffers_);
++    path_trace_work->set_effective_buffer_params(
++        saved_big_tile, saved_big_tile, saved_denoised_big_tile, saved_denoised_big_tile);
++    device_scene_->data.cam = saved_cam;
++    device_scene_->data.integrator.pixel_jitter = saved_jitter;
++    device_scene_->data.integrator.albedo_native_primary_only = saved_primary_only;
++    device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++  });
++
++  path_trace_work->set_effective_buffer_params(
++      native_params, native_params, native_params, native_params);
++  path_trace_work->zero_render_buffers();
++
++  PathTraceWork::RenderStatistics stats;
++  path_trace_work->render_samples(stats, 0, 1, 0);
++  return !render_cancel_.is_requested && !work_device->have_error();
++}
++#endif
++
+ void PathTrace::denoise(const RenderWork &render_work)
+ {
+   if (!render_work.tile.denoise) {
+@@ -915,7 +1001,9 @@ void PathTrace::denoise(const RenderWork &render_work)
+   }
+ 
+ #if defined(WITH_METAL) && defined(__APPLE__)
+-  if (DenoiserGPU *denoiser_gpu = dynamic_cast<DenoiserGPU *>(denoiser_.get())) {
++  DenoiserGPU *metalfx_gpu = dynamic_cast<DenoiserGPU *>(denoiser_.get());
++  bool used_native_edge_guide = false;
++  if (metalfx_gpu) {
+     if (device_scene_) {
+       const bool follow_reflections = (device_scene_->data.film.denoising_pass_options_flag &
+                                        DENOISING_PASS_FOLLOW_REFLECTIONS) != 0;
+@@ -923,11 +1011,30 @@ void PathTrace::denoise(const RenderWork &render_work)
+           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) ^
+           (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_scene_)) *
+            0x9E3779B97F4A7C15ULL);
+-      denoiser_gpu->set_metalfx_scene_context(
++      metalfx_gpu->set_metalfx_scene_context(
+           device_scene_->data.cam, follow_reflections, session_tag);
+     }
+     else {
+-      denoiser_gpu->clear_metalfx_scene_context();
++      metalfx_gpu->clear_metalfx_scene_context();
++    }
++
++    const bool is_upscaled = (render_state_.effective_denoised_big_tile_params.width >
++                              render_state_.effective_big_tile_params.width) ||
++                             (render_state_.effective_denoised_big_tile_params.height >
++                              render_state_.effective_big_tile_params.height);
++    if (is_upscaled && !big_tile_denoise_work_ && path_trace_works_.size() == 1 &&
++        denoiser_device && denoiser_device->info.type == DEVICE_METAL &&
++        AlbedoMetalFXDenoiser::is_enabled() &&
++        AlbedoMetalFXDenoiser::configured_native_primary_edge())
++    {
++      if (render_native_primary_edge_guide(path_trace_works_.front().get(),
++                                           render_state_.effective_big_tile_params,
++                                           render_state_.effective_denoised_big_tile_params))
++      {
++        metalfx_gpu->set_metalfx_native_edge_buffer(
++            native_edge_buffers_.get(), render_state_.effective_denoised_big_tile_params);
++        used_native_edge_guide = true;
++      }
+     }
+   }
+ #endif
+@@ -942,6 +1049,12 @@ void PathTrace::denoise(const RenderWork &render_work)
+     render_state_.has_denoised_result = true;
+   }
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  if (metalfx_gpu && used_native_edge_guide) {
++    metalfx_gpu->clear_metalfx_native_edge_buffer();
++  }
++#endif
++
+   render_scheduler_.report_denoise_time(render_work, time_dt() - start_time);
+ }
+ 
+diff --git a/intern/cycles/integrator/path_trace.h b/intern/cycles/integrator/path_trace.h
+index 0a47de4..6e536ab 100644
+--- a/intern/cycles/integrator/path_trace.h
++++ b/intern/cycles/integrator/path_trace.h
+@@ -295,6 +295,15 @@ class PathTrace {
+   /* Denoiser device descriptor which holds the denoised big tile for multi-device workloads. */
+   unique_ptr<PathTraceWork> big_tile_denoise_work_;
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  /* Reusable 1 spp native-resolution primary visibility & direct-emission guide buffer
++   * (allocated only when ALBEDO_NATIVE_PRIMARY_EDGE=1 during MetalFX upscaling). */
++  unique_ptr<RenderBuffers> native_edge_buffers_;
++  bool render_native_primary_edge_guide(PathTraceWork *path_trace_work,
++                                        const BufferParams &low_params,
++                                        const BufferParams &native_params);
++#endif
++
+ #if defined(WITH_PATH_GUIDING)
+   /* Guiding related attributes */
+   GuidingParams guiding_params_;
+diff --git a/intern/cycles/integrator/path_trace_work.h b/intern/cycles/integrator/path_trace_work.h
+index 2e51f64..6960976 100644
+--- a/intern/cycles/integrator/path_trace_work.h
++++ b/intern/cycles/integrator/path_trace_work.h
+@@ -42,6 +42,13 @@ class PathTraceWork {
+    * correspond to the big tile size and relative device performance. */
+   RenderBuffers *get_render_buffers();
+ 
++  /* Swap owned RenderBuffers (used by opt-in native-res primary guide pass without duplicating
++   * integrator SoA path states in unified memory). */
++  void swap_render_buffers(unique_ptr<RenderBuffers> &other)
++  {
++    std::swap(buffers_, other);
++  }
++
+   /* Set effective parameters of the big tile and the work itself. */
+   void set_effective_buffer_params(const BufferParams &effective_big_tile_params,
+                                    const BufferParams &effective_buffer_params,
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index c156a3a..0addf9b 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -432,7 +432,9 @@ void PathTraceWorkGPU::alloc_albedo_restir()
+ void PathTraceWorkGPU::prepare_albedo_restir_frame(const int start_sample,
+                                                    const int sample_offset)
+ {
+-  if (!device_scene_->data.integrator.use_albedo_restir_temporal) {
++  if (!device_scene_->data.integrator.use_albedo_restir_temporal ||
++      device_scene_->data.integrator.albedo_native_primary_only)
++  {
+     return;
+   }
+   alloc_albedo_restir();
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 78a1561..28b0eb7 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -266,6 +266,8 @@ KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_has_prev)
+ KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_write_sample)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_native_primary_only)
+ 
+ KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index ea82d8a..ca049c7 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -1314,6 +1314,12 @@ ccl_device int integrate_surface(KernelGlobals kg,
+ #endif
+     }
+ 
++    /* Native-resolution 1 spp primary edge & direct-emission guide pass: stop immediately
++     * after emission and primary G-buffer writes (zero shadow rays, zero indirect bounces). */
++    if (kernel_data.integrator.albedo_native_primary_only && !(sd.flag & SD_TRANSPARENT)) {
++      return LABEL_NONE;
++    }
++
+     /* Load random number state. */
+     RNGState rng_state;
+     path_state_rng_load(state, &rng_state);
+diff --git a/intern/cycles/scene/film.cpp b/intern/cycles/scene/film.cpp
+index fe8ca4d..1e5cf22 100644
+--- a/intern/cycles/scene/film.cpp
++++ b/intern/cycles/scene/film.cpp
+@@ -602,6 +602,15 @@ void Film::update_passes(Scene *scene)
+     if (denoiser_passes & DENOISER_PASS_BACKWARD_MOTION) {
+       add_auto_pass(scene, PASS_DENOISING_BACKWARD_MOTION);
+     }
++#if defined(WITH_METAL) && defined(__APPLE__)
++    if (AlbedoMetalFXDenoiser::is_enabled() &&
++        AlbedoMetalFXDenoiser::configured_native_primary_edge() &&
++        (integrator->get_denoiser_upscale_factor() > 1.0f ||
++         AlbedoMetalFXDenoiser::configured_upscale_factor() > 1.0f))
++    {
++      add_auto_pass(scene, PASS_EMISSION);
++    }
++#endif
+   }
+ 
+   /* Create passes for shadow catcher. */
+-- 
+2.49.0

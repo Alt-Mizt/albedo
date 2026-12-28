@@ -15,7 +15,12 @@ from mathutils import Euler
 
 from .utils import (
     activate_scene,
+    assign_object_material,
+    ensure_unique_object_data,
+    ensure_writable_session_material,
+    get_material_logical_name,
     list_gn_inputs,
+    resolve_scene_material,
     set_gn_input,
 )
 
@@ -73,10 +78,13 @@ class BranchStore:
 
         for obj in sorted(scene.objects, key=lambda o: o.name):
             self._tracked_objects[obj.name] = obj
-            mat_slots = [slot.material.name if slot.material is not None else None for slot in obj.material_slots]
+            mat_slots = [
+                get_material_logical_name(slot.material) if slot.material is not None else None
+                for slot in obj.material_slots
+            ]
             for slot in obj.material_slots:
                 if slot.material is not None:
-                    used_materials[slot.material.name] = slot.material
+                    used_materials[get_material_logical_name(slot.material)] = slot.material
 
             entry: dict[str, Any] = {
                 "type": obj.type,
@@ -252,18 +260,15 @@ class BranchStore:
             if hasattr(obj, "lightgroup"):
                 obj.lightgroup = str(entry.get("lightgroup", ""))
 
-            # Restore material slots.
+            # Restore material slots without leaking across shared static meshes.
             mat_slots = entry.get("material_slots") or []
             if obj.data is not None and hasattr(obj.data, "materials") and mat_slots:
                 for idx, mname in enumerate(mat_slots):
-                    mat = bpy.data.materials.get(mname) if mname else None
-                    if idx < len(obj.data.materials):
-                        obj.data.materials[idx] = mat
-                    elif mat is not None:
-                        obj.data.materials.append(mat)
+                    mat = resolve_scene_material(scene, mname) if mname else None
+                    assign_object_material(obj, mat, idx)
 
             if obj.type == "LIGHT" and "light" in entry and obj.data is not None:
-                ld = obj.data
+                ld = ensure_unique_object_data(obj)
                 linfo = entry["light"]
                 ld.type = linfo["light_type"]
                 ld.energy = float(linfo["energy"])
@@ -276,7 +281,7 @@ class BranchStore:
                     ld.shadow_soft_size = float(linfo["size"])
 
             elif obj.type == "CAMERA" and "camera" in entry and obj.data is not None:
-                cd = obj.data
+                cd = ensure_unique_object_data(obj)
                 cinfo = entry["camera"]
                 cd.lens = float(cinfo["lens"])
                 cd.sensor_width = float(cinfo["sensor_width"])
@@ -290,9 +295,13 @@ class BranchStore:
                 raw_bytes = rec.mesh_coords[name]
                 me = obj.data
                 if len(me.vertices) * 3 * 4 == len(raw_bytes):
-                    arr = np.frombuffer(raw_bytes, dtype=np.float32)
-                    me.vertices.foreach_set("co", arr)
-                    me.update()
+                    cur_arr = np.empty(len(me.vertices) * 3, dtype=np.float32)
+                    me.vertices.foreach_get("co", cur_arr)
+                    if cur_arr.tobytes() != raw_bytes:
+                        me = ensure_unique_object_data(obj)
+                        arr = np.frombuffer(raw_bytes, dtype=np.float32)
+                        me.vertices.foreach_set("co", arr)
+                        me.update()
 
             mods = entry.get("modifiers") or {}
             for mod_name, minfo in mods.items():
@@ -318,22 +327,41 @@ class BranchStore:
             pname = entry.get("parent")
             obj.parent = scene.objects.get(pname) if pname else None
 
-        # 3. Restore material Principled BSDF sockets and image colorspaces.
+        # 3. Restore material Principled BSDF sockets and image colorspaces (session-scoped COW).
         restored_mats = 0
         for mat_name, m_entry in state["materials"].items():
-            mat = bpy.data.materials.get(mat_name)
+            mat = resolve_scene_material(scene, mat_name)
             if mat is None or mat.node_tree is None:
                 continue
+            principled_vals = m_entry.get("principled", {})
             bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
-            if bsdf is not None:
-                for sock_name, val in m_entry.get("principled", {}).items():
+            needs_write = False
+            if bsdf is not None and principled_vals:
+                for sock_name, val in principled_vals.items():
                     sock = bsdf.inputs.get(sock_name)
                     if sock is None:
                         continue
                     if isinstance(val, list):
-                        sock.default_value = tuple(float(x) for x in val)
-                    else:
-                        sock.default_value = float(val)
+                        cur_v = [round(float(x), 6) for x in sock.default_value[: len(val)]]
+                        if any(abs(a - float(b)) > 1e-6 for a, b in zip(cur_v, val)):
+                            needs_write = True
+                            break
+                    elif abs(float(sock.default_value) - float(val)) > 1e-6:
+                        needs_write = True
+                        break
+            if needs_write:
+                mat = ensure_writable_session_material(scene, mat, logical_name=mat_name)
+                bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                if bsdf is not None:
+                    for sock_name, val in principled_vals.items():
+                        sock = bsdf.inputs.get(sock_name)
+                        if sock is None:
+                            continue
+                        if isinstance(val, list):
+                            sock.default_value = tuple(float(x) for x in val)
+                        else:
+                            sock.default_value = float(val)
+                mat.update_tag()
             for img_name, cs_name in m_entry.get("image_colorspaces", {}).items():
                 img = bpy.data.images.get(img_name)
                 if img is not None:

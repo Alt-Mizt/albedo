@@ -1945,17 +1945,27 @@ def render_turbo(
                         _close_mmap_view(base_mmap)
                         del base_mmap
 
-                    refined_rgba, selective_refine_telemetry = (
-                        selective_refine.run_selective_native_refinement(
-                            scene=scene,
-                            base_rgba=base_rgba,
-                            output_w=out_w,
-                            output_h=out_h,
-                            refine_fraction=eff_refine_fraction,
-                            refine_samples=eff_refine_samples,
-                            denoiser="metalfx_1x",
+                    refine_env: dict[str, str | None] = {
+                        "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
+                        "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
+                        "CYCLES_ALBEDO_METALFX_TEMPORAL": "0",
+                        "CYCLES_ALBEDO_METALFX_RESET": "1",
+                        "CYCLES_ALBEDO_SHM_OUT": None,
+                    }
+                    if "ALBEDO_METALFX_SUBFRAMES" in os.environ:
+                        refine_env["ALBEDO_METALFX_SUBFRAMES"] = "1"
+                    with _scoped_env(refine_env):
+                        refined_rgba, selective_refine_telemetry = (
+                            selective_refine.run_selective_native_refinement(
+                                scene=scene,
+                                base_rgba=base_rgba,
+                                output_w=out_w,
+                                output_h=out_h,
+                                refine_fraction=eff_refine_fraction,
+                                refine_samples=eff_refine_samples,
+                                denoiser="metalfx_1x",
+                            )
                         )
-                    )
                     if abs_out:
                         t_e0 = time.perf_counter()
                         _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)
@@ -2134,17 +2144,27 @@ def render_turbo(
                     _close_mmap_view(base_mmap)
                     del base_mmap
 
-                refined_rgba, selective_refine_telemetry = (
-                    selective_refine.run_selective_native_refinement(
-                        scene=scene,
-                        base_rgba=base_rgba,
-                        output_w=out_w,
-                        output_h=out_h,
-                        refine_fraction=eff_refine_fraction,
-                        refine_samples=eff_refine_samples,
-                        denoiser="metalfx_1x" if metalrt else "oidn",
+                refine_env_sp: dict[str, str | None] = {
+                    "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
+                    "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
+                    "CYCLES_ALBEDO_METALFX_TEMPORAL": "0",
+                    "CYCLES_ALBEDO_METALFX_RESET": "1",
+                    "CYCLES_ALBEDO_SHM_OUT": None,
+                }
+                if "ALBEDO_METALFX_SUBFRAMES" in os.environ:
+                    refine_env_sp["ALBEDO_METALFX_SUBFRAMES"] = "1"
+                with _scoped_env(refine_env_sp):
+                    refined_rgba, selective_refine_telemetry = (
+                        selective_refine.run_selective_native_refinement(
+                            scene=scene,
+                            base_rgba=base_rgba,
+                            output_w=out_w,
+                            output_h=out_h,
+                            refine_fraction=eff_refine_fraction,
+                            refine_samples=eff_refine_samples,
+                            denoiser="metalfx_1x" if metalrt else "oidn",
+                        )
                     )
-                )
                 if abs_out:
                     t_e0 = time.perf_counter()
                     _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)
@@ -2323,17 +2343,27 @@ def render_turbo(
                     _close_mmap_view(base_mmap)
                     del base_mmap
 
-                refined_rgba, selective_refine_telemetry = (
-                    selective_refine.run_selective_native_refinement(
-                        scene=scene,
-                        base_rgba=base_rgba,
-                        output_w=out_w,
-                        output_h=out_h,
-                        refine_fraction=eff_refine_fraction,
-                        refine_samples=eff_refine_samples,
-                        denoiser="metalfx_1x" if metalrt else "oidn",
+                refine_env_sp: dict[str, str | None] = {
+                    "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
+                    "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
+                    "CYCLES_ALBEDO_METALFX_TEMPORAL": "0",
+                    "CYCLES_ALBEDO_METALFX_RESET": "1",
+                    "CYCLES_ALBEDO_SHM_OUT": None,
+                }
+                if "ALBEDO_METALFX_SUBFRAMES" in os.environ:
+                    refine_env_sp["ALBEDO_METALFX_SUBFRAMES"] = "1"
+                with _scoped_env(refine_env_sp):
+                    refined_rgba, selective_refine_telemetry = (
+                        selective_refine.run_selective_native_refinement(
+                            scene=scene,
+                            base_rgba=base_rgba,
+                            output_w=out_w,
+                            output_h=out_h,
+                            refine_fraction=eff_refine_fraction,
+                            refine_samples=eff_refine_samples,
+                            denoiser="metalfx_1x" if metalrt else "oidn",
+                        )
                     )
-                )
                 if abs_out:
                     t_e0 = time.perf_counter()
                     _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)

@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
+use albedo_arbiter::DEFAULT_MAX_WORKERS;
 use albedo_arbiter::memory::{DEFAULT_HARD_WATERMARK_PCT, DEFAULT_SOFT_WATERMARK_PCT};
-use albedo_proto::{DEFAULT_LEASE_TTL_SECS, DEFAULT_SESSION};
+use albedo_proto::{DEFAULT_LEASE_TTL_SECS, DEFAULT_SESSION, SessionIsolation};
 
 /// Default TCP bind address for `albedo sync serve`.
 pub const DEFAULT_SYNC_BIND_ADDR: &str = "127.0.0.1:7447";
@@ -28,7 +29,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Run the resident Albedo arbiter daemon supervising a single Blender 5.2 worker.
+    /// Run the resident Albedo arbiter daemon supervising a bounded pool of Blender 5.2 workers.
     Serve(ServeArgs),
     /// Run a Model Context Protocol (MCP 2024-11-05) stdio JSON-RPC server.
     Mcp(McpArgs),
@@ -40,6 +41,9 @@ pub enum Commands {
     Close(CloseArgs),
     /// Inspect the compact structured world skeleton of a session.
     Inspect(InspectArgs),
+    /// Apply declarative SceneIR mutations directly (`scene.apply_ir`).
+    #[command(alias = "apply-ir")]
+    Edit(EditArgs),
     /// Return an ultra-compact bounded world skeleton of a session (`scene.skeleton`).
     Skeleton(SkeletonArgs),
     /// Analyze dependency blast radius for a scene object or material (`scene.impact`).
@@ -66,6 +70,10 @@ pub enum Commands {
     Sequence(RenderSequenceArgs),
     /// Render a fast EEVEE Next Metal lookdev frame or multi-angle turntable (`render.lookdev`).
     Lookdev(RenderLookdevArgs),
+    /// Run a forward linear multi-rig relighting batch (`render.relight_batch`).
+    Relight(RelightArgs),
+    /// Render a correlated Residual Path Integral scene edit (`render.residual_edit`).
+    Residual(ResidualArgs),
     /// Audit scene datablock memory or reclaim memory via compression (`scene.memory_audit`, `scene.compress`).
     Memory(MemoryArgs),
     /// Scene branch snapshot, checkout, diff, bisect, and store listing commands.
@@ -100,6 +108,10 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = DEFAULT_HARD_WATERMARK_PCT)]
     pub hard_mem_pct: f64,
 
+    /// Maximum resident worker processes in the bounded pool (`1..=8`, default `2`).
+    #[arg(long, default_value_t = DEFAULT_MAX_WORKERS, value_parser = parse_max_workers)]
+    pub max_workers: usize,
+
     /// Forward worker output to stderr for debugging.
     #[arg(long)]
     pub verbose: bool,
@@ -131,6 +143,23 @@ pub struct StatusArgs {
     pub skip_worker_health: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum IsolationMode {
+    #[value(name = "shared")]
+    Shared,
+    #[value(name = "private")]
+    Private,
+}
+
+impl IsolationMode {
+    pub fn into_proto(self) -> SessionIsolation {
+        match self {
+            Self::Shared => SessionIsolation::Shared,
+            Self::Private => SessionIsolation::Private,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct OpenArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
@@ -143,6 +172,104 @@ pub struct OpenArgs {
     /// Keep existing session state instead of resetting before opening.
     #[arg(long)]
     pub no_reset: bool,
+
+    /// Worker isolation mode (`shared` or `private`).
+    #[arg(long, value_enum)]
+    pub isolation: Option<IsolationMode>,
+
+    /// Optional project identifier; sessions sharing a `project_id` share a warm worker.
+    #[arg(long, alias = "project-id", value_name = "ID")]
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("edit_ops")
+        .required(true)
+        .multiple(false)
+        .args(["ops", "ops_file"])
+))]
+pub struct EditArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    /// Optional agent identifier for collaborative lease enforcement.
+    #[arg(long, alias = "agent")]
+    pub agent_id: Option<String>,
+
+    /// Inline JSON array of SceneIR ops (or `@path/to/ops.json`).
+    #[arg(long, value_name = "JSON")]
+    pub ops: Option<String>,
+
+    /// Path to a JSON file containing an array of SceneIR ops.
+    #[arg(long, value_name = "PATH")]
+    pub ops_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RelightArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Output resolution (`WxH`).
+    #[arg(long, value_parser = parse_resolution)]
+    pub res: Option<[u32; 2]>,
+
+    /// Path tracing samples per basis pass.
+    #[arg(long)]
+    pub samples: Option<u32>,
+
+    /// Number of lighting rigs to evaluate in the linear batch (e.g. `1024`).
+    #[arg(long)]
+    pub count: Option<u32>,
+
+    /// Optional JSON/binary file specifying per-rig light weights.
+    #[arg(long, value_name = "PATH")]
+    pub weights_file: Option<PathBuf>,
+
+    /// Optional output directory for relighting outputs/frames.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Export rendered batch frames to `--out-dir` (`true` or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub export_frames: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+pub struct ResidualArgs {
+    #[arg(long, default_value = DEFAULT_SESSION)]
+    pub session: String,
+
+    #[arg(long)]
+    pub camera: Option<String>,
+
+    /// Output resolution (`WxH`).
+    #[arg(long, value_parser = parse_resolution)]
+    pub res: Option<[u32; 2]>,
+
+    /// Correlated residual path integral samples.
+    #[arg(long)]
+    pub samples: Option<u32>,
+
+    /// Base reference path tracing samples.
+    #[arg(long)]
+    pub base_samples: Option<u32>,
+
+    /// Inline JSON array of SceneIR edit ops (or `@path/to/ops.json`).
+    #[arg(long, value_name = "JSON")]
+    pub ops: String,
+
+    /// Output image path.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Render a fresh reference frame to compare error/speedup (`true` or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub compare_ref: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -1040,6 +1167,21 @@ pub fn parse_finite_f32(raw: &str) -> Result<f32, String> {
         return Err(format!("non-finite number '{trimmed}'"));
     }
     Ok(val)
+}
+
+/// Parse bounded `--max-workers` count in `1..=8`.
+pub fn parse_max_workers(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let n: usize = trimmed
+        .parse()
+        .map_err(|_| format!("invalid --max-workers '{trimmed}'; expected integer 1..=8"))?;
+    if n == 0 || n > albedo_arbiter::MAX_WORKERS_LIMIT {
+        return Err(format!(
+            "--max-workers must be between 1 and {} (got {n})",
+            albedo_arbiter::MAX_WORKERS_LIMIT
+        ));
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -2123,5 +2265,158 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_wave7_edit_relight_residual_open_and_serve_flags() {
+        // 1) albedo serve --max-workers (default 2, valid 1..=8, rejects 0 and 9)
+        let serve_def = Cli::try_parse_from(["albedo", "serve"]).expect("serve default");
+        match serve_def.command {
+            Commands::Serve(args) => assert_eq!(args.max_workers, DEFAULT_MAX_WORKERS),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let serve_4 =
+            Cli::try_parse_from(["albedo", "serve", "--max-workers", "4"]).expect("serve 4");
+        match serve_4.command {
+            Commands::Serve(args) => assert_eq!(args.max_workers, 4),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["albedo", "serve", "--max-workers", "0"]).is_err());
+        assert!(Cli::try_parse_from(["albedo", "serve", "--max-workers", "9"]).is_err());
+
+        // 2) albedo open --isolation <shared|private> --project <ID>
+        let open_priv = Cli::try_parse_from([
+            "albedo",
+            "open",
+            "--session",
+            "s_alpha",
+            "--isolation",
+            "private",
+            "--project",
+            "alpha",
+        ])
+        .expect("open private");
+        match open_priv.command {
+            Commands::Open(args) => {
+                assert_eq!(args.session, "s_alpha");
+                assert_eq!(args.isolation, Some(IsolationMode::Private));
+                assert_eq!(args.project.as_deref(), Some("alpha"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let open_shared =
+            Cli::try_parse_from(["albedo", "open", "--isolation", "shared"]).expect("open shared");
+        match open_shared.command {
+            Commands::Open(args) => {
+                assert_eq!(args.isolation, Some(IsolationMode::Shared));
+                assert!(args.project.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 3) albedo edit (and alias apply-ir)
+        let edit_inline = Cli::try_parse_from([
+            "albedo",
+            "edit",
+            "--session",
+            "s1",
+            "--agent-id",
+            "agent_x",
+            "--ops",
+            r#"[{"op":"set_transform","object":"Cube"}]"#,
+        ])
+        .expect("edit inline");
+        match edit_inline.command {
+            Commands::Edit(args) => {
+                assert_eq!(args.session, "s1");
+                assert_eq!(args.agent_id.as_deref(), Some("agent_x"));
+                assert!(args.ops.is_some());
+                assert!(args.ops_file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let edit_alias = Cli::try_parse_from(["albedo", "apply-ir", "--ops-file", "ops.json"])
+            .expect("apply-ir alias");
+        match edit_alias.command {
+            Commands::Edit(args) => {
+                assert!(args.ops.is_none());
+                assert_eq!(args.ops_file, Some(PathBuf::from("ops.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["albedo", "edit"]).is_err());
+        assert!(
+            Cli::try_parse_from(["albedo", "edit", "--ops", "[]", "--ops-file", "ops.json"])
+                .is_err()
+        );
+
+        // 4) albedo relight
+        let relight = Cli::try_parse_from([
+            "albedo",
+            "relight",
+            "--session",
+            "lit",
+            "--camera",
+            "MainCam",
+            "--res",
+            "1280x960",
+            "--samples",
+            "8",
+            "--count",
+            "1024",
+            "--weights-file",
+            "weights.json",
+            "--out-dir",
+            "relight_out",
+            "--export-frames",
+        ])
+        .expect("parse relight");
+        match relight.command {
+            Commands::Relight(args) => {
+                assert_eq!(args.session, "lit");
+                assert_eq!(args.camera.as_deref(), Some("MainCam"));
+                assert_eq!(args.res, Some([1280, 960]));
+                assert_eq!(args.samples, Some(8));
+                assert_eq!(args.count, Some(1024));
+                assert_eq!(args.weights_file, Some(PathBuf::from("weights.json")));
+                assert_eq!(args.out_dir, Some(PathBuf::from("relight_out")));
+                assert_eq!(args.export_frames, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 5) albedo residual
+        let residual = Cli::try_parse_from([
+            "albedo",
+            "residual",
+            "--session",
+            "res",
+            "--camera",
+            "HeroCam",
+            "--res",
+            "960x720",
+            "--samples",
+            "32",
+            "--base-samples",
+            "16",
+            "--ops",
+            r#"[{"op":"set_light","object":"Key"}]"#,
+            "--out",
+            "residual.png",
+            "--compare-ref",
+        ])
+        .expect("parse residual");
+        match residual.command {
+            Commands::Residual(args) => {
+                assert_eq!(args.session, "res");
+                assert_eq!(args.camera.as_deref(), Some("HeroCam"));
+                assert_eq!(args.res, Some([960, 720]));
+                assert_eq!(args.samples, Some(32));
+                assert_eq!(args.base_samples, Some(16));
+                assert_eq!(args.out, PathBuf::from("residual.png"));
+                assert_eq!(args.compare_ref, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

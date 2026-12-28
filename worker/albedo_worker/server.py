@@ -33,11 +33,34 @@ from .turbo_render import clear_session_temporal_state, render_turbo
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
+    ensure_scene_owner_tag,
     ensure_scene_world,
+    get_material_logical_name,
     get_process_memory_bytes,
     is_metalrt_active,
+    make_scoped_material_name,
     purge_orphans,
+    reset_scene_owner_tag,
+    scoped_material_name_park,
+    set_scene_mat_map,
 )
+
+try:
+    from .incremental_engine import (
+        clear_incremental_cache as _clear_incremental_cache,
+        register_incremental_handlers as _register_incremental_handlers,
+        render_relight_batch as _render_relight_batch,
+        render_residual_edit as _render_residual_edit,
+    )
+except ImportError:
+    _clear_incremental_cache = None
+    _register_incremental_handlers = None
+    _render_relight_batch = None
+    _render_residual_edit = None
+    try:
+        from incremental_engine import register_incremental_handlers as _register_incremental_handlers
+    except ImportError:
+        pass
 
 MAX_CONTROL_MSG_BYTES = 16 * 1024 * 1024
 
@@ -62,6 +85,7 @@ class _SessionState:
     scene_name: str
     branch_store: BranchStore = field(default_factory=BranchStore)
     scene_revision: int = 1
+    blend_path: str | None = None
 
 
 class _RpcError(Exception):
@@ -90,12 +114,46 @@ class AlbedoWorkerServer:
         self._client_buffers: dict[socket.socket, bytearray] = {}
 
         self._sessions: dict[str, _SessionState] = {}
+        self._extra_handlers: dict[str, Any] = {}
         self._rev_counter: int = 0
         self._global_data_revision: int = 0
         self.active_session: str = "default"
         self.loaded_blend: str | None = None
 
         self._bootstrap_default_session()
+        self._register_optional_handlers()
+
+    def register_handler(self, method: str, fn: Any) -> None:
+        """Register an optional extension RPC handler on this worker instance."""
+        self._extra_handlers[str(method)] = fn
+
+    def _clear_incremental(self, session_id: str | None = None) -> None:
+        if _clear_incremental_cache is not None:
+            try:
+                _clear_incremental_cache(session_id)
+            except Exception:
+                pass
+
+    def _register_optional_handlers(self) -> None:
+        if _register_incremental_handlers is None:
+            return
+        try:
+            sig = inspect.signature(_register_incremental_handlers)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(positional) >= 2:
+                ret = _register_incremental_handlers(self._extra_handlers, self)
+            else:
+                ret = _register_incremental_handlers(self)
+            if isinstance(ret, dict):
+                self._extra_handlers.update(ret)
+        except Exception as exc:
+            if not self.quiet:
+                sys.stderr.write(f"ALBEDO_INCREMENTAL_HOOK_WARN error={exc}\n")
+                sys.stderr.flush()
 
     def _next_revision(self) -> int:
         self._rev_counter += 1
@@ -119,6 +177,7 @@ class AlbedoWorkerServer:
         else:
             sc.name = "albedo_sess_default"
         ensure_scene_world(sc)
+        reset_scene_owner_tag(sc, clear_mat_map=True)
         configure_cycles_metalrt(sc, force_refresh=True)
         activate_scene(sc)
         self._sessions["default"] = _SessionState(
@@ -196,6 +255,7 @@ class AlbedoWorkerServer:
         temp_name = f"{target_name}_new" if old is not None else target_name
         sc = bpy.data.scenes.new(temp_name)
         ensure_scene_world(sc)
+        reset_scene_owner_tag(sc, clear_mat_map=True)
         configure_cycles_metalrt(sc)
         activate_scene(sc)
 
@@ -249,11 +309,179 @@ class AlbedoWorkerServer:
             "blender_version": list(bpy.app.version),
         }
 
+    def _clone_scene_isolated(self, base_scene: bpy.types.Scene, target_name: str) -> bpy.types.Scene:
+        """Clone `base_scene` with independent objects/cameras/lights/world and shared static meshes."""
+        old = bpy.data.scenes.get(target_name)
+        temp_name = f"{target_name}_new" if old is not None else target_name
+
+        sc = base_scene.copy()
+        sc.name = temp_name
+        # Ensure unique world datablock so lighting/env edits never leak across views/sessions.
+        if base_scene.world is not None:
+            sc.world = base_scene.world.copy()
+        else:
+            ensure_scene_world(sc)
+
+        # Preserve inherited logical material mapping; writes will COW with OBJECT-linked slots.
+        reset_scene_owner_tag(sc, clear_mat_map=False)
+
+        # Replace shared object/collection links with per-scene Object copies.
+        # Static MESH/CURVES datablocks stay shared (COW on mutation); CAMERA and LIGHT
+        # datablocks are deep-copied so lens/DOF/clip/energy changes never leak across views.
+        obj_map: dict[bpy.types.Object, bpy.types.Object] = {}
+
+        def _populate_collection(
+            src_col: bpy.types.Collection,
+            dst_col: bpy.types.Collection,
+        ) -> None:
+            for orig_obj in list(src_col.objects):
+                new_obj = obj_map.get(orig_obj)
+                if new_obj is None:
+                    new_obj = orig_obj.copy()
+                    if new_obj.type == "CAMERA" and new_obj.data is not None:
+                        new_obj.data = orig_obj.data.copy()
+                    elif new_obj.type == "LIGHT" and new_obj.data is not None:
+                        new_obj.data = orig_obj.data.copy()
+                    obj_map[orig_obj] = new_obj
+                dst_col.objects.link(new_obj)
+            for src_child in list(src_col.children):
+                dst_child = bpy.data.collections.new(src_child.name)
+                dst_col.children.link(dst_child)
+                _populate_collection(src_child, dst_child)
+
+        for linked_obj in list(sc.collection.objects):
+            sc.collection.objects.unlink(linked_obj)
+        for linked_col in list(sc.collection.children):
+            sc.collection.children.unlink(linked_col)
+        _populate_collection(base_scene.collection, sc.collection)
+
+        # Remap internal parent, camera focus, and constraint target references.
+        for orig_obj, new_obj in obj_map.items():
+            if orig_obj.parent in obj_map:
+                new_obj.parent = obj_map[orig_obj.parent]
+            if new_obj.type == "CAMERA" and new_obj.data is not None:
+                focus_obj = getattr(new_obj.data.dof, "focus_object", None)
+                if focus_obj in obj_map:
+                    new_obj.data.dof.focus_object = obj_map[focus_obj]
+            for con in new_obj.constraints:
+                tgt = getattr(con, "target", None)
+                if tgt in obj_map:
+                    con.target = obj_map[tgt]
+
+        if base_scene.camera in obj_map:
+            sc.camera = obj_map[base_scene.camera]
+        elif base_scene.camera is not None:
+            cam_copy = base_scene.camera.copy()
+            if cam_copy.data is not None:
+                cam_copy.data = base_scene.camera.data.copy()
+            sc.collection.objects.link(cam_copy)
+            sc.camera = cam_copy
+
+        configure_cycles_metalrt(sc)
+        activate_scene(sc)
+
+        if old is not None:
+            old_objs = list(old.objects)
+            bpy.data.scenes.remove(old, do_unlink=True)
+            for obj in old_objs:
+                if obj.users == 0:
+                    try:
+                        bpy.data.objects.remove(obj, do_unlink=True)
+                    except Exception:
+                        pass
+            sc.name = target_name
+        return sc
+
+    def _remove_scene_safely(self, scene_name: str) -> None:
+        sc = bpy.data.scenes.get(scene_name)
+        if sc is None:
+            return
+        self._exit_lookdev_mode(sc)
+        if len(bpy.data.scenes) <= 1:
+            idle = bpy.data.scenes.new("_albedo_idle")
+            activate_scene(idle)
+        else:
+            other = next(s for s in bpy.data.scenes if s != sc)
+            activate_scene(other)
+        sc_objs = list(sc.objects)
+        bpy.data.scenes.remove(sc, do_unlink=True)
+        for obj in sc_objs:
+            if obj.users == 0:
+                try:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                except Exception:
+                    pass
+
+    def _refresh_loaded_blend_summary(self) -> None:
+        paths = {s.blend_path for s in self._sessions.values()}
+        if len(paths) == 1:
+            self.loaded_blend = next(iter(paths))
+        else:
+            self.loaded_blend = None
+
+    def _load_blend_isolated(
+        self,
+        sid: str,
+        abs_path: str,
+        req_scene_name: str | None = None,
+    ) -> bpy.types.Scene:
+        """Append one scene and its reachable datablocks from `abs_path` without disturbing other sessions."""
+        prev_scenes = set(bpy.data.scenes)
+        prev_mats = set(bpy.data.materials)
+
+        with bpy.data.libraries.load(abs_path, link=False) as (data_from, _data_to):
+            available_scenes = list(data_from.scenes)
+            if not available_scenes:
+                raise ValueError(f"Blend file contains no scenes: {abs_path}")
+            src_mat_names = set(data_from.materials)
+            src_scene_name = (
+                req_scene_name
+                if (req_scene_name and req_scene_name in available_scenes)
+                else available_scenes[0]
+            )
+
+        # Park colliding existing material names so imported materials preserve exact logical names.
+        with scoped_material_name_park(src_mat_names):
+            with bpy.data.libraries.load(abs_path, link=False) as (_df, data_to):
+                data_to.scenes = [src_scene_name]
+
+        sc = next((s for s in bpy.data.scenes if s not in prev_scenes), None)
+        if sc is None:
+            raise RuntimeError(f"Failed to append scene '{src_scene_name}' from {abs_path}")
+
+        owner_tag = reset_scene_owner_tag(sc, clear_mat_map=True)
+        mat_map: dict[str, str] = {}
+        new_mats = [m for m in bpy.data.materials if m not in prev_mats]
+        for mat in new_mats:
+            logical = get_material_logical_name(mat)
+            mat["_albedo_logical_name"] = logical
+            mat["_albedo_owner_tag"] = owner_tag
+            mat.name = make_scoped_material_name(owner_tag, logical)
+            mat_map[logical] = mat.name
+        set_scene_mat_map(sc, mat_map)
+
+        # Ensure unique world datablock and camera/light independence inside the new scene.
+        if sc.world is not None and int(getattr(sc.world, "users", 1)) > 1:
+            sc.world = sc.world.copy()
+        else:
+            ensure_scene_world(sc)
+        seen_cam_data: set[Any] = set()
+        for obj in sc.objects:
+            if obj.type == "CAMERA" and obj.data is not None:
+                if obj.data in seen_cam_data or int(getattr(obj.data, "users", 1)) > 1:
+                    obj.data = obj.data.copy()
+                seen_cam_data.add(obj.data)
+
+        configure_cycles_metalrt(sc, force_refresh=False)
+        return sc
+
     def _handle_session_open(self, params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         sid = str(params.get("session") or "default")
         blend_path = params.get("blend_path")
         reset = bool(params.get("reset", True))
+        reset_all = bool(params.get("reset_all", False))
+        req_scene_name = str(params["scene_name"]) if params.get("scene_name") else None
 
         if not blend_path:
             # Blank isolated scene inside the shared persistent MetalRT worker.
@@ -278,6 +506,7 @@ class AlbedoWorkerServer:
                 existing.branch_store.clear()
             clear_session_temporal_state(sid)
             clear_sequence_checkpoint_state(sid)
+            self._clear_incremental(sid)
             sc = self._create_clean_scene(f"albedo_sess_{sid}")
             rev = self._next_revision()
             self._bump_global_data_revision()
@@ -285,7 +514,9 @@ class AlbedoWorkerServer:
                 session_id=sid,
                 scene_name=sc.name,
                 scene_revision=rev,
+                blend_path=None,
             )
+            self._refresh_loaded_blend_summary()
             self.active_session = sid
             activate_scene(sc)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -302,9 +533,20 @@ class AlbedoWorkerServer:
         if not os.path.exists(abs_path):
             raise FileNotFoundError(f"Blend file not found: {abs_path}")
 
-        if self.loaded_blend == abs_path and not reset:
+        other_sessions = {k: v for k, v in self._sessions.items() if k != sid}
+        if reset_all and other_sessions:
+            raise _RpcError(
+                -32602,
+                f"reset_all=True refused while other sessions are active: {sorted(other_sessions)}",
+            )
+
+        if not reset:
             existing = self._sessions.get(sid)
-            if existing is not None and bpy.data.scenes.get(existing.scene_name) is not None:
+            if (
+                existing is not None
+                and existing.blend_path == abs_path
+                and bpy.data.scenes.get(existing.scene_name) is not None
+            ):
                 sc = bpy.data.scenes[existing.scene_name]
                 self._exit_lookdev_mode(sc)
                 configure_cycles_metalrt(sc)
@@ -320,20 +562,35 @@ class AlbedoWorkerServer:
                     "reused": True,
                     "elapsed_ms": elapsed_ms,
                 }
-            # Create a lightweight shallow scene copy for a new session on the same loaded .blend.
-            base_scene = bpy.context.scene or (bpy.data.scenes[0] if len(bpy.data.scenes) > 0 else None)
-            if base_scene is not None:
+            # Clone an existing live session holding this exact .blend (shared static meshes,
+            # deep-copied cameras/lights/world, lazy COW materials).
+            donor = next(
+                (
+                    s
+                    for s in self._sessions.values()
+                    if s.blend_path == abs_path and bpy.data.scenes.get(s.scene_name) is not None
+                ),
+                None,
+            )
+            if donor is not None:
+                base_scene = bpy.data.scenes[donor.scene_name]
                 self._exit_lookdev_mode(base_scene)
-                sc = base_scene.copy()
-                sc.name = f"albedo_sess_{sid}"
-                configure_cycles_metalrt(sc)
+                if existing is not None:
+                    self._exit_lookdev_mode(bpy.data.scenes.get(existing.scene_name))
+                    existing.branch_store.clear()
+                clear_session_temporal_state(sid)
+                clear_sequence_checkpoint_state(sid)
+                self._clear_incremental(sid)
+                sc = self._clone_scene_isolated(base_scene, f"albedo_sess_{sid}")
                 rev = self._next_revision()
                 self._bump_global_data_revision()
                 self._sessions[sid] = _SessionState(
                     session_id=sid,
                     scene_name=sc.name,
                     scene_revision=rev,
+                    blend_path=abs_path,
                 )
+                self._refresh_loaded_blend_summary()
                 self.active_session = sid
                 activate_scene(sc)
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -347,30 +604,85 @@ class AlbedoWorkerServer:
                     "elapsed_ms": elapsed_ms,
                 }
 
-        # Freshly load .blend file via wm.open_mainfile and configure MetalRT.
-        self._exit_all_lookdev_modes()
-        for s in self._sessions.values():
-            s.branch_store.clear()
-            clear_session_temporal_state(s.session_id)
-            clear_sequence_checkpoint_state(s.session_id)
-        self._sessions.clear()
+        # Destructive open_mainfile is strictly restricted to sole-session reset_all=True.
+        if reset_all and not other_sessions:
+            self._exit_all_lookdev_modes()
+            for s in self._sessions.values():
+                s.branch_store.clear()
+                clear_session_temporal_state(s.session_id)
+                clear_sequence_checkpoint_state(s.session_id)
+                self._clear_incremental(s.session_id)
+            self._sessions.clear()
+            clear_session_temporal_state(sid)
+            clear_sequence_checkpoint_state(sid)
+            self._clear_incremental(sid)
+            clear_basis_cache()
+
+            bpy.ops.wm.open_mainfile(filepath=abs_path)
+            sc = bpy.context.scene or bpy.data.scenes[0]
+            reset_scene_owner_tag(sc, clear_mat_map=True)
+            configure_cycles_metalrt(sc, force_refresh=False)
+            rev = self._next_revision()
+            self._bump_global_data_revision()
+            self._sessions[sid] = _SessionState(
+                session_id=sid,
+                scene_name=sc.name,
+                scene_revision=rev,
+                blend_path=abs_path,
+            )
+            self._refresh_loaded_blend_summary()
+            self.active_session = sid
+            activate_scene(sc)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            return {
+                "session": sid,
+                "scene_name": sc.name,
+                "scene_revision": rev,
+                "objects": len(sc.objects),
+                "blend_path": abs_path,
+                "reused": False,
+                "load_mode": "open_mainfile",
+                "elapsed_ms": elapsed_ms,
+            }
+
+        # Isolated multi-tenant .blend load via bpy.data.libraries.load.
+        existing = self._sessions.get(sid)
+        old_scene_name = existing.scene_name if existing is not None else None
+        target_name = f"albedo_sess_{sid}"
+        sc = self._load_blend_isolated(sid, abs_path, req_scene_name=req_scene_name)
+
+        if existing is not None:
+            existing.branch_store.clear()
         clear_session_temporal_state(sid)
         clear_sequence_checkpoint_state(sid)
-        clear_basis_cache()
+        self._clear_incremental(sid)
 
-        bpy.ops.wm.open_mainfile(filepath=abs_path)
-        self.loaded_blend = abs_path
-        sc = bpy.context.scene or bpy.data.scenes[0]
-        configure_cycles_metalrt(sc, force_refresh=False)
+        if old_scene_name is not None and old_scene_name != sc.name:
+            self._remove_scene_safely(old_scene_name)
+        elif bpy.data.scenes.get(target_name) is not None and bpy.data.scenes.get(target_name) != sc:
+            other_owned = any(
+                s.scene_name == target_name for k, s in self._sessions.items() if k != sid
+            )
+            if not other_owned:
+                self._remove_scene_safely(target_name)
+
+        if bpy.data.scenes.get(target_name) is None:
+            sc.name = target_name
+
         rev = self._next_revision()
         self._bump_global_data_revision()
         self._sessions[sid] = _SessionState(
             session_id=sid,
             scene_name=sc.name,
             scene_revision=rev,
+            blend_path=abs_path,
         )
+        self._refresh_loaded_blend_summary()
         self.active_session = sid
         activate_scene(sc)
+        if old_scene_name is not None:
+            purge_orphans()
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
@@ -380,6 +692,7 @@ class AlbedoWorkerServer:
             "objects": len(sc.objects),
             "blend_path": abs_path,
             "reused": False,
+            "load_mode": "libraries_load",
             "elapsed_ms": elapsed_ms,
         }
 
@@ -387,6 +700,7 @@ class AlbedoWorkerServer:
         sid = str(params.get("session") or "default")
         clear_session_temporal_state(sid)
         clear_sequence_checkpoint_state(sid)
+        self._clear_incremental(sid)
         sess = self._sessions.pop(sid, None)
         if sess is not None:
             sess.branch_store.clear()
@@ -410,6 +724,7 @@ class AlbedoWorkerServer:
                             pass
 
         self._prune_stale_sessions()
+        self._refresh_loaded_blend_summary()
         if self.active_session == sid:
             self.active_session = next(iter(self._sessions.keys()), "")
 
@@ -489,12 +804,19 @@ class AlbedoWorkerServer:
 
     def _handle_verify(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
+        verify_extra = _filter_supported_kwargs(
+            verify_scene,
+            {"backdrop_objects": params.get("backdrop_objects")}
+            if params.get("backdrop_objects") is not None
+            else {},
+        )
         res = verify_scene(
             sc,
             camera=params.get("camera"),
             checks=params.get("checks"),
             ground_z=float(params.get("ground_z", 0.0)),
             radiance_probe=bool(params.get("radiance_probe", False)),
+            **verify_extra,
         )
         res["scene_revision"] = sess.scene_revision
         return res
@@ -544,6 +866,11 @@ class AlbedoWorkerServer:
         sess, sc = self._ensure_session_scene(params.get("session"))
         raw_upscale = params.get("upscale_factor")
         raw_inproc = params.get("inprocess_metalfx")
+        raw_seed = params.get("seed")
+        render_extra = _filter_supported_kwargs(
+            render_scene,
+            {"seed": int(raw_seed)} if raw_seed is not None else {},
+        )
         res = render_scene(
             sc,
             camera=params.get("camera"),
@@ -556,6 +883,7 @@ class AlbedoWorkerServer:
             shm_direct=bool(params.get("shm_direct", False)),
             upscale_factor=float(raw_upscale) if raw_upscale is not None else None,
             inprocess_metalfx=bool(raw_inproc) if raw_inproc is not None else None,
+            **render_extra,
         )
         res["scene_revision"] = sess.scene_revision
         return res
@@ -564,6 +892,11 @@ class AlbedoWorkerServer:
         sess, sc = self._ensure_session_scene(params.get("session"))
         if "object" not in params:
             raise _RpcError(-32602, "render_roi requires 'object'")
+        raw_seed = params.get("seed")
+        roi_extra = _filter_supported_kwargs(
+            render_roi,
+            {"seed": int(raw_seed)} if raw_seed is not None else {},
+        )
         res = render_roi(
             sc,
             object_name=str(params["object"]),
@@ -574,6 +907,7 @@ class AlbedoWorkerServer:
             output_path=str(params.get("output_path") or ""),
             shm_out=bool(params.get("shm_out", False)),
             shm_direct=bool(params.get("shm_direct", False)),
+            **roi_extra,
         )
         res["scene_revision"] = sess.scene_revision
         return res
@@ -860,6 +1194,38 @@ class AlbedoWorkerServer:
         res["scene_revision"] = sess.scene_revision
         return res
 
+    def _handle_render_relight_batch(self, params: dict[str, Any]) -> dict[str, Any]:
+        if _render_relight_batch is None:
+            raise _RpcError(-32601, "Method not found: 'render.relight_batch'")
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = _render_relight_batch(
+            sc,
+            params,
+            session_id=sess.session_id,
+            scene_revision=sess.scene_revision,
+        )
+        res["scene_revision"] = sess.scene_revision
+        return res
+
+    def _handle_render_residual_edit(self, params: dict[str, Any]) -> dict[str, Any]:
+        if _render_residual_edit is None:
+            raise _RpcError(-32601, "Method not found: 'render.residual_edit'")
+        sess, sc = self._ensure_session_scene(params.get("session"))
+        res = _render_residual_edit(
+            sc,
+            params,
+            session_id=sess.session_id,
+            scene_revision=sess.scene_revision,
+            apply_ir_fn=lambda target_scene, ops: apply_ir(
+                target_scene, ops=ops, allow_exec_safe=self.allow_exec_safe
+            ),
+        )
+        if res.get("applied"):
+            res["scene_revision"] = self._bump_session_revision(sess)
+        else:
+            res["scene_revision"] = sess.scene_revision
+        return res
+
     def _handle_gc(self, _params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
         self._exit_all_lookdev_modes()
@@ -897,6 +1263,12 @@ class AlbedoWorkerServer:
             "export": self._handle_export,
             "gc": self._handle_gc,
         }
+        if _render_relight_batch is not None:
+            handlers["render.relight_batch"] = self._handle_render_relight_batch
+        if _render_residual_edit is not None:
+            handlers["render.residual_edit"] = self._handle_render_residual_edit
+        if self._extra_handlers:
+            handlers.update(self._extra_handlers)
         fn = handlers.get(method)
         if fn is None:
             raise _RpcError(-32601, f"Method not found: '{method}'")

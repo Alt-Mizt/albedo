@@ -1,5 +1,7 @@
 //! Strongly typed parameter and response models for Albedo RPC methods.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,6 +34,8 @@ pub const METHOD_RENDER_LOOKDEV: &str = "render.lookdev";
 pub const METHOD_SCENE_MEMORY_AUDIT: &str = "scene.memory_audit";
 pub const METHOD_SCENE_COMPRESS: &str = "scene.compress";
 pub const METHOD_SOLVE_DIFFERENTIABLE: &str = "solve.differentiable";
+pub const METHOD_RENDER_RELIGHT_BATCH: &str = "render.relight_batch";
+pub const METHOD_RENDER_RESIDUAL_EDIT: &str = "render.residual_edit";
 
 /// Control-plane status and store methods intercepted by the Rust arbiter.
 pub const METHOD_ARBITER_STATUS: &str = "arbiter.status";
@@ -93,6 +97,35 @@ pub struct RpcTimingTelemetry {
     pub total_ms: f64,
 }
 
+/// Per-session service-ratio and interactive edit latency telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionStats {
+    pub requests: u64,
+    pub total_exec_ms: f64,
+    pub avg_exec_ms: f64,
+    pub edit_p95_ms: f64,
+    pub max_wait_ms: f64,
+    /// Ratio of this session's average service time to the fastest active session (`>= 1.0`).
+    pub fairness_ratio: f64,
+}
+
+/// Summary of the bounded multi-worker Blender process pool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct WorkerPoolSummary {
+    pub active_workers: usize,
+    pub max_workers: usize,
+    pub total_workers_phys_footprint_bytes: u64,
+}
+
+/// Worker process isolation mode requested when opening a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionIsolation {
+    #[default]
+    Shared,
+    Private,
+}
+
 /// Combined status snapshot returned by `arbiter.status` / `albedo.status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbiterStatus {
@@ -143,6 +176,15 @@ pub struct ArbiterStatus {
     /// Total times an interruptible `render.sequence` yielded between frame chunks for another session.
     #[serde(default)]
     pub interrupted_sequences: u64,
+    /// Per-session request counts, service times, edit p95 latency, max wait, and fairness ratio.
+    #[serde(default)]
+    pub sessions_stats: BTreeMap<String, SessionStats>,
+    /// Slowest-to-fastest average service time ratio across active sessions (`>= 1.0`).
+    #[serde(default)]
+    pub fairness_ratio: f64,
+    /// Summary of the bounded multi-worker pool.
+    #[serde(default)]
+    pub worker_pool: WorkerPoolSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_health: Option<Value>,
     pub store_commits: usize,
@@ -157,6 +199,10 @@ pub struct SessionOpenParams {
     pub blend_path: Option<String>,
     #[serde(default = "default_true")]
     pub reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<SessionIsolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Parameters for `session.close`.
@@ -433,6 +479,52 @@ pub struct RenderLookdevParams {
     pub persistent_preview: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inprocess_upscale: Option<bool>,
+}
+
+/// Parameters for `render.relight_batch` (forward linear multi-rig relighting batch).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderRelightBatchParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "weights_path"
+    )]
+    pub weights_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "out_dir")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_frames: Option<bool>,
+}
+
+/// Parameters for `render.residual_edit` (correlated Residual Path Integral edit render).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderResidualEditParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub res: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_samples: Option<u32>,
+    #[serde(default)]
+    pub ops: Vec<Value>,
+    #[serde(alias = "out")]
+    pub output_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_ref: Option<bool>,
 }
 
 /// Parameters for `scene.memory_audit` (scene datablock memory breakdown).
@@ -1033,6 +1125,72 @@ mod tests {
         assert_eq!(legacy_status.scheduler_fair_enqueued, 0);
         assert_eq!(legacy_status.coalesced_requests, 0);
         assert_eq!(legacy_status.interrupted_sequences, 0);
+        assert!(legacy_status.sessions_stats.is_empty());
+        assert_eq!(legacy_status.fairness_ratio, 0.0);
+        assert_eq!(legacy_status.worker_pool, WorkerPoolSummary::default());
+    }
+
+    #[test]
+    fn wave7_proto_extensions_round_trip_and_backwards_compatible() {
+        assert_eq!(METHOD_RENDER_RELIGHT_BATCH, "render.relight_batch");
+        assert_eq!(METHOD_RENDER_RESIDUAL_EDIT, "render.residual_edit");
+
+        let legacy_open: SessionOpenParams =
+            serde_json::from_str(r#"{"session":"s1"}"#).expect("legacy session.open");
+        assert!(legacy_open.isolation.is_none());
+        assert!(legacy_open.project_id.is_none());
+        let legacy_open_val = serde_json::to_value(&legacy_open).expect("ser legacy open");
+        assert!(legacy_open_val.get("isolation").is_none());
+        assert!(legacy_open_val.get("project_id").is_none());
+
+        let priv_open = SessionOpenParams {
+            session: "proj_a".into(),
+            blend_path: Some("/tmp/a.blend".into()),
+            reset: true,
+            isolation: Some(SessionIsolation::Private),
+            project_id: Some("alpha".into()),
+        };
+        let priv_val = serde_json::to_value(&priv_open).expect("ser priv open");
+        assert_eq!(priv_val["isolation"], serde_json::json!("private"));
+        assert_eq!(priv_val["project_id"], serde_json::json!("alpha"));
+        let priv_dec: SessionOpenParams = serde_json::from_value(priv_val).expect("de priv open");
+        assert_eq!(priv_dec, priv_open);
+
+        let relight = RenderRelightBatchParams {
+            session: "lit".into(),
+            camera: Some("MainCam".into()),
+            res: Some([1280, 960]),
+            samples: Some(8),
+            count: Some(1024),
+            weights_file: Some("/tmp/weights.json".into()),
+            output_dir: Some("/tmp/relight_out".into()),
+            export_frames: Some(true),
+        };
+        let relight_dec: RenderRelightBatchParams =
+            serde_json::from_str(&serde_json::to_string(&relight).expect("ser relight"))
+                .expect("de relight");
+        assert_eq!(relight_dec, relight);
+
+        let relight_alias: RenderRelightBatchParams =
+            serde_json::from_str(r#"{"out_dir":"/tmp/out","weights_path":"/tmp/w.json"}"#)
+                .expect("relight aliases");
+        assert_eq!(relight_alias.output_dir.as_deref(), Some("/tmp/out"));
+        assert_eq!(relight_alias.weights_file.as_deref(), Some("/tmp/w.json"));
+
+        let residual = RenderResidualEditParams {
+            session: "res_s".into(),
+            camera: Some("HeroCam".into()),
+            res: Some([960, 720]),
+            samples: Some(32),
+            base_samples: Some(16),
+            ops: vec![serde_json::json!({"op":"set_light","object":"Key","energy":500.0})],
+            output_path: "/tmp/residual.png".into(),
+            compare_ref: Some(true),
+        };
+        let residual_dec: RenderResidualEditParams =
+            serde_json::from_str(&serde_json::to_string(&residual).expect("ser residual"))
+                .expect("de residual");
+        assert_eq!(residual_dec, residual);
     }
 
     #[test]

@@ -18,12 +18,94 @@ from mathutils import Vector
 
 from .shm import DTYPE_F32, HEADER_FMT, HEADER_SIZE, SHM_MAGIC, get_shm_dir, write_shm_frame
 from .utils import (
+    _LOGICAL_NAME_PROP,
+    _MAT_MAP_PROP,
+    _OWNER_TAG_PROP,
     activate_scene,
     configure_cycles_metalrt,
+    get_material_logical_name,
     is_metalrt_active,
     load_image_rgba_f32,
     resolve_camera,
+    scoped_material_name_park,
 )
+
+_LAST_RENDER_SIG: dict[str, tuple[Any, ...]] = {}
+
+
+def _build_render_signature(
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object | None,
+    res_x: int,
+    res_y: int,
+    samples: int,
+    engine: str,
+) -> tuple[Any, ...]:
+    seed_val = int(scene.cycles.seed) if hasattr(scene, "cycles") else 0
+    cam_sig: tuple[Any, ...] = ()
+    if cam is not None:
+        mw = tuple(round(float(v), 5) for row in cam.matrix_world for v in row)
+        cd = cam.data
+        lens = round(float(getattr(cd, "lens", 0.0)), 4) if cd is not None else 0.0
+        fstop = (
+            round(float(cd.dof.aperture_fstop), 4)
+            if (cd is not None and getattr(cd, "dof", None) is not None and cd.dof.use_dof)
+            else None
+        )
+        cam_sig = (cam.name, mw, lens, fstop)
+    lights_sig = tuple(
+        sorted(
+            (
+                o.name,
+                str(o.data.type),
+                round(float(o.data.energy), 4),
+                tuple(round(float(c), 4) for c in o.data.color),
+                tuple(round(float(v), 4) for v in o.location),
+                tuple(round(float(v), 4) for v in o.rotation_euler),
+                bool(o.hide_render),
+            )
+            for o in scene.objects
+            if o.type == "LIGHT" and o.data is not None
+        )
+    )
+    return (engine, seed_val, int(samples), int(res_x), int(res_y), cam_sig, lights_sig)
+
+
+def _tag_cycles_render_dirty(
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object | None,
+    res_x: int,
+    res_y: int,
+    samples: int,
+    engine: str,
+    *,
+    force: bool = False,
+) -> bool:
+    """Explicitly tag scene, camera, and view layer dirty whenever seed/cam/lights/samples change."""
+    sig = _build_render_signature(scene, cam, res_x, res_y, samples, engine)
+    prev = _LAST_RENDER_SIG.get(scene.name)
+    changed = force or (prev is None) or (prev != sig)
+    if changed:
+        scene.update_tag()
+        if cam is not None:
+            cam.update_tag()
+            if cam.data is not None:
+                cam.data.update_tag()
+        for obj in scene.objects:
+            if obj.type == "LIGHT":
+                obj.update_tag()
+                if obj.data is not None:
+                    obj.data.update_tag()
+        if len(scene.view_layers) > 0:
+            scene.view_layers[0].update()
+        ctx_vl = getattr(bpy.context, "view_layer", None)
+        if ctx_vl is not None:
+            try:
+                ctx_vl.update()
+            except Exception:
+                pass
+        _LAST_RENDER_SIG[scene.name] = sig
+    return changed
 
 
 @contextlib.contextmanager
@@ -141,6 +223,7 @@ def render_scene(
     shm_direct: bool = False,
     upscale_factor: float | None = None,
     inprocess_metalfx: bool | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Render `scene` using persistent MetalRT Cycles or EEVEE."""
     want_shm = bool(shm_out or shm_direct)
@@ -176,6 +259,7 @@ def render_scene(
     orig_fmt = scene.render.image_settings.file_format
     orig_depth = scene.render.image_settings.color_depth
     has_cycles = hasattr(scene, "cycles")
+    orig_seed = scene.cycles.seed if has_cycles else None
     orig_denoise = scene.cycles.use_denoising if has_cycles else None
     orig_denoiser = getattr(scene.cycles, "denoiser", None) if has_cycles else None
     orig_denoise_gpu = getattr(scene.cycles, "denoising_use_gpu", None) if has_cycles else None
@@ -215,10 +299,21 @@ def render_scene(
         if eng_norm == "CYCLES":
             metalrt = configure_cycles_metalrt(scene)
             scene.cycles.samples = int(samples)
+            if seed is not None:
+                scene.cycles.seed = int(seed)
             if hasattr(scene, "cycles_curves"):
                 shape_val = str(curve_shape or "RIBBONS").upper()
                 if shape_val in ("RIBBONS", "THICK"):
                     scene.cycles_curves.shape = shape_val
+            _tag_cycles_render_dirty(
+                scene,
+                cam,
+                res_x,
+                res_y,
+                int(samples),
+                eng_norm,
+                force=(seed is not None),
+            )
             if use_inproc_mfx and metalrt:
                 scene.cycles.use_denoising = True
                 if hasattr(scene.cycles, "denoiser"):
@@ -307,6 +402,8 @@ def render_scene(
         scene.render.filepath = orig_fp
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
+        if seed is not None and has_cycles and orig_seed is not None:
+            scene.cycles.seed = orig_seed
         if use_inproc_mfx and has_cycles:
             if orig_denoise is not None:
                 scene.cycles.use_denoising = orig_denoise
@@ -343,6 +440,7 @@ def render_roi(
     output_path: str = "",
     shm_out: bool = False,
     shm_direct: bool = False,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Project `object_name` into camera NDC, pad by `pad`, and render ONLY the cropped ROI."""
     want_shm = bool(shm_out or shm_direct)
@@ -386,6 +484,7 @@ def render_roi(
     orig_fmt = scene.render.image_settings.file_format
     orig_depth = scene.render.image_settings.color_depth
     orig_samples = scene.cycles.samples
+    orig_seed = scene.cycles.seed
 
     owned_shm_paths: list[str] = []
     transferred_shm: str | None = None
@@ -452,6 +551,17 @@ def render_roi(
 
         configure_cycles_metalrt(scene)
         scene.cycles.samples = int(samples)
+        if seed is not None:
+            scene.cycles.seed = int(seed)
+        _tag_cycles_render_dirty(
+            scene,
+            cam,
+            res_x,
+            res_y,
+            int(samples),
+            "CYCLES",
+            force=(seed is not None),
+        )
         scene.render.use_border = True
         scene.render.use_crop_to_border = True
         scene.render.border_min_x = b_min_x
@@ -535,6 +645,8 @@ def render_roi(
         scene.render.image_settings.file_format = orig_fmt
         scene.render.image_settings.color_depth = orig_depth
         scene.cycles.samples = orig_samples
+        if seed is not None:
+            scene.cycles.seed = orig_seed
         for p in owned_shm_paths:
             if transferred_shm is not None and os.path.abspath(p) == transferred_shm:
                 continue
@@ -594,6 +706,133 @@ def _temporarily_rewire_vertex_colors_for_glb(
     return rewired
 
 
+def _remove_datablock_silently(datablock: Any) -> None:
+    if datablock is None:
+        return
+    for coll_name in ("meshes", "curves", "hair_curves", "metaballs", "grease_pencils", "lattices"):
+        coll = getattr(bpy.data, coll_name, None)
+        if coll is None:
+            continue
+        try:
+            if datablock.name in coll and coll[datablock.name] == datablock:
+                coll.remove(datablock)
+                return
+        except Exception:
+            continue
+
+
+def _export_scoped_blend(scene: bpy.types.Scene, abs_out: str) -> None:
+    """Export ONLY `scene` and its reachable datablocks with clean logical material names."""
+    temp_data_swaps: list[tuple[bpy.types.Object, Any, str, Any, list[tuple[str, bpy.types.Material | None]]]] = []
+    saved_scene_props: dict[str, Any] = {}
+    renamed_mats: list[tuple[bpy.types.Material, str, Any, Any]] = []
+
+    try:
+        # 1. Temporarily unshare object data whenever a shared mesh has OBJECT-linked slot overrides
+        #    so bpy.data.libraries.write does not pull another session's material via mesh.materials.
+        for obj in scene.objects:
+            data = obj.data
+            if data is None or not hasattr(data, "materials"):
+                continue
+            slot_mats = [slot.material for slot in obj.material_slots]
+            data_mats = list(data.materials)
+            mismatch = (len(slot_mats) != len(data_mats)) or any(a != b for a, b in zip(slot_mats, data_mats))
+            if int(getattr(data, "users", 1)) > 1 and mismatch:
+                saved_slots = [(slot.link, slot.material) for slot in obj.material_slots]
+                orig_data_name = data.name
+                tmp_data = data.copy()
+                for idx, sm in enumerate(slot_mats):
+                    if idx < len(tmp_data.materials):
+                        tmp_data.materials[idx] = sm
+                    else:
+                        tmp_data.materials.append(sm)
+                data.name = f"__alb_park_data_{secrets.token_hex(6)}"
+                tmp_data.name = orig_data_name
+                obj.data = tmp_data
+                for idx, (sl, sm) in enumerate(saved_slots):
+                    if idx < len(obj.material_slots):
+                        obj.material_slots[idx].link = sl
+                        obj.material_slots[idx].material = sm
+                temp_data_swaps.append((obj, data, orig_data_name, tmp_data, saved_slots))
+
+        # 2. Collect materials reachable from this scene only.
+        exported_mats: list[bpy.types.Material] = []
+        seen_mat_ids: set[int] = set()
+        for obj in scene.objects:
+            for slot in obj.material_slots:
+                m = slot.material
+                if m is not None and m.as_pointer() not in seen_mat_ids:
+                    seen_mat_ids.add(m.as_pointer())
+                    exported_mats.append(m)
+            if obj.data is not None and hasattr(obj.data, "materials"):
+                for m in obj.data.materials:
+                    if m is not None and m.as_pointer() not in seen_mat_ids:
+                        seen_mat_ids.add(m.as_pointer())
+                        exported_mats.append(m)
+
+        # Build clean logical names (avoiding duplicates within the same export).
+        target_names: dict[bpy.types.Material, str] = {}
+        claimed: set[str] = set()
+        for mat in exported_mats:
+            logical = get_material_logical_name(mat)
+            if logical and logical not in claimed:
+                target_names[mat] = logical
+                claimed.add(logical)
+
+        # 3. Strip internal Albedo metadata from scene temporarily.
+        for key in (_OWNER_TAG_PROP, _MAT_MAP_PROP):
+            if key in scene:
+                saved_scene_props[key] = scene[key]
+                del scene[key]
+
+        # 4. Park colliding unrelated materials, rename exported materials to clean logical names,
+        #    strip internal material props, and write ONLY `{scene}` and its reachable datablocks.
+        with scoped_material_name_park(set(target_names.values()), exclude=set(exported_mats)):
+            for mat in exported_mats:
+                orig_name = mat.name
+                orig_logical = mat.get(_LOGICAL_NAME_PROP)
+                orig_owner = mat.get(_OWNER_TAG_PROP)
+                renamed_mats.append((mat, orig_name, orig_logical, orig_owner))
+                if _LOGICAL_NAME_PROP in mat:
+                    del mat[_LOGICAL_NAME_PROP]
+                if _OWNER_TAG_PROP in mat:
+                    del mat[_OWNER_TAG_PROP]
+                clean_name = target_names.get(mat)
+                if clean_name and mat.name != clean_name:
+                    mat.name = clean_name
+
+            bpy.data.libraries.write(
+                abs_out,
+                {scene},
+                path_remap="ABSOLUTE",
+                fake_user=False,
+                compress=False,
+            )
+    finally:
+        for mat, orig_name, orig_logical, orig_owner in reversed(renamed_mats):
+            try:
+                mat.name = orig_name
+            except Exception:
+                pass
+            if orig_logical is not None:
+                mat[_LOGICAL_NAME_PROP] = orig_logical
+            if orig_owner is not None:
+                mat[_OWNER_TAG_PROP] = orig_owner
+        for key, val in saved_scene_props.items():
+            scene[key] = val
+        for obj, orig_data, orig_data_name, tmp_data, saved_slots in reversed(temp_data_swaps):
+            try:
+                obj.data = orig_data
+                orig_data.name = orig_data_name
+                for idx, (sl, sm) in enumerate(saved_slots):
+                    if idx < len(obj.material_slots):
+                        obj.material_slots[idx].link = sl
+                        obj.material_slots[idx].material = sm
+            except Exception:
+                pass
+            _remove_datablock_silently(tmp_data)
+
+
 def export_scene(
     scene: bpy.types.Scene,
     fmt: str,
@@ -630,7 +869,7 @@ def export_scene(
         with bpy.context.temp_override(scene=scene):
             bpy.ops.wm.usd_export(filepath=abs_out)
     elif fmt_low == "blend":
-        bpy.ops.wm.save_as_mainfile(filepath=abs_out, copy=True)
+        _export_scoped_blend(scene, abs_out)
     else:
         raise ValueError(f"Unsupported export format '{fmt}' (expected 'glb', 'usdz', or 'blend')")
 

@@ -18,11 +18,13 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_RENDER,
-    METHOD_RENDER_LOOKDEV, METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO,
+    METHOD_RENDER_LOOKDEV, METHOD_RENDER_RELIGHT_BATCH, METHOD_RENDER_RESIDUAL_EDIT,
+    METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR,
     METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_MEMORY_AUDIT,
     METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_DIFFERENTIABLE,
     METHOD_SOLVE_LIGHTING, METHOD_STORE_COMMITS, METHOD_VERIFY, OptimizeUntilParams,
-    RenderLookdevParams, RenderParams, RenderRoiParams, RenderSequenceParams, RenderTurboParams,
+    RenderLookdevParams, RenderParams, RenderRelightBatchParams, RenderResidualEditParams,
+    RenderRoiParams, RenderSequenceParams, RenderTurboParams, SceneApplyIrParams,
     SceneCompressParams, SceneImpactParams, SceneInspectParams, SceneMemoryAuditParams,
     SceneSkeletonParams, SessionCloseParams, SessionOpenParams, SolveDifferentiableParams,
     SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
@@ -68,8 +70,34 @@ fn run(cli: Cli) -> Result<(), String> {
                 session: args.session,
                 blend_path: args.blend.map(|p| absolutize_path(&p)),
                 reset: !args.no_reset,
+                isolation: args.isolation.map(|m| m.into_proto()),
+                project_id: args.project,
             };
             let result = call_daemon_typed(&socket, METHOD_SESSION_OPEN, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Edit(args) => {
+            let ops_val = match (args.ops, args.ops_file) {
+                (Some(raw), None) => load_json_or_at_file(&raw, "--ops")?,
+                (None, Some(path)) => {
+                    let content = std::fs::read_to_string(&path).map_err(|err| {
+                        format!("failed to read ops file '{}': {err}", path.display())
+                    })?;
+                    serde_json::from_str(&content).map_err(|err| {
+                        format!("invalid JSON in ops file '{}': {err}", path.display())
+                    })?
+                }
+                _ => return Err("exactly one of --ops or --ops-file must be provided".to_owned()),
+            };
+            let Some(ops) = ops_val.as_array().cloned() else {
+                return Err("SceneIR ops must be a JSON array of operation objects".to_owned());
+            };
+            let params = SceneApplyIrParams {
+                session: args.session,
+                agent_id: args.agent_id,
+                ops,
+            };
+            let result = call_daemon_typed(&socket, METHOD_SCENE_APPLY_IR, &params)?;
             print_json(&result, compact)
         }
         Commands::Close(args) => {
@@ -308,6 +336,38 @@ fn run(cli: Cli) -> Result<(), String> {
             let result = call_daemon_typed(&socket, METHOD_RENDER_LOOKDEV, &params)?;
             print_json(&result, compact)
         }
+        Commands::Relight(args) => {
+            let params = RenderRelightBatchParams {
+                session: args.session,
+                camera: args.camera,
+                res: args.res,
+                samples: args.samples,
+                count: args.count,
+                weights_file: args.weights_file.map(|p| absolutize_path(&p)),
+                output_dir: args.out_dir.map(|p| absolutize_path(&p)),
+                export_frames: args.export_frames,
+            };
+            let result = call_daemon_typed(&socket, METHOD_RENDER_RELIGHT_BATCH, &params)?;
+            print_json(&result, compact)
+        }
+        Commands::Residual(args) => {
+            let ops_val = load_json_or_at_file(&args.ops, "--ops")?;
+            let Some(ops) = ops_val.as_array().cloned() else {
+                return Err("--ops must decode to a JSON array of SceneIR operations".to_owned());
+            };
+            let params = RenderResidualEditParams {
+                session: args.session,
+                camera: args.camera,
+                res: args.res,
+                samples: args.samples,
+                base_samples: args.base_samples,
+                ops,
+                output_path: absolutize_path(&args.out),
+                compare_ref: args.compare_ref,
+            };
+            let result = call_daemon_typed(&socket, METHOD_RENDER_RESIDUAL_EDIT, &params)?;
+            print_json(&result, compact)
+        }
         Commands::Memory(MemoryArgs { action }) => match action {
             MemoryCommand::Audit { session } => {
                 let params = SceneMemoryAuditParams { session };
@@ -449,6 +509,7 @@ fn run_serve(socket: PathBuf, args: ServeArgs) -> Result<(), String> {
         store_dir: store_dir.clone(),
         memory_policy: policy,
         override_total_ram_bytes: None,
+        max_workers: args.max_workers,
         worker_ready_timeout: Duration::from_secs(30),
         worker_request_timeout: Duration::from_secs(600),
         respect_signals: true,

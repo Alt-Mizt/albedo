@@ -21,6 +21,7 @@ from mathutils.bvhtree import BVHTree
 from .utils import (
     activate_scene,
     configure_cycles_metalrt,
+    get_material_logical_name,
     load_image_rgba_f32,
     resolve_camera,
 )
@@ -76,6 +77,7 @@ class _MeshProxy:
     name: str
     obj: bpy.types.Object
     is_floor: bool
+    is_transparent: bool
     aabb_min: np.ndarray
     aabb_max: np.ndarray
     dims: np.ndarray
@@ -96,13 +98,84 @@ class _MeshProxy:
     smooth_face_ratio: float
 
 
-def _is_floor_mesh(name: str, dims: np.ndarray) -> bool:
+_FLOOR_ROLES = frozenset({"floor", "ground", "backdrop", "stage", "environment", "cyclorama", "cyc"})
+_TRANSPARENT_BSDF_TYPES = frozenset({"BSDF_GLASS", "BSDF_REFRACTION", "BSDF_TRANSPARENT"})
+
+
+def _is_floor_mesh(
+    name: str,
+    dims: np.ndarray,
+    obj: bpy.types.Object | None = None,
+    backdrop_objects: set[str] | None = None,
+) -> bool:
+    if backdrop_objects and name in backdrop_objects:
+        return True
+    if obj is not None:
+        role = obj.get("albedo_role")
+        if isinstance(role, str) and role.strip().lower() in _FLOOR_ROLES:
+            return True
+        for flag in ("albedo_backdrop", "albedo_ground", "albedo_is_floor", "is_backdrop", "is_ground"):
+            if bool(obj.get(flag)):
+                return True
     low = name.lower()
     if any(kw in low for kw in _FLOOR_KEYWORDS):
         return True
     if "plane" in low and dims[0] >= 2.0 and dims[1] >= 2.0 and dims[2] < 0.05:
         return True
     return False
+
+
+def _is_shader_node_transparent(node: bpy.types.Node, depth: int = 0) -> bool:
+    if node is None or depth > 6:
+        return False
+    if node.type in _TRANSPARENT_BSDF_TYPES:
+        return True
+    if node.type == "BSDF_PRINCIPLED":
+        tw = node.inputs.get("Transmission Weight")
+        if tw is not None:
+            tw_val = _extract_constant_scalar(tw)
+            if tw_val is not None and tw_val > 0.5:
+                return True
+        alpha = node.inputs.get("Alpha")
+        if alpha is not None:
+            a_val = _extract_constant_scalar(alpha)
+            if a_val is not None and a_val < 0.5:
+                return True
+        return False
+    if node.type == "MIX_SHADER":
+        fac = node.inputs.get("Fac")
+        fac_val = _extract_constant_scalar(fac) if fac is not None else 0.5
+        s1 = node.inputs[1].links[0].from_node if len(node.inputs) > 1 and node.inputs[1].is_linked else None
+        s2 = node.inputs[2].links[0].from_node if len(node.inputs) > 2 and node.inputs[2].is_linked else None
+        t1 = _is_shader_node_transparent(s1, depth + 1) if s1 is not None else False
+        t2 = _is_shader_node_transparent(s2, depth + 1) if s2 is not None else False
+        if t1 and t2:
+            return True
+        if fac_val is not None:
+            if fac_val > 0.5 and t2:
+                return True
+            if fac_val < 0.5 and t1:
+                return True
+    return False
+
+
+def _is_material_transparent_refractive(mat: bpy.types.Material) -> bool:
+    if mat.node_tree is None:
+        return False
+    nt = mat.node_tree
+    for node in nt.nodes:
+        if node.type == "OUTPUT_MATERIAL":
+            surf = node.inputs.get("Surface")
+            if surf is not None and surf.is_linked:
+                return _is_shader_node_transparent(surf.links[0].from_node)
+    return False
+
+
+def _is_object_transparent_refractive(obj: bpy.types.Object) -> bool:
+    mats = [slot.material for slot in obj.material_slots if slot.material is not None]
+    if not mats:
+        return False
+    return all(_is_material_transparent_refractive(m) for m in mats)
 
 
 def _aabb_overlap(a_min: np.ndarray, a_max: np.ndarray, b_min: np.ndarray, b_max: np.ndarray, tol: float = 0.0) -> bool:
@@ -117,6 +190,7 @@ def _build_mesh_proxies(
     scene: bpy.types.Scene,
     depsgraph: bpy.types.Depsgraph,
     need_topology: bool,
+    backdrop_objects: set[str] | None = None,
 ) -> list[_MeshProxy]:
     proxies: list[_MeshProxy] = []
     for obj in sorted(scene.objects, key=lambda o: o.name):
@@ -219,7 +293,8 @@ def _build_mesh_proxies(
                 _MeshProxy(
                     name=obj.name,
                     obj=obj,
-                    is_floor=_is_floor_mesh(obj.name, dims),
+                    is_floor=_is_floor_mesh(obj.name, dims, obj=obj, backdrop_objects=backdrop_objects),
+                    is_transparent=_is_object_transparent_refractive(obj),
                     aabb_min=aabb_min,
                     aabb_max=aabb_max,
                     dims=dims,
@@ -418,7 +493,7 @@ def _check_visibility(
             sample_pts.append(Vector((float(pt[0]), float(pt[1]), float(pt[2]))))
         sample_pts.append(p.center.copy())
 
-        others = [o for k, o in enumerate(proxies) if k != idx]
+        others = [o for k, o in enumerate(proxies) if k != idx and not o.is_transparent]
 
         env_hits = 0
         env_total = len(sample_pts) * len(_FIB_26)
@@ -830,13 +905,16 @@ def _check_materials(
     scene: bpy.types.Scene,
     issues: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    mat_to_objects: dict[str, list[bpy.types.Object]] = {}
+    mat_entries: dict[int, tuple[bpy.types.Material, list[bpy.types.Object]]] = {}
     for obj in scene.objects:
         if obj.hide_render or obj.hide_viewport:
             continue
         for slot in obj.material_slots:
             if slot.material is not None:
-                mat_to_objects.setdefault(slot.material.name, []).append(obj)
+                ptr = slot.material.as_pointer()
+                if ptr not in mat_entries:
+                    mat_entries[ptr] = (slot.material, [])
+                mat_entries[ptr][1].append(obj)
 
     reports: dict[str, dict[str, Any]] = {}
     emitted_keys: set[tuple[str, str, str]] = set()
@@ -856,11 +934,11 @@ def _check_materials(
             }
         )
 
-    for mat_name in sorted(mat_to_objects.keys()):
-        mat = bpy.data.materials.get(mat_name)
-        if mat is None:
-            continue
-        objs = mat_to_objects[mat_name]
+    for mat, objs in sorted(
+        mat_entries.values(),
+        key=lambda item: (get_material_logical_name(item[0]), item[0].name),
+    ):
+        logical_name = get_material_logical_name(mat)
         mat_issues_local: list[str] = []
 
         # Collect both authored node_tree and Blender 5.2 flattened InlineShaderNodes tree.
@@ -888,9 +966,9 @@ def _check_materials(
                         _emit(
                             "warning",
                             "DISCONNECTED_SHADER",
-                            mat.name,
-                            f"Material '{mat.name}' has a Material Output node with no Surface/Volume link.",
-                            {"action": "link_material_output", "material": mat.name},
+                            logical_name,
+                            f"Material '{logical_name}' has a Material Output node with no Surface/Volume link.",
+                            {"action": "link_material_output", "material": logical_name},
                         )
 
             # 2. Missing / unpacked textures & colorspace checks.
@@ -903,9 +981,9 @@ def _check_materials(
                     _emit(
                         "error",
                         "MISSING_TEXTURE",
-                        mat.name,
-                        f"Material '{mat.name}' has an Image Texture node '{node.name}' with no image assigned.",
-                        {"action": "assign_or_remove_texture", "material": mat.name, "node": node.name},
+                        logical_name,
+                        f"Material '{logical_name}' has an Image Texture node '{node.name}' with no image assigned.",
+                        {"action": "assign_or_remove_texture", "material": logical_name, "node": node.name},
                     )
                     continue
 
@@ -916,9 +994,9 @@ def _check_materials(
                         _emit(
                             "error",
                             "MISSING_TEXTURE",
-                            mat.name,
-                            f"Material '{mat.name}' references missing/unpacked image '{img.name}' ({img.filepath}).",
-                            {"action": "pack_or_relink_image", "material": mat.name, "image": img.name},
+                            logical_name,
+                            f"Material '{logical_name}' references missing/unpacked image '{img.name}' ({img.filepath}).",
+                            {"action": "pack_or_relink_image", "material": logical_name, "image": img.name},
                         )
 
                 cs_name = img.colorspace_settings.name
@@ -928,14 +1006,14 @@ def _check_materials(
                     _emit(
                         "error",
                         "WRONG_COLORSPACE",
-                        mat.name,
+                        logical_name,
                         (
-                            f"Material '{mat.name}' feeds '{cs_name}' image '{img.name}' into "
+                            f"Material '{logical_name}' feeds '{cs_name}' image '{img.name}' into "
                             f"non-color socket(s) {sorted(non_color_targets)}."
                         ),
                         {
                             "action": "set_colorspace",
-                            "material": mat.name,
+                            "material": logical_name,
                             "image": img.name,
                             "colorspace": "Non-Color",
                         },
@@ -956,14 +1034,14 @@ def _check_materials(
                     _emit(
                         "error",
                         "COAT_GLARE_ON_DARK",
-                        mat.name,
+                        logical_name,
                         (
-                            f"Material '{mat.name}' has dark Base Color (luma={luma:.4f} < 0.05) "
+                            f"Material '{logical_name}' has dark Base Color (luma={luma:.4f} < 0.05) "
                             f"with Coat Weight={coat_val:.2f} (> 0.15), causing gray specular washout."
                         ),
                         {
                             "action": "set_material_pbr",
-                            "material": mat.name,
+                            "material": logical_name,
                             "coat_weight": 0.0,
                         },
                     )
@@ -1001,19 +1079,19 @@ def _check_materials(
                                     obj.name,
                                     (
                                         f"Mesh '{obj.name}' uses color attribute(s) {matched_attrs} "
-                                        f"in material '{mat.name}', but Principled BSDF.Base Color is fed "
+                                        f"in material '{logical_name}', but Principled BSDF.Base Color is fed "
                                         f"by '{src_node.type}' instead of directly by the attribute node "
                                         f"(glTF2 exporter will drop vertex colors)."
                                     ),
                                     {
                                         "action": "wire_attribute_direct_for_gltf",
                                         "object": obj.name,
-                                        "material": mat.name,
+                                        "material": logical_name,
                                         "attribute": matched_attrs[0],
                                     },
                                 )
 
-        reports[mat.name] = {
+        reports[logical_name] = {
             "inline_inspected": inline_used,
             "objects": [o.name for o in objs],
             "flags": sorted(set(mat_issues_local)),
@@ -1127,6 +1205,7 @@ def verify_scene(
     checks: list[str] | None = None,
     ground_z: float = 0.0,
     radiance_probe: bool = False,
+    backdrop_objects: list[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Run Albedo's sub-10ms X-Ray verification suite on `scene`."""
     t0 = time.perf_counter()
@@ -1135,10 +1214,15 @@ def verify_scene(
 
     requested = set(checks) if checks is not None else set(ALL_CHECKS)
     issues: list[dict[str, Any]] = []
+    backdrop_set = {str(n) for n in backdrop_objects} if backdrop_objects else None
 
     need_proxies = bool(requested & {"geometry", "visibility", "grounding", "framing"})
     need_topology = "geometry" in requested
-    proxies = _build_mesh_proxies(scene, depsgraph, need_topology=need_topology) if need_proxies else []
+    proxies = (
+        _build_mesh_proxies(scene, depsgraph, need_topology=need_topology, backdrop_objects=backdrop_set)
+        if need_proxies
+        else []
+    )
 
     geom_res = _check_geometry(proxies, issues) if "geometry" in requested else None
     vis_res = _check_visibility(proxies, cam, issues) if "visibility" in requested else None

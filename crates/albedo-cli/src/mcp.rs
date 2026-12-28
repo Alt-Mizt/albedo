@@ -10,11 +10,12 @@ use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_ALBEDO_STATUS, METHOD_BRANCH_BISECT,
     METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT, METHOD_EXPORT,
     METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST, METHOD_LEASE_RELEASE, METHOD_PING, METHOD_RENDER,
-    METHOD_RENDER_LOOKDEV, METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO,
-    METHOD_SCENE_APPLY_IR, METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT,
-    METHOD_SCENE_MEMORY_AUDIT, METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN,
-    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, METHOD_VERIFY,
-    ProtoError, RpcError, RpcId, RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
+    METHOD_RENDER_LOOKDEV, METHOD_RENDER_RELIGHT_BATCH, METHOD_RENDER_RESIDUAL_EDIT,
+    METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR,
+    METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_MEMORY_AUDIT,
+    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, METHOD_VERIFY, ProtoError, RpcError, RpcId,
+    RpcRequest, RpcResponse, UnixRpcClient, read_ndjson, write_ndjson,
 };
 use serde_json::{Value, json};
 
@@ -285,6 +286,8 @@ pub fn map_tool_to_rpc_method(tool_name: &str) -> Option<&'static str> {
         "albedo_render_turbo" => Some(METHOD_RENDER_TURBO),
         "albedo_render_sequence" => Some(METHOD_RENDER_SEQUENCE),
         "albedo_render_lookdev" => Some(METHOD_RENDER_LOOKDEV),
+        "albedo_relight_batch" => Some(METHOD_RENDER_RELIGHT_BATCH),
+        "albedo_render_residual" => Some(METHOD_RENDER_RESIDUAL_EDIT),
         "albedo_memory_audit" => Some(METHOD_SCENE_MEMORY_AUDIT),
         "albedo_scene_compress" => Some(METHOD_SCENE_COMPRESS),
         "albedo_solve_differentiable" => Some(METHOD_SOLVE_DIFFERENTIABLE),
@@ -321,7 +324,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
                     "blend_path": { "type": ["string", "null"], "description": "Optional absolute path to a .blend file to load." },
-                    "reset": { "type": "boolean", "default": true, "description": "Reset existing session scene before loading." }
+                    "reset": { "type": "boolean", "default": true, "description": "Reset existing session scene before loading." },
+                    "isolation": { "type": "string", "enum": ["shared", "private"], "description": "Worker process isolation mode (private routes onto a dedicated Blender worker when pool max_workers > 1)." },
+                    "project_id": { "type": ["string", "null"], "description": "Optional project identifier; sessions sharing the same project_id share a warm worker." }
                 }
             }
         }),
@@ -598,6 +603,41 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "jpeg_quality": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0, "default": 0.92, "description": "JPEG encoding quality when format is jpeg (0.0..1.0, default 0.92)." },
                     "persistent_preview": { "type": "boolean", "default": true, "description": "Reuse persistent EEVEE preview state across consecutive lookdev frames (default true)." },
                     "inprocess_upscale": { "type": "boolean", "description": "Upscale scaled lookdev previews in-process via MetalFX." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_relight_batch",
+            "description": "Evaluate a forward linear multi-rig relighting batch (e.g. 1,024 lighting rigs) against cached light-group basis renders.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "description": "Target output resolution [width, height]." },
+                    "samples": { "type": "integer", "minimum": 1, "description": "Cycles path tracing samples per basis pass." },
+                    "count": { "type": "integer", "minimum": 1, "description": "Number of lighting rigs to evaluate in the batch." },
+                    "weights_file": { "type": ["string", "null"], "description": "Optional path to per-rig light weight definitions." },
+                    "output_dir": { "type": ["string", "null"], "description": "Optional output directory for batch results/frames." },
+                    "export_frames": { "type": "boolean", "description": "Export rendered batch frames into output_dir." }
+                }
+            }
+        }),
+        json!({
+            "name": "albedo_render_residual",
+            "description": "Render an edited scene via correlated Residual Path Integrals, optionally comparing against a fresh reference render.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ops", "output_path"],
+                "properties": {
+                    "session": { "type": "string", "default": "default", "description": "Isolated session identifier." },
+                    "camera": { "type": ["string", "null"], "description": "Optional camera object name." },
+                    "res": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "description": "Target output resolution [width, height]." },
+                    "samples": { "type": "integer", "minimum": 1, "description": "Residual path integral samples." },
+                    "base_samples": { "type": "integer", "minimum": 1, "description": "Base reference samples." },
+                    "ops": { "type": "array", "items": { "type": "object" }, "description": "SceneIR edit operations evaluated by the residual path integral." },
+                    "output_path": { "type": "string", "description": "Destination output image path." },
+                    "compare_ref": { "type": "boolean", "description": "Also render a fresh reference image to report error/speedup." }
                 }
             }
         }),
@@ -967,6 +1007,43 @@ mod tests {
             ),
         )
         .expect("encode tools/call solve_differentiable");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                12,
+                "tools/call",
+                json!({
+                    "name": "albedo_relight_batch",
+                    "arguments": {
+                        "session": "s1",
+                        "count": 1024,
+                        "samples": 8,
+                        "output_dir": "/tmp/relight",
+                        "export_frames": true
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call relight_batch");
+        write_ndjson(
+            &mut input,
+            &RpcRequest::new(
+                13,
+                "tools/call",
+                json!({
+                    "name": "albedo_render_residual",
+                    "arguments": {
+                        "session": "s1",
+                        "samples": 32,
+                        "base_samples": 16,
+                        "ops": [{"op": "set_light", "object": "Key"}],
+                        "output_path": "/tmp/residual.png",
+                        "compare_ref": true
+                    }
+                }),
+            ),
+        )
+        .expect("encode tools/call render_residual");
 
         let mut reader = Cursor::new(input);
         let mut output = Vec::new();
@@ -1008,8 +1085,14 @@ mod tests {
         let r11: RpcResponse = read_ndjson(&mut resp_cursor)
             .expect("read r11")
             .expect("tools/call solve_differentiable response");
-        let r12: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
-        assert!(r12.is_none(), "notification must not emit a response");
+        let r12: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r12")
+            .expect("tools/call relight_batch response");
+        let r13: RpcResponse = read_ndjson(&mut resp_cursor)
+            .expect("read r13")
+            .expect("tools/call render_residual response");
+        let r14: Option<RpcResponse> = read_ndjson(&mut resp_cursor).expect("eof");
+        assert!(r14.is_none(), "notification must not emit a response");
 
         // Validate initialize response.
         assert_eq!(r1.id, RpcId::Number(1));
@@ -1017,11 +1100,11 @@ mod tests {
         assert_eq!(init_res["protocolVersion"], json!(MCP_PROTOCOL_VERSION));
         assert_eq!(init_res["serverInfo"]["name"], json!("albedo"));
 
-        // Validate tools/list exposes all 27 Albedo tools with JSON schemas.
+        // Validate tools/list exposes all 29 Albedo tools with JSON schemas.
         assert_eq!(r2.id, RpcId::Number(2));
         let tools_res = r2.into_result().expect("tools/list ok");
         let tools = tools_res["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 29);
         let mut tool_names = std::collections::BTreeSet::new();
         for tool in tools {
             let name = tool["name"].as_str().expect("tool name");
@@ -1034,6 +1117,13 @@ mod tests {
                 "tool {name} missing RPC mapping"
             );
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
+            if name == "albedo_session_open" {
+                let props = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("session_open props");
+                assert_eq!(props["isolation"]["enum"], json!(["shared", "private"]));
+                assert!(props.contains_key("project_id"));
+            }
             if name == "albedo_render" {
                 let props = tool["inputSchema"]["properties"]
                     .as_object()
@@ -1111,6 +1201,8 @@ mod tests {
             "albedo_render_turbo",
             "albedo_render_sequence",
             "albedo_render_lookdev",
+            "albedo_relight_batch",
+            "albedo_render_residual",
             "albedo_memory_audit",
             "albedo_scene_compress",
             "albedo_solve_differentiable",
@@ -1121,8 +1213,8 @@ mod tests {
             );
         }
 
-        // Validate tools/call forwarded cleanly for existing and all 5 new M4 tools.
-        for (idx, resp) in [r3, r4, r5, r6, r7, r8, r9, r10, r11]
+        // Validate tools/call forwarded cleanly for existing, M4, and Wave 7 tools.
+        for (idx, resp) in [r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13]
             .into_iter()
             .enumerate()
         {
@@ -1132,7 +1224,7 @@ mod tests {
                 json!(false)
             );
         }
-        assert_eq!(exec.calls.len(), 9);
+        assert_eq!(exec.calls.len(), 11);
         assert_eq!(exec.calls[0].0, METHOD_VERIFY);
         assert_eq!(exec.calls[0].1["session"], json!("s1"));
         assert_eq!(exec.calls[1].0, METHOD_LEASE_ACQUIRE);
@@ -1168,6 +1260,12 @@ mod tests {
         assert_eq!(exec.calls[8].1["target_image"], json!("/tmp/ref.png"));
         assert_eq!(exec.calls[8].1["mode"], json!("eevee"));
         assert_eq!(exec.calls[8].1["apply"], json!(true));
+        assert_eq!(exec.calls[9].0, METHOD_RENDER_RELIGHT_BATCH);
+        assert_eq!(exec.calls[9].1["count"], json!(1024));
+        assert_eq!(exec.calls[9].1["export_frames"], json!(true));
+        assert_eq!(exec.calls[10].0, METHOD_RENDER_RESIDUAL_EDIT);
+        assert_eq!(exec.calls[10].1["output_path"], json!("/tmp/residual.png"));
+        assert_eq!(exec.calls[10].1["compare_ref"], json!(true));
     }
 
     #[test]

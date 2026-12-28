@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use albedo_proto::{
     LeaseAcquireResult, LeaseConflict, LeaseEntry, LeaseListResult, LeaseReleaseResult,
-    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_BRANCH_CHECKOUT, METHOD_SCENE_APPLY_IR,
-    METHOD_SCENE_COMPRESS, METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE,
-    METHOD_SOLVE_LIGHTING, RpcError,
+    METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_BRANCH_CHECKOUT, METHOD_RENDER_RESIDUAL_EDIT,
+    METHOD_SCENE_APPLY_IR, METHOD_SCENE_COMPRESS, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, RpcError,
 };
 use serde_json::{Value, json};
 
@@ -236,7 +236,7 @@ pub fn extract_caller_agent_id(params: &Value) -> &str {
 /// Returns `None` for read-only or non-guarded methods.
 pub fn extract_mutation_targets(method: &str, params: &Value) -> Option<(Vec<String>, bool)> {
     match method {
-        METHOD_SCENE_APPLY_IR => {
+        METHOD_SCENE_APPLY_IR | METHOD_RENDER_RESIDUAL_EDIT => {
             let mut targets = Vec::new();
             if let Some(ops) = params.get("ops").and_then(Value::as_array) {
                 for op in ops {

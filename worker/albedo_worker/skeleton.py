@@ -10,7 +10,12 @@ from typing import Any
 import bpy
 from mathutils import Vector
 
-from .utils import activate_scene
+from .utils import (
+    activate_scene,
+    get_material_logical_name,
+    resolve_scene_material,
+    resolve_scene_object,
+)
 
 _GEOM_TYPES = frozenset({"MESH", "CURVES", "CURVE", "SURFACE", "FONT", "META", "VOLUME", "GREASEPENCIL"})
 _DEFORMER_TYPES = frozenset({"ARMATURE", "LATTICE"})
@@ -341,7 +346,7 @@ def analyze_scene_impact(
     shared_material_users: set[str] = set()
 
     if object:
-        target_obj = scene.objects.get(str(object))
+        target_obj = resolve_scene_object(scene, str(object))
         if target_obj is None:
             raise KeyError(f"Object '{object}' not found in scene '{scene.name}'")
         target = target_obj.name
@@ -417,10 +422,10 @@ def analyze_scene_impact(
         shader_recompile_likely = False
         affected_names = {target_obj.name} | direct_dependents | shared_data_users | modifier_dependents
     else:
-        target_mat = bpy.data.materials.get(str(material))
+        target_mat = resolve_scene_material(scene, str(material)) or bpy.data.materials.get(str(material))
         if target_mat is None:
             raise KeyError(f"Material '{material}' not found")
-        target = target_mat.name
+        target = get_material_logical_name(target_mat)
         target_kind = "material"
 
         for o in all_objs:

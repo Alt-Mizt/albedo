@@ -1,0 +1,515 @@
+From fa4d655009fd9f7c4fdaef8c52d605d6a7a5ed20 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:10:00 +0200
+Subject: [PATCH 33/35] cycles: metal: bypass SVM for constant opaque Principled BSDF materials
+
+Classify eligible constant-parameter opaque Principled BSDF materials (no
+linked inputs, textures, transmission, alpha < 1, subsurface, coat, sheen,
+anisotropy, thin-film, thin-wall, volume, bump, or displacement; optional
+constant emission) into a 64-byte compact_opaque_shaders device table.
+When ALBEDO_COMPACT_OPAQUE=1, evaluate closures and emission directly in
+surface_shader_eval, bypassing the SVM bytecode interpreter and stack
+allocation with identical E0 semantics. Specialized to zero overhead when
+disabled.
+---
+ intern/cycles/kernel/data_arrays.h               |    1 +
+ intern/cycles/kernel/data_template.h             |    3 ++-
+ intern/cycles/kernel/integrator/surface_shader.h |  158 ++++++++++++++++++++++++++++++++++++++++
+ intern/cycles/kernel/types.h                     |   24 +++++++++++++++++++++++-
+ intern/cycles/scene/devicescene.cpp              |    1 +
+ intern/cycles/scene/devicescene.h                |    1 +
+ intern/cycles/scene/integrator.cpp               |    6 +++++-
+ intern/cycles/scene/shader.cpp                   |  149 ++++++++++++++++++++++++++++++++++++++++
+ 8 files changed, 340 insertions(+), 3 deletions(-)
+
+diff --git a/intern/cycles/kernel/data_arrays.h b/intern/cycles/kernel/data_arrays.h
+index 766f197..9233759 100644
+--- a/intern/cycles/kernel/data_arrays.h
++++ b/intern/cycles/kernel/data_arrays.h
+@@ -73,6 +73,7 @@ KERNEL_DATA_ARRAY(KernelParticle, particles)
+ /* shaders */
+ KERNEL_DATA_ARRAY(uint, svm_nodes)
+ KERNEL_DATA_ARRAY(KernelShader, shaders)
++KERNEL_DATA_ARRAY(KernelCompactOpaqueShader, compact_opaque_shaders)
+ 
+ /* lookup tables */
+ KERNEL_DATA_ARRAY(float, lookup_table)
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 487505d..1ade48c 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -202,7 +202,8 @@ KERNEL_STRUCT_MEMBER(integrator, float, ao_additive_factor)
+ KERNEL_STRUCT_MEMBER(integrator, int, use_albedo_nrc)
+ KERNEL_STRUCT_MEMBER(integrator, float, albedo_nrc_base_cell)
+ KERNEL_STRUCT_MEMBER(integrator, float, albedo_nrc_distance_scale)
+-KERNEL_STRUCT_MEMBER(integrator, int, albedo_nrc_pad)
++/* Compact opaque Principled BSDF SVM bypass (opt-in via ALBEDO_COMPACT_OPAQUE=1). */
++KERNEL_STRUCT_MEMBER(integrator, int, use_albedo_compact_opaque)
+ /* Transparency. */
+ KERNEL_STRUCT_MEMBER(integrator, int, transparent_min_bounce)
+ KERNEL_STRUCT_MEMBER(integrator, int, transparent_max_bounce)
+diff --git a/intern/cycles/kernel/integrator/surface_shader.h b/intern/cycles/kernel/integrator/surface_shader.h
+index 4962d02..1ab0496 100644
+--- a/intern/cycles/kernel/integrator/surface_shader.h
++++ b/intern/cycles/kernel/integrator/surface_shader.h
+@@ -1243,6 +1243,161 @@ ccl_device Spectrum surface_shader_apply_holdout(ccl_private ShaderData *sd)
+   return weight;
+ }
+ 
++#ifdef __SVM__
++/* Direct fast-path evaluation for constant-parameter opaque Principled BSDF materials
++ * (opt-in via ALBEDO_COMPACT_OPAQUE=1). Bypasses the SVM bytecode interpreter and stack frame
++ * allocation while emitting closures and emission identically to svm_node_closure_bsdf. */
++template<uint node_feature_mask>
++ccl_device_inline bool albedo_compact_opaque_eval(KernelGlobals kg,
++                                                  ccl_private ShaderData *ccl_restrict sd,
++                                                  const PathRayVisibility path_visibility,
++                                                  const uint32_t path_flag)
++{
++  if (!kernel_data.integrator.use_albedo_compact_opaque) {
++    return false;
++  }
++#  if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
++  if (kernel_data.integrator.albedo_prb_active != 0) {
++    return false;
++  }
++#  endif
++
++  const ccl_global KernelShader &kshader = kernel_data_fetch(shaders, sd->shader & SHADER_MASK);
++  if ((kshader.albedo_flags & SHADER_COMPACT_OPAQUE) == 0 || kshader.compact_opaque_index < 0) {
++    return false;
++  }
++
++  /* Eligible materials are strictly opaque (alpha == 1, no transmission/SSS/volume). */
++  if (path_visibility & PATH_RAY_VISIBILITY_SHADOW) {
++    return true;
++  }
++
++  const ccl_global KernelCompactOpaqueShader &m = kernel_data_fetch(compact_opaque_shaders,
++                                                                    kshader.compact_opaque_index);
++
++  IF_KERNEL_NODES_FEATURE(EMISSION)
++  {
++    const Spectrum emission = rgb_to_spectrum(
++        make_float3(m.emission[0], m.emission[1], m.emission[2]));
++    if (!is_zero(emission)) {
++      emission_setup(sd, emission);
++    }
++  }
++
++  if (path_flag & (PATH_RAY_TERMINATE | PATH_RAY_EMISSION)) {
++    return true;
++  }
++
++  IF_KERNEL_NODES_FEATURE(BSDF)
++  {
++    Spectrum weight = one_spectrum();
++    const float3 N = safe_normalize_fallback(sd->N, sd->N);
++    const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
++    const Spectrum base_color = rgb_to_spectrum(
++        max(make_float3(m.base_color[0], m.base_color[1], m.base_color[2]), zero_float3()));
++    const Spectrum clamped_base_color = min(base_color, one_spectrum());
++    const float ior = fmaxf(m.ior, 1e-5f);
++    const float roughness = saturatef(m.roughness);
++    const float alpha_sq = sqr(roughness);
++    const Spectrum specular_tint = rgb_to_spectrum(max(
++        make_float3(m.specular_tint[0], m.specular_tint[1], m.specular_tint[2]), zero_float3()));
++    const bool is_multiggx = (m.distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
++
++#  ifdef __CAUSTICS_TRICKS__
++    const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
++                                      (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
++#  else
++    const bool reflective_caustics = true;
++#  endif
++
++    /* Metallic component. */
++    const float metallic = saturatef(m.metallic);
++    if (metallic > CLOSURE_WEIGHT_CUTOFF) {
++      if (reflective_caustics) {
++        ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
++            sd, sizeof(MicrofacetBsdf), metallic * weight);
++        ccl_private FresnelF82Tint *fresnel =
++            (bsdf != nullptr) ?
++                (ccl_private FresnelF82Tint *)closure_alloc_extra(sd, sizeof(FresnelF82Tint)) :
++                nullptr;
++        if (bsdf && fresnel) {
++          bsdf->N = valid_reflection_N;
++          bsdf->ior = 1.0f;
++          bsdf->T = zero_float3();
++          bsdf->alpha_x = alpha_sq;
++          bsdf->alpha_y = alpha_sq;
++
++          fresnel->f0 = clamped_base_color;
++          const Spectrum f82 = min(specular_tint, one_spectrum());
++          fresnel->thin_film.thickness = 0.0f;
++          fresnel->thin_film.ior = 0.0f;
++
++          sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
++          bsdf_microfacet_setup_fresnel_f82_tint(kg, bsdf, sd->wi, fresnel, f82, is_multiggx);
++        }
++      }
++      weight *= (1.0f - metallic);
++    }
++
++    /* Dielectric specular component. */
++    const float specular_ior_level = max(m.specular_ior_level, 0.0f);
++    float eta = ior;
++    float f0 = F0_from_ior(eta);
++    if (specular_ior_level != 0.5f) {
++      f0 *= 2.0f * specular_ior_level;
++      eta = ior_from_F0(f0);
++      if (ior < 1.0f) {
++        eta = 1.0f / eta;
++      }
++    }
++
++    if (reflective_caustics && eta != 1.0f) {
++      ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
++          sd, sizeof(MicrofacetBsdf), weight);
++      ccl_private FresnelGeneralizedSchlick *fresnel =
++          (bsdf != nullptr) ? (ccl_private FresnelGeneralizedSchlick *)closure_alloc_extra(
++                                  sd, sizeof(FresnelGeneralizedSchlick)) :
++                              nullptr;
++      if (bsdf && fresnel) {
++        bsdf->N = valid_reflection_N;
++        bsdf->ior = eta;
++        bsdf->T = zero_float3();
++        bsdf->alpha_x = alpha_sq;
++        bsdf->alpha_y = alpha_sq;
++
++        fresnel->f0 = f0 * specular_tint;
++        fresnel->f90 = one_spectrum();
++        fresnel->exponent = -eta;
++        fresnel->reflection_tint = one_spectrum();
++        fresnel->transmission_tint = zero_spectrum();
++        fresnel->thin_film.thickness = 0.0f;
++        fresnel->thin_film.ior = 0.0f;
++
++        sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
++        bsdf_microfacet_setup_fresnel_generalized_schlick(
++            kg, bsdf, sd->wi, fresnel, is_multiggx);
++
++        const Spectrum albedo = bsdf_albedo(
++            kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
++        weight = closure_layering_weight(albedo, weight);
++      }
++    }
++
++    /* Diffuse component. */
++    const float diffuse_roughness = saturatef(m.diffuse_roughness);
++    const Spectrum diffuse_weight = base_color * weight;
++    if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
++      bsdf_diffuse_setup(sd, N, diffuse_weight);
++    }
++    else {
++      bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
++    }
++  }
++
++  return true;
++}
++#endif
++
+ /* Surface Evaluation */
+ 
+ template<uint node_feature_mask, typename ConstIntegratorGenericState>
+@@ -1282,6 +1437,9 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
+ #endif
+   {
+ #ifdef __SVM__
++    if (albedo_compact_opaque_eval<node_feature_mask>(kg, sd, path_visibility, path_flag)) {
++      return;
++    }
+     svm_eval_nodes<node_feature_mask, SHADER_TYPE_SURFACE>(
+         kg, state, sd, buffer, path_visibility, path_flag);
+ #else
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index 226e99f..406b52f 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -1725,13 +1725,35 @@ struct KernelParticle {
+ };
+ static_assert_align(KernelParticle, 16);
+ 
++enum KernelShaderAlbedoFlag : int {
++  SHADER_COMPACT_OPAQUE = (1 << 0),
++};
++
++struct ccl_align(16) KernelCompactOpaqueShader {
++  float base_color[3];
++  float roughness;
++  float emission[3];
++  float metallic;
++  float specular_tint[3];
++  float ior;
++  float specular_ior_level;
++  float diffuse_roughness;
++  int distribution;
++  int pad0;
++};
++static_assert(sizeof(KernelCompactOpaqueShader) == 64,
++              "KernelCompactOpaqueShader must be 64 bytes");
++static_assert_align(KernelCompactOpaqueShader, 16);
++
+ struct KernelShader {
+   float constant_emission[3];
+   float cryptomatte_id;
+   int flags;
+   int pass_id;
+-  int pad2, pad3;
++  int albedo_flags;
++  int compact_opaque_index;
+ };
++static_assert(sizeof(KernelShader) == 32, "KernelShader must stay 32 bytes");
+ static_assert_align(KernelShader, 16);
+ 
+ /* Patches */
+diff --git a/intern/cycles/scene/devicescene.cpp b/intern/cycles/scene/devicescene.cpp
+index 3b1f72d..8665c08 100644
+--- a/intern/cycles/scene/devicescene.cpp
++++ b/intern/cycles/scene/devicescene.cpp
+@@ -50,6 +50,7 @@ DeviceScene::DeviceScene(Device *device)
+       particles(device, "particles", MEM_GLOBAL),
+       svm_nodes(device, "svm_nodes", MEM_GLOBAL),
+       shaders(device, "shaders", MEM_GLOBAL),
++      compact_opaque_shaders(device, "compact_opaque_shaders", MEM_GLOBAL),
+       lookup_table(device, "lookup_table", MEM_GLOBAL),
+       sample_pattern_lut(device, "sample_pattern_lut", MEM_GLOBAL),
+       ies_lights(device, "ies", MEM_GLOBAL),
+diff --git a/intern/cycles/scene/devicescene.h b/intern/cycles/scene/devicescene.h
+index cee8bc8..c926393 100644
+--- a/intern/cycles/scene/devicescene.h
++++ b/intern/cycles/scene/devicescene.h
+@@ -76,6 +76,7 @@ class DeviceScene {
+   /* shaders */
+   device_vector<int> svm_nodes;
+   device_vector<KernelShader> shaders;
++  device_vector<KernelCompactOpaqueShader> compact_opaque_shaders;
+ 
+   /* lookup tables */
+   device_vector<float> lookup_table;
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index b4ce695..c932b2e 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -324,7 +324,11 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     }
+     kintegrator->albedo_nrc_base_cell = base_cell;
+     kintegrator->albedo_nrc_distance_scale = 0.015f;
+-    kintegrator->albedo_nrc_pad = 0;
++    const char *compact_env = getenv("ALBEDO_COMPACT_OPAQUE");
++    const bool enable_compact = (compact_env != nullptr && compact_env[0] != '\0' &&
++                                 compact_env[0] != '0' &&
++                                 dscene->compact_opaque_shaders.size() > 0 && !prb_active);
++    kintegrator->use_albedo_compact_opaque = enable_compact ? 1 : 0;
+   }
+ 
+ #ifdef WITH_CYCLES_DEBUG
+diff --git a/intern/cycles/scene/shader.cpp b/intern/cycles/scene/shader.cpp
+index 0337776..e098c89 100644
+--- a/intern/cycles/scene/shader.cpp
++++ b/intern/cycles/scene/shader.cpp
+@@ -2,6 +2,8 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cstdlib>
++
+ #include "device/device.h"
+ 
+ #include "scene/background.h"
+@@ -597,6 +599,124 @@ void ShaderManager::device_update_pre(Device * /*device*/,
+   }
+ }
+ 
++static bool albedo_compact_opaque_enabled_from_env()
++{
++  const char *env = std::getenv("ALBEDO_COMPACT_OPAQUE");
++  return (env != nullptr && env[0] != '\0' && env[0] != '0');
++}
++
++static bool shader_extract_compact_opaque_principled(const Shader *shader,
++                                                     KernelCompactOpaqueShader &out)
++{
++  if (!shader || !shader->graph) {
++    return false;
++  }
++  if (shader->has_volume || shader->has_volume_connected || shader->has_displacement ||
++      shader->has_bump_from_displacement || shader->has_bump_from_surface ||
++      shader->has_surface_transparent || shader->has_surface_raytrace ||
++      shader->has_surface_bssrdf || shader->has_light_path_node || shader->has_aov_output_node ||
++      shader->has_time_dependency || shader->has_surface_spatial_varying)
++  {
++    return false;
++  }
++
++  OutputNode *output = shader->graph->output();
++  if (!output) {
++    return false;
++  }
++  if (output->input("Volume")->link != nullptr || output->input("Displacement")->link != nullptr) {
++    return false;
++  }
++  const ShaderOutput *surf_link = output->input("Surface")->link;
++  if (!surf_link || !surf_link->parent) {
++    return false;
++  }
++  ShaderNode *surf_node = surf_link->parent;
++  if (surf_node->type != PrincipledBsdfNode::get_node_type() ||
++      surf_link != surf_node->output("BSDF"))
++  {
++    return false;
++  }
++
++  /* Reject any linked or constant-folded upstream inputs (textures, normals, bump, attributes). */
++  for (const ShaderInput *in : surf_node->inputs) {
++    if (in->link != nullptr || in->constant_folded_in) {
++      return false;
++    }
++  }
++
++  const PrincipledBsdfNode *p = static_cast<const PrincipledBsdfNode *>(surf_node);
++  const ClosureType distribution = p->get_distribution();
++  if (distribution != CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID &&
++      distribution != CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID)
++  {
++    return false;
++  }
++
++  const float alpha = p->get_alpha();
++  const float transmission_weight = p->get_transmission_weight();
++  const float subsurface_weight = p->get_subsurface_weight();
++  const float coat_weight = p->get_coat_weight();
++  const float sheen_weight = p->get_sheen_weight();
++  const float anisotropic = p->get_anisotropic();
++  const float thin_film_thickness = p->get_thin_film_thickness();
++  const int thin_wall = p->get_thin_wall();
++
++  const float3 base_color = p->get_base_color();
++  const float roughness = p->get_roughness();
++  const float metallic = p->get_metallic();
++  const float ior = p->get_ior();
++  const float specular_ior_level = p->get_specular_ior_level();
++  const float3 specular_tint = p->get_specular_tint();
++  const float diffuse_roughness = p->get_diffuse_roughness();
++  const float3 emission_color = p->get_emission_color();
++  const float emission_strength = p->get_emission_strength();
++
++  if (!isfinite_safe(alpha) || alpha < 1.0f || !isfinite_safe(transmission_weight) ||
++      transmission_weight != 0.0f || !isfinite_safe(subsurface_weight) ||
++      subsurface_weight != 0.0f || !isfinite_safe(coat_weight) || coat_weight != 0.0f ||
++      !isfinite_safe(sheen_weight) || sheen_weight != 0.0f || !isfinite_safe(anisotropic) ||
++      anisotropic != 0.0f || !isfinite_safe(thin_film_thickness) ||
++      thin_film_thickness != 0.0f || thin_wall != 0)
++  {
++    return false;
++  }
++
++  if (!isfinite_safe(roughness) || !isfinite_safe(metallic) || !isfinite_safe(ior) ||
++      !isfinite_safe(specular_ior_level) || !isfinite_safe(diffuse_roughness) ||
++      !isfinite_safe(emission_strength) || !isfinite_safe(base_color.x) ||
++      !isfinite_safe(base_color.y) || !isfinite_safe(base_color.z) ||
++      !isfinite_safe(specular_tint.x) || !isfinite_safe(specular_tint.y) ||
++      !isfinite_safe(specular_tint.z) || !isfinite_safe(emission_color.x) ||
++      !isfinite_safe(emission_color.y) || !isfinite_safe(emission_color.z))
++  {
++    return false;
++  }
++
++  const float3 emission = emission_color * emission_strength;
++  if (!isfinite_safe(emission.x) || !isfinite_safe(emission.y) || !isfinite_safe(emission.z)) {
++    return false;
++  }
++
++  out.base_color[0] = max(base_color.x, 0.0f);
++  out.base_color[1] = max(base_color.y, 0.0f);
++  out.base_color[2] = max(base_color.z, 0.0f);
++  out.roughness = saturatef(roughness);
++  out.emission[0] = emission.x;
++  out.emission[1] = emission.y;
++  out.emission[2] = emission.z;
++  out.metallic = saturatef(metallic);
++  out.specular_tint[0] = max(specular_tint.x, 0.0f);
++  out.specular_tint[1] = max(specular_tint.y, 0.0f);
++  out.specular_tint[2] = max(specular_tint.z, 0.0f);
++  out.ior = max(ior, 1e-5f);
++  out.specular_ior_level = max(specular_ior_level, 0.0f);
++  out.diffuse_roughness = saturatef(diffuse_roughness);
++  out.distribution = int(distribution);
++  out.pad0 = 0;
++  return true;
++}
++
+ void ShaderManager::device_update_post(Device *device,
+                                        DeviceScene *dscene,
+                                        Scene *scene,
+@@ -606,6 +726,7 @@ void ShaderManager::device_update_post(Device *device,
+ 
+   /* This runs after kernels have been loaded, so can copy to device. */
+   dscene->shaders.copy_to_device_if_modified();
++  dscene->compact_opaque_shaders.copy_to_device_if_modified();
+   dscene->svm_nodes.copy_to_device_if_modified();
+ }
+ 
+@@ -615,11 +736,18 @@ void ShaderManager::device_update_common(Device * /*device*/,
+                                          Progress & /*progress*/)
+ {
+   dscene->shaders.free();
++  dscene->compact_opaque_shaders.free();
+ 
+   if (scene->shaders.empty()) {
+     return;
+   }
+ 
++  const bool build_compact_opaque = albedo_compact_opaque_enabled_from_env();
++  vector<KernelCompactOpaqueShader> compact_opaque_list;
++  if (build_compact_opaque) {
++    compact_opaque_list.reserve(scene->shaders.size());
++  }
++
+   KernelShader *kshader = dscene->shaders.alloc(scene->shaders.size());
+   bool has_transparent_shadow = false;
+ 
+@@ -706,11 +834,31 @@ void ShaderManager::device_update_common(Device * /*device*/,
+     kshader->constant_emission[1] = shader->emission_estimate.y;
+     kshader->constant_emission[2] = shader->emission_estimate.z;
+     kshader->cryptomatte_id = util_hash_to_float(cryptomatte_id);
++    kshader->albedo_flags = 0;
++    kshader->compact_opaque_index = -1;
++    if (build_compact_opaque) {
++      KernelCompactOpaqueShader compact_entry;
++      if (shader_extract_compact_opaque_principled(shader, compact_entry)) {
++        kshader->albedo_flags = SHADER_COMPACT_OPAQUE;
++        kshader->compact_opaque_index = int(compact_opaque_list.size());
++        compact_opaque_list.push_back(compact_entry);
++      }
++    }
+     kshader++;
+ 
+     has_transparent_shadow |= (flag & SD_HAS_TRANSPARENT_SHADOW) != 0;
+   }
+ 
++  if (!compact_opaque_list.empty()) {
++    KernelCompactOpaqueShader *dst = dscene->compact_opaque_shaders.alloc(
++        compact_opaque_list.size());
++    memcpy(dst,
++           compact_opaque_list.data(),
++           compact_opaque_list.size() * sizeof(KernelCompactOpaqueShader));
++    LOG_INFO << "Albedo compact opaque Principled BSDF: " << compact_opaque_list.size() << "/"
++             << scene->shaders.size() << " shaders eligible.";
++  }
++
+   /* lookup tables */
+   KernelTables *ktables = &dscene->data.tables;
+   ktables->ggx_E = ensure_bsdf_table(dscene, scene, table_ggx_E);
+@@ -757,6 +905,7 @@ void ShaderManager::device_free_common(Device * /*device*/, DeviceScene *dscene,
+   thin_film_table_offset_ = TABLE_OFFSET_INVALID;
+ 
+   dscene->shaders.free();
++  dscene->compact_opaque_shaders.free();
+ }
+ 
+ void ShaderManager::add_default(Scene *scene)
+-- 
+2.49.0

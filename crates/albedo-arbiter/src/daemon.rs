@@ -1,6 +1,6 @@
 //! Multi-tenant resident Blender worker supervisor and Unix-socket JSON-RPC daemon.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
@@ -18,12 +18,14 @@ use albedo_proto::{
     METHOD_BRANCH_BISECT, METHOD_BRANCH_CHECKOUT, METHOD_BRANCH_DIFF, METHOD_BRANCH_SNAPSHOT,
     METHOD_EXPORT, METHOD_GC, METHOD_HEALTH, METHOD_LEASE_ACQUIRE, METHOD_LEASE_LIST,
     METHOD_LEASE_RELEASE, METHOD_MEMORY_EVICT, METHOD_PING, METHOD_RENDER, METHOD_RENDER_LOOKDEV,
-    METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR,
-    METHOD_SCENE_COMPRESS, METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_MEMORY_AUDIT,
-    METHOD_SCENE_SKELETON, METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_RENDER_RELIGHT_BATCH, METHOD_RENDER_RESIDUAL_EDIT, METHOD_RENDER_ROI,
+    METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SCENE_APPLY_IR, METHOD_SCENE_COMPRESS,
+    METHOD_SCENE_IMPACT, METHOD_SCENE_INSPECT, METHOD_SCENE_MEMORY_AUDIT, METHOD_SCENE_SKELETON,
+    METHOD_SESSION_CLOSE, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
     METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, METHOD_STORE_COMMITS, METHOD_STORE_DIFF,
-    METHOD_STORE_GC, METHOD_VERIFY, ProtoError, RpcError, RpcId, RpcRequest, RpcResponse,
-    RpcTimingTelemetry, UnixRpcClient, read_ndjson, write_ndjson,
+    METHOD_STORE_GC, METHOD_VERIFY, MemoryStatus, ProtoError, RpcError, RpcId, RpcRequest,
+    RpcResponse, RpcTimingTelemetry, SessionStats, UnixRpcClient, WorkerPoolSummary, read_ndjson,
+    write_ndjson,
 };
 use albedo_store::{AlbedoStore, BlobHash};
 use serde_json::{Value, json};
@@ -53,6 +55,24 @@ const MAX_READ_CACHE_ENTRIES: usize = 256;
 const MAX_SEQUENCE_FRAMES: u64 = 10_000;
 /// Host RAM threshold (`<= 12 GiB`) for auto-enabling `CYCLES_ALBEDO_HALF_FLOAT_TEXTURES=1`.
 const HALF_FLOAT_TEX_RAM_THRESHOLD_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+/// Default bounded worker pool size (safe default for 8 GB Macs).
+pub const DEFAULT_MAX_WORKERS: usize = 2;
+/// Maximum configurable worker pool size.
+pub const MAX_WORKERS_LIMIT: usize = 8;
+/// Maximum time to wait for checkpoint export/snapshot RPCs when evicting an idle private worker.
+const EVICT_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default max worker count for a host RAM size.
+pub fn default_max_workers(_total_ram_bytes: u64) -> usize {
+    DEFAULT_MAX_WORKERS
+}
+
+fn next_worker_socket_path() -> PathBuf {
+    let seq = WORKER_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let pid = std::process::id();
+    PathBuf::from(format!("/tmp/albedo-worker-{uid}-{pid}-{seq}.sock"))
+}
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     GLOBAL_SHUTDOWN.store(true, Ordering::SeqCst);
@@ -106,6 +126,8 @@ pub struct DaemonConfig {
     pub memory_policy: MemoryPolicy,
     /// Optional RAM override used by tests to exercise watermarks deterministically.
     pub override_total_ram_bytes: Option<u64>,
+    /// Maximum resident worker processes allowed in the bounded pool (`1..=8`).
+    pub max_workers: usize,
     pub worker_ready_timeout: Duration,
     pub worker_request_timeout: Duration,
     pub respect_signals: bool,
@@ -117,11 +139,7 @@ impl DaemonConfig {
         if let Some(path) = &self.worker_socket {
             return path.clone();
         }
-        let seq = WORKER_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: `geteuid` has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let pid = std::process::id();
-        PathBuf::from(format!("/tmp/albedo-worker-{uid}-{pid}-{seq}.sock"))
+        next_worker_socket_path()
     }
 }
 
@@ -131,9 +149,8 @@ pub struct DaemonHandle {
     worker_socket: PathBuf,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<SharedState>,
-    scheduler: Arc<FairScheduler>,
+    pool: Arc<WorkerPool>,
     accept_thread: Option<JoinHandle<()>>,
-    worker_thread: Option<JoinHandle<()>>,
 }
 
 impl DaemonHandle {
@@ -146,8 +163,12 @@ impl DaemonHandle {
     }
 
     pub fn worker_pid(&self) -> Option<u32> {
-        let pid = self.shared.worker_pid.load(Ordering::Acquire);
-        if pid == 0 { None } else { Some(pid) }
+        self.pool.primary_worker_pid()
+    }
+
+    /// Return all active worker PIDs currently supervised by the pool.
+    pub fn worker_pids(&self) -> Vec<u32> {
+        self.pool.worker_pids()
     }
 
     /// Block until a shutdown signal (`SIGINT`/`SIGTERM`) or programmatic stop is triggered.
@@ -160,7 +181,7 @@ impl DaemonHandle {
         self.shutdown();
     }
 
-    /// Gracefully stop the accept loop, reap the resident worker, and remove socket files.
+    /// Gracefully stop the accept loop, reap all resident workers, and remove socket files.
     pub fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
 
@@ -176,11 +197,8 @@ impl DaemonHandle {
             thread::sleep(Duration::from_millis(15));
         }
 
-        // Close the fair scheduler so the worker dispatcher exits cleanly and reaps the worker.
-        self.scheduler.close();
-        if let Some(handle) = self.worker_thread.take() {
-            let _ = handle.join();
-        }
+        // Shut down all active workers in the bounded pool.
+        self.pool.shutdown();
 
         let _ = fs::remove_file(&self.client_socket);
         let _ = fs::remove_file(&self.worker_socket);
@@ -190,6 +208,24 @@ impl DaemonHandle {
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct SessionMetricsInternal {
+    requests: u64,
+    total_exec_ms: f64,
+    max_wait_ms: f64,
+    edit_latency: LatencyTracker,
+}
+
+impl Default for SessionMetricsInternal {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            total_exec_ms: 0.0,
+            max_wait_ms: 0.0,
+            edit_latency: LatencyTracker::default(),
+        }
     }
 }
 
@@ -213,12 +249,18 @@ struct SharedState {
     queue_wait_latency: Mutex<LatencyTracker>,
     exec_latency: Mutex<LatencyTracker>,
     last_timing: Mutex<RpcTimingTelemetry>,
+    session_metrics: Mutex<BTreeMap<String, SessionMetricsInternal>>,
     read_cache: Arc<ReadOnlyCache>,
 }
 
 impl SharedState {
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
     fn record_timing(
         &self,
+        session: &str,
         method: &str,
         enqueued_at: Instant,
         dequeued_at: Instant,
@@ -258,8 +300,86 @@ impl SharedState {
         {
             *last = timing.clone();
         }
+
+        if session != CONTROL_SESSION_KEY
+            && !is_status_method
+            && let Ok(mut map) = self.session_metrics.lock()
+        {
+            let entry = map.entry(session.to_owned()).or_default();
+            entry.requests = entry.requests.saturating_add(1);
+            entry.total_exec_ms += exec_ms;
+            if queue_wait_ms > entry.max_wait_ms {
+                entry.max_wait_ms = queue_wait_ms;
+            }
+            if is_interactive_edit_method(method) {
+                entry.edit_latency.record_ms(total_ms);
+            }
+        }
         timing
     }
+
+    fn snapshot_session_stats(&self) -> (BTreeMap<String, SessionStats>, f64) {
+        let Ok(map) = self.session_metrics.lock() else {
+            return (BTreeMap::new(), 1.0);
+        };
+        let mut min_avg = f64::INFINITY;
+        let mut max_avg = 0.0_f64;
+        let mut positive_sessions = 0usize;
+
+        for m in map.values() {
+            if m.requests > 0 {
+                let avg = m.total_exec_ms / (m.requests as f64);
+                if avg > 0.0 {
+                    positive_sessions += 1;
+                    if avg < min_avg {
+                        min_avg = avg;
+                    }
+                    if avg > max_avg {
+                        max_avg = avg;
+                    }
+                }
+            }
+        }
+
+        let global_fairness = if positive_sessions >= 2 && min_avg > 0.0 && min_avg.is_finite() {
+            max_avg / min_avg
+        } else {
+            1.0
+        };
+
+        let mut out = BTreeMap::new();
+        for (sess, m) in map.iter() {
+            let avg_exec_ms = if m.requests > 0 {
+                m.total_exec_ms / (m.requests as f64)
+            } else {
+                0.0
+            };
+            let fairness_ratio = if avg_exec_ms > 0.0 && min_avg > 0.0 && min_avg.is_finite() {
+                avg_exec_ms / min_avg
+            } else {
+                1.0
+            };
+            out.insert(
+                sess.clone(),
+                SessionStats {
+                    requests: m.requests,
+                    total_exec_ms: m.total_exec_ms,
+                    avg_exec_ms,
+                    edit_p95_ms: m.edit_latency.snapshot().p95_ms,
+                    max_wait_ms: m.max_wait_ms,
+                    fairness_ratio,
+                },
+            );
+        }
+        (out, global_fairness)
+    }
+}
+
+fn is_interactive_edit_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_SCENE_APPLY_IR | METHOD_SCENE_SKELETON | METHOD_SCENE_INSPECT | METHOD_VERIFY
+    )
 }
 
 /// Scheduling priority class assigned to each incoming RPC.
@@ -310,6 +430,8 @@ fn classify_priority(method: &str) -> PriorityClass {
         METHOD_RENDER
         | METHOD_RENDER_TURBO
         | METHOD_RENDER_SEQUENCE
+        | METHOD_RENDER_RELIGHT_BATCH
+        | METHOD_RENDER_RESIDUAL_EDIT
         | METHOD_SOLVE_LIGHTING
         | METHOD_SOLVE_DIFFERENTIABLE
         | METHOD_AGENT_OPTIMIZE_UNTIL => PriorityClass::Heavy,
@@ -344,19 +466,110 @@ fn is_read_cacheable_method(method: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MutationScope {
-    Session(String),
+    Session(usize, String),
+    Worker(usize),
     AllSessions,
 }
 
-fn has_blend_path_param(params: &Value) -> bool {
+fn extract_blend_path_param(params: &Value) -> Option<String> {
     ["blend_path", "blend", "file", "path", "filepath"]
         .iter()
-        .any(|key| {
+        .find_map(|key| {
             params
                 .get(*key)
                 .and_then(Value::as_str)
-                .is_some_and(|p| !p.trim().is_empty())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    fs::canonicalize(p)
+                        .map(|c| c.display().to_string())
+                        .unwrap_or_else(|_| p.to_owned())
+                })
         })
+}
+
+fn has_blend_path_param(params: &Value) -> bool {
+    extract_blend_path_param(params).is_some()
+}
+
+fn extract_project_id(params: &Value) -> Option<String> {
+    params
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_isolation(params: &Value) -> Option<&'static str> {
+    params
+        .get("isolation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|s| {
+            if s.eq_ignore_ascii_case("private") {
+                Some("private")
+            } else if s.eq_ignore_ascii_case("shared") {
+                Some("shared")
+            } else {
+                None
+            }
+        })
+}
+
+fn compute_open_project_key(session: &str, params: &Value) -> Option<String> {
+    let isolation = extract_isolation(params);
+    let project_id = extract_project_id(params);
+    let blend_path = extract_blend_path_param(params);
+
+    if isolation == Some("shared") && project_id.is_none() {
+        return None;
+    }
+    let explicit_private = isolation == Some("private");
+    if explicit_private {
+        if let Some(pid) = project_id {
+            Some(format!("project:{pid}"))
+        } else {
+            Some(format!("session:{session}"))
+        }
+    } else if let Some(pid) = project_id {
+        Some(format!("project:{pid}"))
+    } else {
+        blend_path.map(|bp| format!("blend:{bp}"))
+    }
+}
+
+fn sanitize_checkpoint_session(session: &str) -> String {
+    let mut out = String::with_capacity(session.len().min(64));
+    let mut modified = false;
+    for ch in session.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if out.len() < 64 {
+                out.push(ch);
+            } else {
+                modified = true;
+            }
+        } else {
+            if out.len() < 64 {
+                out.push('_');
+            }
+            modified = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("session");
+        modified = true;
+    }
+    if modified {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in session.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{out}_{:08x}", hash as u32)
+    } else {
+        out
+    }
 }
 
 fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope> {
@@ -384,16 +597,16 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
         | "test.echo" => None,
         METHOD_SESSION_OPEN | "scene.open" => {
             // Loading any `.blend` file can invoke `bpy.ops.wm.open_mainfile`, replacing ALL
-            // scenes in Blender even when `reset == false` (whenever the path differs from the
-            // currently loaded `.blend`).
+            // scenes in that Blender worker even when `reset == false` (whenever the path differs
+            // from the currently loaded `.blend`).
             if has_blend_path_param(params) {
                 Some(MutationScope::AllSessions)
             } else {
-                Some(MutationScope::Session(extract_session_id(params)))
+                Some(MutationScope::Session(0, extract_session_id(params)))
             }
         }
         // `scene.compress` mutates shared datablocks (images, meshes, orphan purge) across
-        // shallow-copied sessions in the resident Blender process.
+        // shallow-copied sessions in the same Blender worker process.
         METHOD_SCENE_COMPRESS => Some(MutationScope::AllSessions),
         METHOD_SESSION_CLOSE
         | METHOD_SCENE_APPLY_IR
@@ -402,7 +615,10 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
         | METHOD_SOLVE_LIGHTING
         | METHOD_SOLVE_CONSTRAINTS
         | METHOD_SOLVE_DIFFERENTIABLE
-        | METHOD_AGENT_OPTIMIZE_UNTIL => Some(MutationScope::Session(extract_session_id(params))),
+        | METHOD_AGENT_OPTIMIZE_UNTIL
+        | METHOD_RENDER_RESIDUAL_EDIT => {
+            Some(MutationScope::Session(0, extract_session_id(params)))
+        }
         METHOD_RENDER
         | METHOD_RENDER_ROI
         | METHOD_RENDER_TURBO
@@ -412,7 +628,7 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
                 || params.get("engine").is_some()
                 || params.get("mutate").and_then(Value::as_bool) == Some(true);
             if mutates {
-                Some(MutationScope::Session(extract_session_id(params)))
+                Some(MutationScope::Session(0, extract_session_id(params)))
             } else {
                 None
             }
@@ -422,15 +638,23 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
                 || params.get("engine").is_some()
                 || params.get("mutate").and_then(Value::as_bool) == Some(true);
             if mutates {
-                Some(MutationScope::Session(extract_session_id(params)))
+                Some(MutationScope::Session(0, extract_session_id(params)))
             } else {
                 None
             }
         }
         other if other.starts_with("solve.") || other.starts_with("solve_") => {
-            Some(MutationScope::Session(extract_session_id(params)))
+            Some(MutationScope::Session(0, extract_session_id(params)))
         }
-        _ => Some(MutationScope::Session(extract_session_id(params))),
+        _ => Some(MutationScope::Session(0, extract_session_id(params))),
+    }
+}
+
+fn scope_for_worker(scope: MutationScope, worker_id: usize) -> MutationScope {
+    match scope {
+        MutationScope::AllSessions => MutationScope::Worker(worker_id),
+        MutationScope::Session(_, sess) => MutationScope::Session(worker_id, sess),
+        MutationScope::Worker(_) => MutationScope::Worker(worker_id),
     }
 }
 
@@ -476,6 +700,7 @@ fn canonical_params_key(session_id: &str, method: &str, params: &Value) -> (u64,
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ReadCacheKey {
+    worker_id: usize,
     session_id: String,
     scene_revision: u64,
     method: String,
@@ -490,9 +715,11 @@ struct ReadCacheEntry {
 
 #[derive(Default)]
 struct ReadCacheState {
-    revisions: HashMap<String, u64>,
+    revisions: HashMap<(usize, String), u64>,
+    worker_revisions: HashMap<usize, u64>,
     global_revision: u64,
-    pending_by_session: HashMap<String, usize>,
+    pending_by_session: HashMap<(usize, String), usize>,
+    pending_by_worker: HashMap<usize, usize>,
     pending_global: usize,
     entries: HashMap<ReadCacheKey, ReadCacheEntry>,
     order: VecDeque<ReadCacheKey>,
@@ -510,36 +737,51 @@ impl ReadOnlyCache {
         }
     }
 
-    fn current_revision_locked(state: &ReadCacheState, session_id: &str) -> u64 {
-        state
+    fn current_revision_locked(state: &ReadCacheState, worker_id: usize, session_id: &str) -> u64 {
+        let sess_rev = state
             .revisions
-            .get(session_id)
+            .get(&(worker_id, session_id.to_owned()))
             .copied()
-            .unwrap_or(state.global_revision)
+            .unwrap_or(0);
+        let worker_rev = state.worker_revisions.get(&worker_id).copied().unwrap_or(0);
+        sess_rev.max(worker_rev).max(state.global_revision)
     }
 
-    fn current_revision(&self, session_id: &str) -> u64 {
+    fn current_revision(&self, worker_id: usize, session_id: &str) -> u64 {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::current_revision_locked(&guard, session_id)
+        Self::current_revision_locked(&guard, worker_id, session_id)
     }
 
-    /// Lookup a cached response only if no mutating RPC is queued/in-flight for `session_id`
+    /// Lookup a cached response only if no mutating RPC is queued/in-flight for `(worker_id, session_id)`
     /// and the entry matches the current `scene_revision`.
-    fn lookup_if_clean(&self, session_id: &str, method: &str, params: &Value) -> Option<Value> {
+    fn lookup_if_clean(
+        &self,
+        worker_id: usize,
+        session_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
         let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.pending_global > 0
             || guard
+                .pending_by_worker
+                .get(&worker_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            || guard
                 .pending_by_session
-                .get(session_id)
+                .get(&(worker_id, session_id.to_owned()))
                 .copied()
                 .unwrap_or(0)
                 > 0
         {
             return None;
         }
-        let rev = Self::current_revision_locked(&guard, session_id);
+        let rev = Self::current_revision_locked(&guard, worker_id, session_id);
         let key = ReadCacheKey {
+            worker_id,
             session_id: session_id.to_owned(),
             scene_revision: rev,
             method: method.to_owned(),
@@ -555,14 +797,16 @@ impl ReadOnlyCache {
     /// Lookup at current revision from the serialized dispatcher thread (already ordered after prior mutations).
     fn lookup_at_current_rev(
         &self,
+        worker_id: usize,
         session_id: &str,
         method: &str,
         params: &Value,
     ) -> Option<Value> {
         let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let rev = Self::current_revision_locked(&guard, session_id);
+        let rev = Self::current_revision_locked(&guard, worker_id, session_id);
         let key = ReadCacheKey {
+            worker_id,
             session_id: session_id.to_owned(),
             scene_revision: rev,
             method: method.to_owned(),
@@ -578,6 +822,7 @@ impl ReadOnlyCache {
     /// Insert a response only if `expected_revision` still matches the session's live revision.
     fn insert_if_revision_matches(
         &self,
+        worker_id: usize,
         session_id: &str,
         expected_revision: u64,
         method: &str,
@@ -586,11 +831,12 @@ impl ReadOnlyCache {
     ) {
         let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let current_rev = Self::current_revision_locked(&guard, session_id);
+        let current_rev = Self::current_revision_locked(&guard, worker_id, session_id);
         if current_rev != expected_revision {
             return;
         }
         let key = ReadCacheKey {
+            worker_id,
             session_id: session_id.to_owned(),
             scene_revision: expected_revision,
             method: method.to_owned(),
@@ -622,10 +868,18 @@ impl ReadOnlyCache {
                 guard.entries.clear();
                 guard.order.clear();
             }
-            MutationScope::Session(sess) => {
-                let count = guard.pending_by_session.entry(sess.clone()).or_insert(0);
+            MutationScope::Worker(wid) => {
+                let count = guard.pending_by_worker.entry(*wid).or_insert(0);
                 *count = count.saturating_add(1);
-                Self::evict_session_locked(&mut guard, sess);
+                Self::evict_worker_locked(&mut guard, *wid);
+            }
+            MutationScope::Session(wid, sess) => {
+                let count = guard
+                    .pending_by_session
+                    .entry((*wid, sess.clone()))
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+                Self::evict_session_locked(&mut guard, *wid, sess);
             }
         }
         MutationGuard {
@@ -634,17 +888,41 @@ impl ReadOnlyCache {
         }
     }
 
-    fn invalidate_session(&self, session_id: &str) {
+    fn invalidate_session(&self, worker_id: usize, session_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let next = Self::current_revision_locked(&guard, session_id).saturating_add(1);
-        guard.revisions.insert(session_id.to_owned(), next);
-        Self::evict_session_locked(&mut guard, session_id);
+        let next = Self::current_revision_locked(&guard, worker_id, session_id).saturating_add(1);
+        guard
+            .revisions
+            .insert((worker_id, session_id.to_owned()), next);
+        Self::evict_session_locked(&mut guard, worker_id, session_id);
     }
 
+    fn invalidate_worker(&self, worker_id: usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let next = guard
+            .worker_revisions
+            .get(&worker_id)
+            .copied()
+            .unwrap_or(0)
+            .max(guard.global_revision)
+            .saturating_add(1);
+        guard.worker_revisions.insert(worker_id, next);
+        for ((wid, _), rev) in guard.revisions.iter_mut() {
+            if *wid == worker_id {
+                *rev = (*rev).max(next);
+            }
+        }
+        Self::evict_worker_locked(&mut guard, worker_id);
+    }
+
+    #[allow(dead_code)]
     fn invalidate_all(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.global_revision = guard.global_revision.saturating_add(1);
         let new_global = guard.global_revision;
+        for rev in guard.worker_revisions.values_mut() {
+            *rev = (*rev).max(new_global).saturating_add(1);
+        }
         for rev in guard.revisions.values_mut() {
             *rev = (*rev).max(new_global).saturating_add(1);
         }
@@ -660,6 +938,9 @@ impl ReadOnlyCache {
                 if bump_revision {
                     guard.global_revision = guard.global_revision.saturating_add(1);
                     let new_global = guard.global_revision;
+                    for rev in guard.worker_revisions.values_mut() {
+                        *rev = (*rev).max(new_global).saturating_add(1);
+                    }
                     for rev in guard.revisions.values_mut() {
                         *rev = (*rev).max(new_global).saturating_add(1);
                     }
@@ -667,25 +948,59 @@ impl ReadOnlyCache {
                 guard.entries.clear();
                 guard.order.clear();
             }
-            MutationScope::Session(sess) => {
-                if let Some(count) = guard.pending_by_session.get_mut(&sess) {
+            MutationScope::Worker(wid) => {
+                if let Some(count) = guard.pending_by_worker.get_mut(&wid) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        guard.pending_by_session.remove(&sess);
+                        guard.pending_by_worker.remove(&wid);
                     }
                 }
                 if bump_revision {
-                    let next = Self::current_revision_locked(&guard, &sess).saturating_add(1);
-                    guard.revisions.insert(sess.clone(), next);
+                    let next = guard
+                        .worker_revisions
+                        .get(&wid)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(guard.global_revision)
+                        .saturating_add(1);
+                    guard.worker_revisions.insert(wid, next);
+                    for ((entry_wid, _), rev) in guard.revisions.iter_mut() {
+                        if *entry_wid == wid {
+                            *rev = (*rev).max(next);
+                        }
+                    }
                 }
-                Self::evict_session_locked(&mut guard, &sess);
+                Self::evict_worker_locked(&mut guard, wid);
+            }
+            MutationScope::Session(wid, sess) => {
+                let map_key = (wid, sess.clone());
+                if let Some(count) = guard.pending_by_session.get_mut(&map_key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.pending_by_session.remove(&map_key);
+                    }
+                }
+                if bump_revision {
+                    let next = Self::current_revision_locked(&guard, wid, &sess).saturating_add(1);
+                    guard.revisions.insert(map_key, next);
+                }
+                Self::evict_session_locked(&mut guard, wid, &sess);
             }
         }
     }
 
-    fn evict_session_locked(state: &mut ReadCacheState, session_id: &str) {
-        state.entries.retain(|k, _| k.session_id != session_id);
-        state.order.retain(|k| k.session_id != session_id);
+    fn evict_worker_locked(state: &mut ReadCacheState, worker_id: usize) {
+        state.entries.retain(|k, _| k.worker_id != worker_id);
+        state.order.retain(|k| k.worker_id != worker_id);
+    }
+
+    fn evict_session_locked(state: &mut ReadCacheState, worker_id: usize, session_id: &str) {
+        state
+            .entries
+            .retain(|k, _| !(k.worker_id == worker_id && k.session_id == session_id));
+        state
+            .order
+            .retain(|k| !(k.worker_id == worker_id && k.session_id == session_id));
     }
 }
 
@@ -712,6 +1027,85 @@ impl Drop for MutationGuard {
     }
 }
 
+/// Pool-wide tracker of memory bytes reserved for currently executing heavy jobs across
+/// all workers, preventing concurrent admission checks from oversubscribing unified RAM.
+struct MemoryReservationTracker {
+    in_flight_reserved_bytes: Mutex<u64>,
+}
+
+impl MemoryReservationTracker {
+    fn new() -> Self {
+        Self {
+            in_flight_reserved_bytes: Mutex::new(0),
+        }
+    }
+
+    fn current_reserved_bytes(&self) -> u64 {
+        *self
+            .in_flight_reserved_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Atomically evaluate admission against
+    /// `current_pool_footprint + in_flight_reserved_bytes + extra_bytes`.
+    ///
+    /// When admitted (`Allow`, or `AllowWithEvict` when `admit_on_soft` is `true`),
+    /// atomically adds `extra_bytes` to `in_flight_reserved_bytes` and returns an RAII
+    /// [`MemoryReservationGuard`] that releases the reservation on drop.
+    fn try_admit(
+        self: &Arc<Self>,
+        memory_guard: &MemoryGuard,
+        current_pool_footprint: u64,
+        extra_bytes: u64,
+        admit_on_soft: bool,
+    ) -> (AdmissionDecision, u64, Option<MemoryReservationGuard>) {
+        let mut reserved = self
+            .in_flight_reserved_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let reserved_before = *reserved;
+        let effective_current = current_pool_footprint.saturating_add(reserved_before);
+        let decision = memory_guard.check_admission(effective_current, extra_bytes);
+        let should_reserve = match decision {
+            AdmissionDecision::Allow => true,
+            AdmissionDecision::AllowWithEvict { .. } => admit_on_soft,
+            AdmissionDecision::Reject { .. } => false,
+        };
+        if should_reserve {
+            *reserved = reserved_before.saturating_add(extra_bytes);
+            let guard = MemoryReservationGuard {
+                tracker: Arc::clone(self),
+                bytes: extra_bytes,
+            };
+            (decision, reserved_before, Some(guard))
+        } else {
+            (decision, reserved_before, None)
+        }
+    }
+}
+
+/// RAII guard releasing an admitted job's `extra_bytes` from [`MemoryReservationTracker`]
+/// when the dispatched job finishes (whether ok, error, or panic).
+struct MemoryReservationGuard {
+    tracker: Arc<MemoryReservationTracker>,
+    bytes: u64,
+}
+
+impl Drop for MemoryReservationGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut reserved = self
+                .tracker
+                .in_flight_reserved_bytes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *reserved = reserved.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
 /// Continuation state for an interruptible `render.sequence` executing in frame-step chunks.
 struct SequenceContinuation {
     total_frames: u32,
@@ -723,6 +1117,7 @@ struct SequenceContinuation {
     started_at: Instant,
     initial_dequeued_at: Instant,
     cleanup_shm_on_drop: bool,
+    _memory_reservation: Option<MemoryReservationGuard>,
 }
 
 impl Drop for SequenceContinuation {
@@ -745,13 +1140,25 @@ struct DispatchJob {
     sched_enqueued_at: Instant,
     mutation_guard: Option<MutationGuard>,
     sequence_cont: Option<Box<SequenceContinuation>>,
+    /// Skip memory admission for internal arbiter maintenance RPCs (e.g. eviction checkpoint export).
+    bypass_memory_admission: bool,
+    /// Expected `session_gen` for an internal migration cleanup (`session.close` on an old worker
+    /// after transactional move). `None` for normal client/maintenance jobs.
+    retire_expected_gen: Option<u64>,
+    /// Optional channel notified when a transactional `session.open` migration enqueues a
+    /// `session.close` retirement job on the previous worker.
+    retire_wait_tx: Option<mpsc::SyncSender<mpsc::Receiver<RpcResponse>>>,
 }
 
 struct SchedulerState {
     queues: HashMap<String, VecDeque<DispatchJob>>,
     rr_order: VecDeque<String>,
     consecutive_high_priority: usize,
+    /// Remaining fast/control dispatches guaranteed after promoting a lower-priority job,
+    /// preventing aged heavy renders from starving multiple waiting interactive edits.
+    fast_burst_remaining: usize,
     queued_count: usize,
+    evicting: bool,
     closed: bool,
 }
 
@@ -770,12 +1177,19 @@ impl FairScheduler {
                 queues: HashMap::new(),
                 rr_order: VecDeque::new(),
                 consecutive_high_priority: 0,
+                fast_burst_remaining: 0,
                 queued_count: 0,
+                evicting: false,
                 closed: false,
             }),
             cv: Condvar::new(),
             shared,
         }
+    }
+
+    fn set_evicting(&self, evicting: bool) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.evicting = evicting;
     }
 
     fn queued_len(&self) -> usize {
@@ -793,16 +1207,29 @@ impl FairScheduler {
             .any(|(k, q)| k != session_key && !q.is_empty())
     }
 
-    /// Enqueue a new RPC job; returns `Err(job)` if the scheduler is closed.
+    /// Enqueue a new RPC job; returns `Err(job)` if the scheduler is closed or evicting.
     ///
     /// Automatically coalesces older queued (not-yet-started) `render.lookdev` preview requests
     /// from the same session when a newer `render.lookdev` arrives, immediately replying with a
     /// clean `superseded: true` status so no caller ever hangs.
     fn enqueue(&self, job: DispatchJob) -> Result<(), Box<DispatchJob>> {
+        self.enqueue_inner(job, false)
+    }
+
+    /// Enqueue an internal eviction checkpoint/snapshot RPC while the slot is in `SlotState::Evicting`.
+    fn enqueue_eviction(&self, job: DispatchJob) -> Result<(), Box<DispatchJob>> {
+        self.enqueue_inner(job, true)
+    }
+
+    fn enqueue_inner(
+        &self,
+        job: DispatchJob,
+        allow_while_evicting: bool,
+    ) -> Result<(), Box<DispatchJob>> {
         let mut superseded_jobs: Vec<DispatchJob> = Vec::new();
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.closed {
+            if guard.closed || (guard.evicting && !allow_while_evicting) {
                 return Err(Box::new(job));
             }
 
@@ -863,12 +1290,16 @@ impl FairScheduler {
             self.shared
                 .coalesced_requests
                 .fetch_add(1, Ordering::AcqRel);
-            let timing =
-                self.shared
-                    .record_timing(&old_job.request.method, old_job.enqueued_at, now, now);
+            let session = extract_session_id(&old_job.request.params);
+            let timing = self.shared.record_timing(
+                &session,
+                &old_job.request.method,
+                old_job.enqueued_at,
+                now,
+                now,
+            );
             if let Some(reply_tx) = old_job.reply_tx {
                 let id = old_job.request.id.clone().unwrap_or(RpcId::Null);
-                let session = extract_session_id(&old_job.request.params);
                 let output_path = old_job
                     .request
                     .params
@@ -916,8 +1347,28 @@ impl FairScheduler {
         Ok(())
     }
 
+    /// Pop the next fair job for a worker dispatcher, atomically incrementing `in_flight`
+    /// (for non-continuation jobs) before releasing the scheduler lock so eviction idleness
+    /// checks (`queued_len() == 0 && in_flight == 0`) can never observe a transient zero gap.
+    fn dequeue_for_worker(&self, in_flight: &AtomicUsize) -> Option<DispatchJob> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(job) = Self::pop_next_locked(&mut guard, Instant::now()) {
+                if job.sequence_cont.is_none() {
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                }
+                return Some(job);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
     /// Pop the next fair job according to priority class, per-session round-robin, and
     /// anti-starvation aging/quantum. Blocks until work arrives or the scheduler closes.
+    #[cfg(test)]
     fn dequeue(&self) -> Option<DispatchJob> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
@@ -969,11 +1420,15 @@ impl FairScheduler {
         }
 
         let has_lower_waiting = min_prio < max_prio;
-        let chosen_idx = if has_lower_waiting
+        let drain_fast_burst = state.fast_burst_remaining > 0 && min_prio <= PriorityClass::Fast;
+        let chosen_idx = if !drain_fast_burst
+            && has_lower_waiting
             && state.consecutive_high_priority >= MAX_CONSECUTIVE_HIGHER_PRIORITY
         {
-            // Starvation-prevention quantum: promote the first waiting lower-priority session.
+            // Starvation-prevention quantum: promote the first waiting lower-priority session,
+            // then guarantee a full fast-edit burst before another lower-priority promotion.
             state.consecutive_high_priority = 0;
+            state.fast_burst_remaining = MAX_CONSECUTIVE_HIGHER_PRIORITY;
             state
                 .rr_order
                 .iter()
@@ -985,16 +1440,34 @@ impl FairScheduler {
                         .is_some_and(|j| j.priority > min_prio)
                 })
                 .unwrap_or(0)
-        } else if let Some((aged_idx, _)) = oldest_aged {
-            // Aging promotion: serve the longest-waiting aged session.
+        } else if !drain_fast_burst && let Some((aged_idx, _)) = oldest_aged {
+            // Aging promotion: serve the longest-waiting aged session, then guarantee a fast-edit
+            // burst so multiple waiting interactive edits never sit behind back-to-back aged renders.
+            let aged_prio = state
+                .rr_order
+                .get(aged_idx)
+                .and_then(|s| state.queues.get(s))
+                .and_then(VecDeque::front)
+                .map(|j| j.priority)
+                .unwrap_or(min_prio);
             state.consecutive_high_priority = 0;
+            if aged_prio > min_prio {
+                state.fast_burst_remaining = MAX_CONSECUTIVE_HIGHER_PRIORITY;
+            } else {
+                state.fast_burst_remaining = 0;
+            }
             aged_idx
         } else {
-            // Priority boost + per-session round-robin within the highest active priority tier.
+            // Strict priority lane promotion + per-session round-robin within the highest active
+            // priority tier so interactive edits stay responsive under heavy multi-client load.
             if has_lower_waiting {
                 state.consecutive_high_priority = state.consecutive_high_priority.saturating_add(1);
+                if drain_fast_burst {
+                    state.fast_burst_remaining = state.fast_burst_remaining.saturating_sub(1);
+                }
             } else {
                 state.consecutive_high_priority = 0;
+                state.fast_burst_remaining = 0;
             }
             state
                 .rr_order
@@ -1051,471 +1524,1744 @@ impl FairScheduler {
     }
 }
 
-/// Multi-tenant Albedo control-plane daemon.
-pub struct ArbiterDaemon;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Starting,
+    Active,
+    Evicting,
+}
 
-impl ArbiterDaemon {
-    /// Start the daemon: open `AlbedoStore`, spawn and verify the resident worker,
-    /// bind the public Unix socket, and launch the fair per-session dispatcher + accept loop.
-    pub fn start(config: DaemonConfig) -> Result<DaemonHandle, ArbiterError> {
-        let memory_guard = match config.override_total_ram_bytes {
-            Some(total_ram) => MemoryGuard::with_total_ram_bytes(config.memory_policy, total_ram)?,
-            None => MemoryGuard::new(config.memory_policy)?,
-        };
+struct WorkerSlot {
+    id: usize,
+    is_shared: bool,
+    project_key: Option<String>,
+    blend_path: Option<String>,
+    sessions: BTreeSet<String>,
+    state: SlotState,
+    worker_pid: Arc<AtomicU32>,
+    in_flight: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+    scheduler: Arc<FairScheduler>,
+    socket_path: PathBuf,
+    thread: Option<JoinHandle<()>>,
+}
 
-        let store = AlbedoStore::open(&config.store_dir)?;
-        let worker_socket = config.resolved_worker_socket();
+#[derive(Debug, Clone)]
+struct SuspendedSession {
+    session: String,
+    project_key: Option<String>,
+    isolation: Option<String>,
+    blend_path: Option<String>,
+    checkpoint_blend_path: String,
+    #[allow(dead_code)]
+    store_root_hash: Option<String>,
+    #[allow(dead_code)]
+    worker_commit_id: Option<String>,
+}
 
-        if let Some(parent) = config.client_socket.parent() {
-            fs::create_dir_all(parent)?;
+struct PoolInner {
+    slots: BTreeMap<usize, WorkerSlot>,
+    session_to_worker: HashMap<String, usize>,
+    session_gen: HashMap<String, u64>,
+    suspended_sessions: HashMap<String, SuspendedSession>,
+    restoring_sessions: HashSet<String>,
+    next_slot_id: usize,
+    shutting_down: bool,
+}
+
+struct RouteTarget {
+    worker_id: usize,
+    claimed_shared_key: Option<String>,
+    strip_blend_path: bool,
+}
+
+enum SlotEnqueueError {
+    RetryRoute,
+    Closed,
+}
+
+fn await_session_retire(close_rx: mpsc::Receiver<RpcResponse>, session: &str) {
+    match close_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(resp) if resp.is_ok() => {}
+        Ok(resp) => {
+            let msg = resp
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "unknown error".to_owned());
+            eprintln!(
+                "[albedo-arbiter] warning: internal retirement session.close for '{session}' returned error: {msg}"
+            );
         }
-        if let Some(parent) = worker_socket.parent() {
-            fs::create_dir_all(parent)?;
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "[albedo-arbiter] warning: timed out waiting for internal retirement session.close for '{session}'"
+            );
         }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!(
+                "[albedo-arbiter] warning: internal retirement session.close channel disconnected for '{session}'"
+            );
+        }
+    }
+}
 
-        // Remove stale client socket file before binding.
-        if config.client_socket.exists() {
-            // Check whether an active daemon is already listening on this socket.
-            if UnixStream::connect(&config.client_socket).is_ok() {
-                return Err(ArbiterError::Io(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    format!(
-                        "another Albedo daemon is already listening on {}",
-                        config.client_socket.display()
-                    ),
-                )));
+struct WorkerPoolConfig {
+    worker_command: WorkerCommand,
+    primary_worker_socket: PathBuf,
+    store_dir: PathBuf,
+    max_workers: usize,
+    ready_timeout: Duration,
+    request_timeout: Duration,
+    verbose: bool,
+}
+
+/// RAII guard that removes a reserved `SlotState::Starting` slot on spawn/handshake failure
+/// or panic and wakes any threads waiting for capacity or for the same `project_key`.
+struct SlotReservationGuard<'a> {
+    pool: &'a WorkerPool,
+    slot_id: Option<usize>,
+}
+
+impl SlotReservationGuard<'_> {
+    fn disarm(&mut self) {
+        self.slot_id = None;
+    }
+}
+
+impl Drop for SlotReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot_id) = self.slot_id.take() {
+            let removed = {
+                let mut inner = self.pool.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let slot = inner.slots.remove(&slot_id);
+                self.pool.cv.notify_all();
+                slot
+            };
+            if let Some(slot) = removed {
+                slot.scheduler.close();
+                let _ = fs::remove_file(&slot.socket_path);
             }
-            let _ = fs::remove_file(&config.client_socket);
         }
+    }
+}
 
-        let shared = Arc::new(SharedState {
-            daemon_pid: std::process::id(),
-            worker_pid: AtomicU32::new(0),
-            worker_restarts: AtomicU64::new(0),
-            total_requests: AtomicU64::new(0),
-            active_requests: AtomicUsize::new(0),
-            active_connections: AtomicUsize::new(0),
-            rejected_memory_requests: AtomicU64::new(0),
-            evictions_triggered: AtomicU64::new(0),
-            read_cache_hits: AtomicU64::new(0),
-            scheduler_fair_enqueued: AtomicU64::new(0),
-            coalesced_requests: AtomicU64::new(0),
-            interrupted_sequences: AtomicU64::new(0),
-            started_at: Instant::now(),
-            socket_path: config.client_socket.display().to_string(),
-            respect_signals: config.respect_signals,
-            latency: Mutex::new(LatencyTracker::default()),
-            queue_wait_latency: Mutex::new(LatencyTracker::default()),
-            exec_latency: Mutex::new(LatencyTracker::default()),
-            last_timing: Mutex::new(RpcTimingTelemetry::default()),
-            read_cache: Arc::new(ReadOnlyCache::new()),
+/// RAII guard clearing `restoring_sessions` and waking sibling waiters when a suspended
+/// session restore completes, fails, or unwinds.
+struct RestoreSessionGuard<'a> {
+    pool: &'a WorkerPool,
+    session: String,
+}
+
+impl Drop for RestoreSessionGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.pool.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.restoring_sessions.remove(&self.session);
+        self.pool.cv.notify_all();
+    }
+}
+
+/// Bounded multi-worker supervisor pool (Design A + B Hybrid).
+///
+/// Worker `0` is always the shared warm worker. When `max_workers > 1`, sessions with
+/// `isolation: "private"`, distinct `project_id`, or independent `.blend` files are routed onto
+/// private worker processes up to `max_workers`, while sessions sharing the same `project_id`
+/// share a warm worker. Under memory pressure (`55%` soft watermark), the coldest idle private
+/// worker exports each resident session to a durable checkpoint `.blend` (aborting eviction if
+/// any export fails) before terminating.
+struct WorkerPool {
+    config: WorkerPoolConfig,
+    memory_guard: MemoryGuard,
+    memory_reservations: Arc<MemoryReservationTracker>,
+    store: Arc<Mutex<AlbedoStore>>,
+    leases: LeaseManager,
+    session_heads: Arc<Mutex<HashMap<String, BlobHash>>>,
+    worker_commit_to_store: Arc<Mutex<HashMap<String, BlobHash>>>,
+    shared: Arc<SharedState>,
+    inner: Mutex<PoolInner>,
+    cv: Condvar,
+}
+
+impl WorkerPool {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        config: WorkerPoolConfig,
+        memory_guard: MemoryGuard,
+        store: Arc<Mutex<AlbedoStore>>,
+        leases: LeaseManager,
+        session_heads: Arc<Mutex<HashMap<String, BlobHash>>>,
+        worker_commit_to_store: Arc<Mutex<HashMap<String, BlobHash>>>,
+        shared: Arc<SharedState>,
+    ) -> Result<Arc<Self>, ArbiterError> {
+        let pool = Arc::new(Self {
+            config,
+            memory_guard,
+            memory_reservations: Arc::new(MemoryReservationTracker::new()),
+            store,
+            leases,
+            session_heads,
+            worker_commit_to_store,
+            shared,
+            inner: Mutex::new(PoolInner {
+                slots: BTreeMap::new(),
+                session_to_worker: HashMap::new(),
+                session_gen: HashMap::new(),
+                suspended_sessions: HashMap::new(),
+                restoring_sessions: HashSet::new(),
+                next_slot_id: 1,
+                shutting_down: false,
+            }),
+            cv: Condvar::new(),
         });
 
-        let mut supervisor = WorkerSupervisor::new(
-            config.worker_command.clone(),
-            worker_socket.clone(),
-            config.worker_ready_timeout,
-            config.worker_request_timeout,
-            config.verbose,
-            memory_guard.system_total_ram_bytes(),
-            Arc::clone(&shared),
-        );
+        let primary_socket = pool.config.primary_worker_socket.clone();
+        let worker_pid = Arc::new(AtomicU32::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let last_used_ms = Arc::new(AtomicU64::new(pool.shared.elapsed_ms()));
+        let scheduler = Arc::new(FairScheduler::new(Arc::clone(&pool.shared)));
+        {
+            let mut inner = pool.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.slots.insert(
+                0,
+                WorkerSlot {
+                    id: 0,
+                    is_shared: true,
+                    project_key: None,
+                    blend_path: None,
+                    sessions: BTreeSet::new(),
+                    state: SlotState::Starting,
+                    worker_pid: Arc::clone(&worker_pid),
+                    in_flight: Arc::clone(&in_flight),
+                    last_used_ms: Arc::clone(&last_used_ms),
+                    scheduler: Arc::clone(&scheduler),
+                    socket_path: primary_socket.clone(),
+                    thread: None,
+                },
+            );
+        }
+        {
+            let mut reservation = SlotReservationGuard {
+                pool: &pool,
+                slot_id: Some(0),
+            };
+            pool.finish_spawn_reserved_slot(
+                0,
+                primary_socket,
+                worker_pid,
+                in_flight,
+                last_used_ms,
+                scheduler,
+            )?;
+            reservation.disarm();
+        }
+        Ok(pool)
+    }
 
-        // Ensure the resident worker boots cleanly and passes `ping` before accepting clients.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_spawn_reserved_slot(
+        self: &Arc<Self>,
+        slot_id: usize,
+        socket_path: PathBuf,
+        worker_pid: Arc<AtomicU32>,
+        in_flight: Arc<AtomicUsize>,
+        last_used_ms: Arc<AtomicU64>,
+        scheduler: Arc<FairScheduler>,
+    ) -> Result<(), ArbiterError> {
+        let mut supervisor = WorkerSupervisor::new(
+            slot_id,
+            self.config.worker_command.clone(),
+            socket_path.clone(),
+            self.config.ready_timeout,
+            self.config.request_timeout,
+            self.config.verbose,
+            self.memory_guard.system_total_ram_bytes(),
+            Arc::clone(&self.shared),
+            Arc::clone(&worker_pid),
+        );
         supervisor.start_initial()?;
 
-        let listener = UnixListener::bind(&config.client_socket)?;
-        listener.set_nonblocking(true)?;
+        let initial_sessions: BTreeSet<String> =
+            supervisor.initial_sessions.iter().cloned().collect();
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let scheduler = Arc::new(FairScheduler::new(Arc::clone(&shared)));
+        let disp_scheduler = Arc::clone(&scheduler);
+        let disp_shared = Arc::clone(&self.shared);
+        let disp_pool = Arc::clone(self);
+        let disp_store = Arc::clone(&self.store);
+        let disp_leases = self.leases.clone();
+        let disp_heads = Arc::clone(&self.session_heads);
+        let disp_commits = Arc::clone(&self.worker_commit_to_store);
+        let disp_memory = self.memory_guard.clone();
+        let disp_in_flight = Arc::clone(&in_flight);
+        let disp_last_used = Arc::clone(&last_used_ms);
 
-        let worker_shared = Arc::clone(&shared);
-        let worker_scheduler = Arc::clone(&scheduler);
-        let worker_thread = thread::Builder::new()
-            .name("albedo-worker-fair".into())
+        let thread = thread::Builder::new()
+            .name(format!("albedo-worker-{slot_id}"))
             .spawn(move || {
                 let mut dispatcher = WorkerDispatcher::new(
+                    slot_id,
                     supervisor,
-                    memory_guard,
-                    store,
-                    worker_shared,
-                    worker_scheduler,
+                    disp_memory,
+                    disp_store,
+                    disp_leases,
+                    disp_heads,
+                    disp_commits,
+                    disp_shared,
+                    disp_scheduler,
+                    disp_pool,
+                    disp_in_flight,
+                    disp_last_used,
                 );
                 dispatcher.run();
                 dispatcher.shutdown();
             })?;
 
-        let accept_stop = Arc::clone(&stop_flag);
-        let accept_shared = Arc::clone(&shared);
-        let accept_scheduler = Arc::clone(&scheduler);
-        let accept_thread =
-            thread::Builder::new()
-                .name("albedo-accept".into())
-                .spawn(move || {
-                    run_accept_loop(listener, accept_scheduler, accept_stop, accept_shared);
-                })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.shutting_down || !inner.slots.contains_key(&slot_id) {
+            drop(inner);
+            scheduler.close();
+            let _ = thread.join();
+            let _ = fs::remove_file(&socket_path);
+            return Err(ArbiterError::WorkerStartup(
+                "daemon shutting down during worker startup".into(),
+            ));
+        }
 
-        Ok(DaemonHandle {
-            client_socket: config.client_socket,
-            worker_socket,
-            stop_flag,
-            shared,
-            scheduler,
-            accept_thread: Some(accept_thread),
-            worker_thread: Some(worker_thread),
-        })
+        for sess in &initial_sessions {
+            // Do not hijack a session already owned by another active slot.
+            inner
+                .session_to_worker
+                .entry(sess.clone())
+                .or_insert(slot_id);
+        }
+        let owned_initial: BTreeSet<String> = initial_sessions
+            .into_iter()
+            .filter(|s| inner.session_to_worker.get(s).copied() == Some(slot_id))
+            .collect();
+        if let Some(slot) = inner.slots.get_mut(&slot_id) {
+            slot.sessions = owned_initial;
+            slot.state = SlotState::Active;
+            slot.thread = Some(thread);
+        }
+        self.cv.notify_all();
+        Ok(())
     }
-}
 
-fn run_accept_loop(
-    listener: UnixListener,
-    scheduler: Arc<FairScheduler>,
-    stop_flag: Arc<AtomicBool>,
-    shared: Arc<SharedState>,
-) {
-    let fd = listener.as_raw_fd();
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    fn max_workers(&self) -> usize {
+        self.config.max_workers
+    }
 
-    while !stop_flag.load(Ordering::Acquire)
-        && !(shared.respect_signals && global_shutdown_requested())
-    {
-        pollfd.revents = 0;
-        // SAFETY: `pollfd` points to one valid `libc::pollfd` entry.
-        let ready = unsafe { libc::poll(&raw mut pollfd, 1, 50) };
-        if ready <= 0 {
-            continue;
+    fn primary_worker_pid(&self) -> Option<u32> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = inner.slots.get(&0) {
+            let pid = slot.worker_pid.load(Ordering::Acquire);
+            if pid != 0 {
+                return Some(pid);
+            }
         }
-        if (pollfd.revents & libc::POLLIN) == 0 {
-            continue;
+        for slot in inner.slots.values() {
+            let pid = slot.worker_pid.load(Ordering::Acquire);
+            if pid != 0 {
+                return Some(pid);
+            }
         }
+        None
+    }
 
-        loop {
-            match listener.accept() {
-                Ok((stream, _addr)) => {
-                    let sched = Arc::clone(&scheduler);
-                    let conn_stop = Arc::clone(&stop_flag);
-                    let conn_shared = Arc::clone(&shared);
-                    conn_shared
-                        .active_connections
-                        .fetch_add(1, Ordering::AcqRel);
-                    let _ = thread::Builder::new()
-                        .name("albedo-client".into())
-                        .spawn(move || {
-                            handle_client_connection(
-                                stream,
-                                sched,
-                                conn_stop,
-                                Arc::clone(&conn_shared),
-                            );
-                            conn_shared
-                                .active_connections
-                                .fetch_sub(1, Ordering::AcqRel);
-                        });
+    fn worker_pids(&self) -> Vec<u32> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .slots
+            .values()
+            .filter_map(|s| {
+                let pid = s.worker_pid.load(Ordering::Acquire);
+                if pid > 0 { Some(pid) } else { None }
+            })
+            .collect()
+    }
+
+    fn pool_summary(&self) -> (MemoryStatus, WorkerPoolSummary) {
+        let (active_workers, worker_pids) = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let pids: Vec<u32> = inner
+                .slots
+                .values()
+                .filter_map(|s| {
+                    let pid = s.worker_pid.load(Ordering::Acquire);
+                    if pid > 0 { Some(pid) } else { None }
+                })
+                .collect();
+            (inner.slots.len(), pids)
+        };
+        let memory = self
+            .memory_guard
+            .sample_pool(self.shared.daemon_pid, &worker_pids);
+        let summary = WorkerPoolSummary {
+            active_workers,
+            max_workers: self.config.max_workers,
+            total_workers_phys_footprint_bytes: memory.worker_phys_footprint_bytes,
+        };
+        (memory, summary)
+    }
+
+    fn all_sessions(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut set = BTreeSet::new();
+        for slot in inner.slots.values() {
+            for s in &slot.sessions {
+                set.insert(s.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn worker_session_count(&self, worker_id: usize) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .slots
+            .get(&worker_id)
+            .map(|s| s.sessions.len())
+            .unwrap_or(0)
+    }
+
+    fn total_queued(&self) -> usize {
+        let scheds: Vec<Arc<FairScheduler>> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .slots
+                .values()
+                .map(|s| Arc::clone(&s.scheduler))
+                .collect()
+        };
+        scheds.iter().map(|s| s.queued_len()).sum()
+    }
+
+    fn slot_scheduler(&self, worker_id: usize) -> Option<Arc<FairScheduler>> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .slots
+            .get(&worker_id)
+            .filter(|s| s.state == SlotState::Active)
+            .map(|s| Arc::clone(&s.scheduler))
+    }
+
+    /// Resolve which worker currently owns `session` (without spawning), defaulting to worker `0`.
+    fn lookup_worker_for_session(&self, session: &str) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.session_to_worker.get(session).copied().unwrap_or(0)
+    }
+
+    /// Return whether `session` is currently suspended or mid-restore (must bypass read cache).
+    fn is_session_suspended(&self, session: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.suspended_sessions.contains_key(session) || inner.restoring_sessions.contains(session)
+    }
+
+    /// Wait for any in-flight restore or eviction affecting `session`, then close it immediately
+    /// if it is currently suspended (evicted under memory pressure).
+    fn try_close_suspended_session(&self, session: &str) -> Result<bool, RpcError> {
+        let wait_deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if inner.shutting_down {
+                    return Err(RpcError::worker_unavailable("daemon shutting down"));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                let restoring = inner.restoring_sessions.contains(session);
+                let owner_transitioning = inner
+                    .session_to_worker
+                    .get(session)
+                    .and_then(|wid| inner.slots.get(wid))
+                    .is_some_and(|s| matches!(s.state, SlotState::Starting | SlotState::Evicting));
+                if restoring || owner_transitioning {
+                    let now = Instant::now();
+                    if now >= wait_deadline {
+                        return Err(RpcError::worker_unavailable(format!(
+                            "timed out waiting for session '{session}' to finish transitioning before close"
+                        )));
+                    }
+                    let wait_dur = (wait_deadline - now).min(Duration::from_millis(100));
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(inner, wait_dur)
+                        .unwrap_or_else(|p| p.into_inner());
+                    inner = guard;
+                    continue;
+                }
+                if let Some(susp) = inner.suspended_sessions.remove(session) {
+                    let gen_entry = inner.session_gen.entry(session.to_owned()).or_insert(0);
+                    *gen_entry = gen_entry.saturating_add(1);
+                    break Some(susp);
+                }
+                break None;
+            }
+        };
+        if let Some(susp) = removed {
+            if !susp.checkpoint_blend_path.is_empty() {
+                let _ = fs::remove_file(&susp.checkpoint_blend_path);
+            }
+            self.leases.clear_session(session);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Verify right before executing an internal retirement `session.close` on `worker_id`
+    /// that `session` is not currently owned by `worker_id` AND its generation still matches
+    /// `expected_gen`, preventing an A->B->A bounce from closing a newly reopened session on A.
+    fn should_execute_internal_retire(
+        &self,
+        worker_id: usize,
+        session: &str,
+        expected_gen: u64,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.session_to_worker.get(session).copied() == Some(worker_id) {
+            return false;
+        }
+        inner.session_gen.get(session).copied() == Some(expected_gen)
+    }
+
+    /// Atomically verify that `worker_id` is `SlotState::Active` and enqueue `job` while holding
+    /// `self.inner`, preventing any race with `evict_coldest_idle_private_worker`.
+    ///
+    /// If the target slot is currently `Evicting` or `Starting`, waits on `self.cv` until the
+    /// transition completes (or `deadline` expires) and returns `Err(SlotEnqueueError::RetryRoute)`
+    /// so the caller re-routes cleanly (e.g. through suspended-session wake-up).
+    fn try_enqueue_active(
+        &self,
+        worker_id: usize,
+        mut job: DispatchJob,
+        mutation_scope: Option<MutationScope>,
+        deadline: Instant,
+    ) -> Result<(), SlotEnqueueError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.shutting_down {
+            return Err(SlotEnqueueError::Closed);
+        }
+        match inner.slots.get(&worker_id).map(|s| s.state) {
+            Some(SlotState::Active) => {
+                let slot = inner.slots.get(&worker_id).expect("active slot exists");
+                slot.last_used_ms
+                    .store(self.shared.elapsed_ms(), Ordering::Release);
+                if let Some(scope) = mutation_scope {
+                    job.mutation_guard = Some(
+                        self.shared
+                            .read_cache
+                            .begin_mutation(scope_for_worker(scope, worker_id)),
+                    );
+                }
+                let res = slot.scheduler.enqueue(job);
+                drop(inner);
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(rejected_job) => {
+                        drop(rejected_job);
+                        Err(SlotEnqueueError::Closed)
+                    }
+                }
+            }
+            Some(SlotState::Evicting | SlotState::Starting) => {
+                while !inner.shutting_down
+                    && inner.slots.get(&worker_id).is_some_and(|s| {
+                        matches!(s.state, SlotState::Evicting | SlotState::Starting)
+                    })
+                {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait_dur = (deadline - now).min(Duration::from_millis(100));
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(inner, wait_dur)
+                        .unwrap_or_else(|p| p.into_inner());
+                    inner = guard;
+                }
+                if inner.shutting_down {
+                    Err(SlotEnqueueError::Closed)
+                } else {
+                    Err(SlotEnqueueError::RetryRoute)
+                }
+            }
+            None => Err(SlotEnqueueError::RetryRoute),
+        }
+    }
+
+    /// Atomically commit session ownership to `worker_id` AFTER `session.open` succeeds.
+    ///
+    /// Bumps the monotonic per-session generation counter in `session_gen`. If `session`
+    /// previously belonged to a different active worker `old_wid`, atomically enqueues an
+    /// internal retirement `session.close` job tagged with `expected_gen` on `old_wid` while
+    /// holding `self.inner` and returns its completion receiver.
+    fn commit_session_open(
+        &self,
+        worker_id: usize,
+        session: &str,
+        project_key: Option<String>,
+        blend_path: Option<String>,
+    ) -> Option<mpsc::Receiver<RpcResponse>> {
+        let mut prev_worker = None;
+        let mut retire_rx = None;
+        let mut retire_enqueue_failed_wid = None;
+        let removed_susp;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let gen_entry = inner.session_gen.entry(session.to_owned()).or_insert(0);
+            *gen_entry = gen_entry.saturating_add(1);
+            let new_gen = *gen_entry;
+
+            removed_susp = inner.suspended_sessions.remove(session);
+            if let Some(old_wid) = inner
+                .session_to_worker
+                .insert(session.to_owned(), worker_id)
+                && old_wid != worker_id
+            {
+                prev_worker = Some(old_wid);
+                if let Some(old_slot) = inner.slots.get_mut(&old_wid) {
+                    old_slot.sessions.remove(session);
+                    if old_slot.state == SlotState::Active {
+                        let (close_tx, close_rx) = mpsc::sync_channel(1);
+                        let now = Instant::now();
+                        let close_req =
+                            RpcRequest::new(0, METHOD_SESSION_CLOSE, json!({ "session": session }));
+                        let retire_guard = self
+                            .shared
+                            .read_cache
+                            .begin_mutation(MutationScope::Session(old_wid, session.to_owned()));
+                        match old_slot.scheduler.enqueue(DispatchJob {
+                            request: close_req,
+                            reply_tx: Some(close_tx),
+                            session_key: CONTROL_SESSION_KEY.to_owned(),
+                            priority: PriorityClass::Control,
+                            enqueued_at: now,
+                            sched_enqueued_at: now,
+                            mutation_guard: Some(retire_guard),
+                            sequence_cont: None,
+                            bypass_memory_admission: true,
+                            retire_expected_gen: Some(new_gen),
+                            retire_wait_tx: None,
+                        }) {
+                            Ok(()) => {
+                                retire_rx = Some(close_rx);
+                            }
+                            Err(_) => {
+                                retire_enqueue_failed_wid = Some(old_wid);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(slot) = inner.slots.get_mut(&worker_id) {
+                slot.sessions.insert(session.to_owned());
+                if project_key.is_some() && slot.project_key.is_none() {
+                    slot.project_key = project_key;
+                }
+                if blend_path.is_some() {
+                    slot.blend_path = blend_path;
+                }
+            }
+        }
+        if let Some(old_wid) = retire_enqueue_failed_wid {
+            eprintln!(
+                "[albedo-arbiter] warning: failed to enqueue internal retirement session.close for '{session}' on worker {old_wid} (scheduler closed or evicting)"
+            );
+        }
+        if let Some(susp) = removed_susp
+            && !susp.checkpoint_blend_path.is_empty()
+        {
+            let _ = fs::remove_file(&susp.checkpoint_blend_path);
+        }
+        if let Some(old_wid) = prev_worker {
+            self.shared.read_cache.invalidate_session(old_wid, session);
+            self.shared
+                .read_cache
+                .invalidate_session(worker_id, session);
+        }
+        retire_rx
+    }
+
+    fn register_session_close(&self, worker_id: usize, session: &str) {
+        let removed_susp = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let gen_entry = inner.session_gen.entry(session.to_owned()).or_insert(0);
+            *gen_entry = gen_entry.saturating_add(1);
+            if inner.session_to_worker.get(session).copied() == Some(worker_id) {
+                inner.session_to_worker.remove(session);
+            }
+            if let Some(slot) = inner.slots.get_mut(&worker_id) {
+                slot.sessions.remove(session);
+            }
+            inner.suspended_sessions.remove(session)
+        };
+        if let Some(susp) = removed_susp
+            && !susp.checkpoint_blend_path.is_empty()
+        {
+            let _ = fs::remove_file(&susp.checkpoint_blend_path);
+        }
+    }
+
+    fn register_retired_session_close(&self, worker_id: usize, session: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = inner.slots.get_mut(&worker_id) {
+            slot.sessions.remove(session);
+        }
+        if inner.session_to_worker.get(session).copied() == Some(worker_id) {
+            inner.session_to_worker.remove(session);
+        }
+    }
+
+    fn release_speculative_shared_claim(&self, expected_key: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slot) = inner.slots.get_mut(&0)
+            && slot.project_key.as_deref() == Some(expected_key)
+        {
+            let only_default = slot.sessions.is_empty()
+                || (slot.sessions.len() == 1 && slot.sessions.contains(DEFAULT_SESSION));
+            if only_default
+                && slot.scheduler.queued_len() == 0
+                && slot.in_flight.load(Ordering::Acquire) == 0
+            {
+                slot.project_key = None;
+                slot.blend_path = None;
             }
         }
     }
-}
 
-fn handle_client_connection(
-    stream: UnixStream,
-    scheduler: Arc<FairScheduler>,
-    stop_flag: Arc<AtomicBool>,
-    shared: Arc<SharedState>,
-) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(stream);
+    fn sync_worker_sessions(&self, worker_id: usize, sessions: &[String]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let incoming: BTreeSet<String> = sessions.iter().cloned().collect();
+        let Some(existing) = inner.slots.get(&worker_id).map(|s| s.sessions.clone()) else {
+            return;
+        };
+        for removed in existing.difference(&incoming) {
+            if inner.session_to_worker.get(removed).copied() == Some(worker_id) {
+                inner.session_to_worker.remove(removed);
+            }
+        }
+        let mut accepted = BTreeSet::new();
+        for sess in incoming {
+            match inner.session_to_worker.get(&sess).copied() {
+                Some(owner) if owner != worker_id => {}
+                _ => {
+                    inner.session_to_worker.insert(sess.clone(), worker_id);
+                    accepted.insert(sess);
+                }
+            }
+        }
+        if let Some(slot) = inner.slots.get_mut(&worker_id) {
+            slot.sessions = accepted;
+        }
+    }
 
-    while !stop_flag.load(Ordering::Acquire)
-        && !(shared.respect_signals && global_shutdown_requested())
-    {
-        match read_ndjson::<_, RpcRequest>(&mut reader) {
-            Ok(Some(req)) => {
-                if let Err(err) = req.validate() {
-                    if let Some(id) = req.id {
-                        let resp = RpcResponse::err(id, err);
-                        if write_ndjson(reader.get_mut(), &resp).is_err() {
-                            break;
+    /// Route an incoming RPC to the appropriate worker slot, lazily spawning private workers
+    /// up to `max_workers` and restoring evicted private sessions from their durable checkpoint
+    /// `.blend` files when accessed again.
+    fn route_request(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+    ) -> Result<RouteTarget, RpcError> {
+        let session = extract_session_id(params);
+        let is_open = matches!(method, METHOD_SESSION_OPEN | "scene.open");
+
+        if self.config.max_workers <= 1 {
+            return self.shared_slot_target();
+        }
+
+        if is_open {
+            return self.route_session_open(&session, params, None, false);
+        }
+
+        // Wait if the session's active slot is currently mid-eviction/starting or another thread
+        // is already restoring this suspended session onto a fresh worker.
+        let wait_deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+        let suspended_to_restore: Option<SuspendedSession> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if inner.shutting_down {
+                    return Err(RpcError::worker_unavailable("daemon shutting down"));
+                }
+                if inner.restoring_sessions.contains(&session) {
+                    let now = Instant::now();
+                    if now >= wait_deadline {
+                        return Err(RpcError::worker_unavailable(format!(
+                            "timed out waiting for suspended session '{session}' to restore"
+                        )));
+                    }
+                    let wait_dur = (wait_deadline - now).min(Duration::from_millis(100));
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(inner, wait_dur)
+                        .unwrap_or_else(|p| p.into_inner());
+                    inner = guard;
+                    continue;
+                }
+                if let Some(&wid) = inner.session_to_worker.get(&session)
+                    && let Some(slot) = inner.slots.get(&wid)
+                {
+                    match slot.state {
+                        SlotState::Active => {
+                            return Ok(RouteTarget {
+                                worker_id: wid,
+                                claimed_shared_key: None,
+                                strip_blend_path: false,
+                            });
                         }
+                        SlotState::Starting | SlotState::Evicting => {
+                            let now = Instant::now();
+                            if now >= wait_deadline {
+                                return Err(RpcError::worker_unavailable(format!(
+                                    "worker for session '{session}' is busy transitioning; retry shortly"
+                                )));
+                            }
+                            let wait_dur = (wait_deadline - now).min(Duration::from_millis(100));
+                            let (guard, _) = self
+                                .cv
+                                .wait_timeout(inner, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            inner = guard;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(susp) = inner.suspended_sessions.get(&session).cloned() {
+                    inner.restoring_sessions.insert(session.clone());
+                    break Some(susp);
+                }
+                break None;
+            }
+        };
+
+        if let Some(susp) = suspended_to_restore {
+            let _restore_guard = RestoreSessionGuard {
+                pool: self,
+                session,
+            };
+            return self.restore_suspended_session(&susp);
+        }
+
+        self.shared_slot_target()
+    }
+
+    fn restore_suspended_session(
+        self: &Arc<Self>,
+        susp: &SuspendedSession,
+    ) -> Result<RouteTarget, RpcError> {
+        if susp.checkpoint_blend_path.is_empty()
+            || !Path::new(&susp.checkpoint_blend_path).is_file()
+        {
+            return Err(RpcError::worker_unavailable(format!(
+                "failed to restore suspended session '{}': checkpoint blend file '{}' is missing",
+                susp.session, susp.checkpoint_blend_path
+            )));
+        }
+
+        let mut open_params = json!({
+            "session": susp.session,
+            "blend_path": susp.checkpoint_blend_path,
+            "reset": true,
+        });
+        if let Some(iso) = &susp.isolation {
+            open_params["isolation"] = json!(iso);
+        }
+        if let Some(pk) = &susp.project_key
+            && let Some(proj) = pk.strip_prefix("project:")
+        {
+            open_params["project_id"] = json!(proj);
+        }
+
+        let enqueue_deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(10);
+        let (target, reply_rx, retire_wait_rx) = loop {
+            let target = self.route_session_open(
+                &susp.session,
+                &open_params,
+                susp.project_key.as_deref(),
+                true,
+            )?;
+            let reopen_req = RpcRequest::new(0, METHOD_SESSION_OPEN, open_params.clone());
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let (retire_wait_tx, retire_wait_rx) = mpsc::sync_channel(1);
+            let now = Instant::now();
+            let job = DispatchJob {
+                request: reopen_req,
+                reply_tx: Some(reply_tx),
+                session_key: susp.session.clone(),
+                priority: PriorityClass::Fast,
+                enqueued_at: now,
+                sched_enqueued_at: now,
+                mutation_guard: None,
+                sequence_cont: None,
+                bypass_memory_admission: false,
+                retire_expected_gen: None,
+                retire_wait_tx: Some(retire_wait_tx),
+            };
+            match self.try_enqueue_active(
+                target.worker_id,
+                job,
+                Some(MutationScope::Worker(target.worker_id)),
+                enqueue_deadline,
+            ) {
+                Ok(()) => break (target, reply_rx, retire_wait_rx),
+                Err(SlotEnqueueError::RetryRoute) => {
+                    if let Some(claimed) = target.claimed_shared_key.as_deref() {
+                        self.release_speculative_shared_claim(claimed);
+                    }
+                    if Instant::now() >= enqueue_deadline {
+                        return Err(RpcError::worker_unavailable(format!(
+                            "failed to restore suspended session '{}': timed out waiting for worker slot",
+                            susp.session
+                        )));
                     }
                     continue;
                 }
+                Err(SlotEnqueueError::Closed) => {
+                    if let Some(claimed) = target.claimed_shared_key.as_deref() {
+                        self.release_speculative_shared_claim(claimed);
+                    }
+                    return Err(RpcError::worker_unavailable(format!(
+                        "failed to restore suspended session '{}': worker scheduler closed",
+                        susp.session
+                    )));
+                }
+            }
+        };
 
-                let enqueued_at = Instant::now();
-
-                // Fast-path revision-checked read-only cache bypass (`< 0.1 ms`):
-                // serve `scene.skeleton` / `scene.inspect` directly without waiting on the worker
-                // whenever `scene_revision` is current and no mutating RPC is pending.
-                let bypass_cache = req
-                    .params
-                    .get("bypass_cache")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !req.is_notification() && !bypass_cache && is_read_cacheable_method(&req.method)
+        match reply_rx.recv_timeout(self.config.request_timeout) {
+            Ok(resp) if resp.is_ok() => {
+                if let Ok(close_rx) = retire_wait_rx.try_recv() {
+                    await_session_retire(close_rx, &susp.session);
+                }
+                if !susp.checkpoint_blend_path.is_empty() {
+                    let _ = fs::remove_file(&susp.checkpoint_blend_path);
+                }
                 {
-                    let session_id = extract_session_id(&req.params);
-                    if let Some(cached) =
-                        shared
-                            .read_cache
-                            .lookup_if_clean(&session_id, &req.method, &req.params)
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(slot) = inner.slots.get_mut(&target.worker_id)
+                        && slot.blend_path.as_deref() == Some(susp.checkpoint_blend_path.as_str())
                     {
-                        let completed_at = Instant::now();
-                        shared.total_requests.fetch_add(1, Ordering::AcqRel);
-                        shared.read_cache_hits.fetch_add(1, Ordering::AcqRel);
-                        shared.record_timing(&req.method, enqueued_at, enqueued_at, completed_at);
-                        let client_id = req.id.clone().unwrap_or(RpcId::Null);
-                        let resp = RpcResponse::ok(client_id, cached);
-                        if write_ndjson(reader.get_mut(), &resp).is_err() {
-                            break;
+                        slot.blend_path = susp.blend_path.clone();
+                    }
+                }
+                Ok(RouteTarget {
+                    worker_id: target.worker_id,
+                    claimed_shared_key: None,
+                    strip_blend_path: false,
+                })
+            }
+            Ok(resp) => {
+                if let Some(claimed) = target.claimed_shared_key.as_deref() {
+                    self.release_speculative_shared_claim(claimed);
+                }
+                let err = resp.error.unwrap_or_else(|| {
+                    RpcError::internal("restore session.open returned empty error")
+                });
+                if err.code == albedo_proto::ERR_MEMORY_BUDGET {
+                    return Err(err);
+                }
+                Err(RpcError::worker_unavailable(format!(
+                    "failed to restore suspended session '{}' from checkpoint '{}': {}",
+                    susp.session, susp.checkpoint_blend_path, err.message
+                )))
+            }
+            Err(err) => {
+                if let Some(claimed) = target.claimed_shared_key.as_deref() {
+                    self.release_speculative_shared_claim(claimed);
+                }
+                Err(RpcError::worker_unavailable(format!(
+                    "failed to restore suspended session '{}' from checkpoint '{}': {err}",
+                    susp.session, susp.checkpoint_blend_path
+                )))
+            }
+        }
+    }
+
+    fn route_session_open(
+        self: &Arc<Self>,
+        session: &str,
+        params: &Value,
+        override_project_key: Option<&str>,
+        is_internal_restore: bool,
+    ) -> Result<RouteTarget, RpcError> {
+        let isolation = extract_isolation(params);
+        let project_id = extract_project_id(params);
+        let blend_path = extract_blend_path_param(params);
+        let reset = params.get("reset").and_then(Value::as_bool).unwrap_or(true);
+
+        if !is_internal_restore {
+            let wait_deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+            let suspended_to_restore: Option<SuspendedSession> = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if inner.shutting_down {
+                        return Err(RpcError::worker_unavailable("daemon shutting down"));
+                    }
+                    let restoring = inner.restoring_sessions.contains(session);
+                    let owner_transitioning = !reset
+                        && inner
+                            .session_to_worker
+                            .get(session)
+                            .and_then(|wid| inner.slots.get(wid))
+                            .is_some_and(|s| {
+                                matches!(s.state, SlotState::Starting | SlotState::Evicting)
+                            });
+                    if restoring || owner_transitioning {
+                        let now = Instant::now();
+                        if now >= wait_deadline {
+                            return Err(RpcError::worker_unavailable(format!(
+                                "timed out waiting for session '{session}' to finish transitioning before open"
+                            )));
                         }
+                        let wait_dur = (wait_deadline - now).min(Duration::from_millis(100));
+                        let (guard, _) = self
+                            .cv
+                            .wait_timeout(inner, wait_dur)
+                            .unwrap_or_else(|p| p.into_inner());
+                        inner = guard;
+                        continue;
+                    }
+                    if !reset && let Some(susp) = inner.suspended_sessions.get(session).cloned() {
+                        inner.restoring_sessions.insert(session.to_owned());
+                        break Some(susp);
+                    }
+                    break None;
+                }
+            };
+
+            if let Some(susp) = suspended_to_restore {
+                let mut restored = {
+                    let _restore_guard = RestoreSessionGuard {
+                        pool: self,
+                        session: session.to_owned(),
+                    };
+                    self.restore_suspended_session(&susp)?
+                };
+                let wants_different_project = project_id.as_deref().is_some_and(|pid| {
+                    susp.project_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("project:"))
+                        != Some(pid)
+                });
+                let wants_different_blend =
+                    blend_path.is_some() && susp.blend_path.as_deref() != blend_path.as_deref();
+                let wants_shared_migration = isolation == Some("shared")
+                    && project_id.is_none()
+                    && susp.isolation.as_deref() == Some("private");
+                let stays_on_restored =
+                    !wants_different_project && !wants_different_blend && !wants_shared_migration;
+                if stays_on_restored {
+                    if blend_path.is_some() && blend_path == susp.blend_path {
+                        restored.strip_blend_path = true;
+                    }
+                    return Ok(restored);
+                }
+            } else if !reset && isolation.is_none() && project_id.is_none() && blend_path.is_none()
+            {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(&wid) = inner.session_to_worker.get(session)
+                    && let Some(slot) = inner.slots.get(&wid)
+                    && slot.state == SlotState::Active
+                {
+                    return Ok(RouteTarget {
+                        worker_id: wid,
+                        claimed_shared_key: None,
+                        strip_blend_path: false,
+                    });
+                }
+            }
+        }
+
+        // Explicit shared isolation with no project override stays on Worker 0.
+        if override_project_key.is_none() && isolation == Some("shared") && project_id.is_none() {
+            return self.shared_slot_target();
+        }
+
+        let explicit_private = isolation == Some("private");
+        let project_key = override_project_key
+            .map(str::to_owned)
+            .or_else(|| compute_open_project_key(session, params));
+
+        let Some(key) = project_key else {
+            return self.shared_slot_target();
+        };
+
+        // 1) Reuse any active warm slot (or wait for a concurrently Starting slot) already bound
+        //    to this exact project/blend key. Do NOT mutate `session_to_worker` until `session.open`
+        //    actually succeeds on the target worker.
+        if let Some(target) = self.find_or_wait_slot_by_key(&key, explicit_private)? {
+            return Ok(target);
+        }
+
+        // 2) For implicit blend/project routing (NOT explicit `isolation: "private"`), allow
+        //    Worker 0 to host the first unbound project so a 2-worker 8 GB Mac keeps two
+        //    independent `.blend` projects warm simultaneously.
+        if !explicit_private
+            && let Some(target) = self.try_claim_shared_slot_for_key(&key, blend_path.as_deref())
+        {
+            return Ok(target);
+        }
+
+        // 3) Allocate a new private worker slot (reserving `SlotState::Starting` atomically
+        //    before spawning, or evicting coldest idle private worker if full).
+        let slot_id = self.allocate_private_slot(key, blend_path, explicit_private)?;
+        Ok(RouteTarget {
+            worker_id: slot_id,
+            claimed_shared_key: None,
+            strip_blend_path: false,
+        })
+    }
+
+    fn find_or_wait_slot_by_key(
+        &self,
+        key: &str,
+        require_private: bool,
+    ) -> Result<Option<RouteTarget>, RpcError> {
+        let deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if inner.shutting_down {
+                return Err(RpcError::worker_unavailable("daemon shutting down"));
+            }
+            if let Some(slot) = inner.slots.values().find(|s| {
+                (!require_private || !s.is_shared) && s.project_key.as_deref() == Some(key)
+            }) {
+                match slot.state {
+                    SlotState::Active => {
+                        return Ok(Some(RouteTarget {
+                            worker_id: slot.id,
+                            claimed_shared_key: None,
+                            strip_blend_path: false,
+                        }));
+                    }
+                    SlotState::Starting | SlotState::Evicting => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(RpcError::worker_unavailable(format!(
+                                "timed out waiting for worker slot for '{key}'"
+                            )));
+                        }
+                        let wait_dur = (deadline - now).min(Duration::from_millis(100));
+                        let (guard, _) = self
+                            .cv
+                            .wait_timeout(inner, wait_dur)
+                            .unwrap_or_else(|p| p.into_inner());
+                        inner = guard;
                         continue;
                     }
                 }
+            }
+            return Ok(None);
+        }
+    }
 
-                let mutation_guard = classify_mutation_scope(&req.method, &req.params)
-                    .map(|scope| shared.read_cache.begin_mutation(scope));
-                let session_key = scheduler_session_key(&req.method, &req.params);
-                let priority = classify_priority(&req.method);
+    fn try_claim_shared_slot_for_key(
+        &self,
+        key: &str,
+        blend_path: Option<&str>,
+    ) -> Option<RouteTarget> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = inner.slots.get_mut(&0)?;
+        if slot.state != SlotState::Active
+            || slot.project_key.is_some()
+            || slot.blend_path.is_some()
+        {
+            return None;
+        }
+        let only_default = slot.sessions.is_empty()
+            || (slot.sessions.len() == 1 && slot.sessions.contains(DEFAULT_SESSION));
+        if !only_default {
+            return None;
+        }
+        slot.project_key = Some(key.to_owned());
+        if let Some(bp) = blend_path {
+            slot.blend_path = Some(bp.to_owned());
+        }
+        Some(RouteTarget {
+            worker_id: 0,
+            claimed_shared_key: Some(key.to_owned()),
+            strip_blend_path: false,
+        })
+    }
 
-                if req.is_notification() {
-                    let _ = scheduler.enqueue(DispatchJob {
-                        request: req,
-                        reply_tx: None,
-                        session_key,
-                        priority,
-                        enqueued_at,
-                        sched_enqueued_at: enqueued_at,
-                        mutation_guard,
-                        sequence_cont: None,
-                    });
-                    continue;
-                }
+    fn allocate_private_slot(
+        self: &Arc<Self>,
+        project_key: String,
+        blend_path: Option<String>,
+        explicit_private: bool,
+    ) -> Result<usize, RpcError> {
+        let wait_deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+        loop {
+            enum SlotAction {
+                Reuse(usize),
+                SpawnReserved {
+                    slot_id: usize,
+                    socket_path: PathBuf,
+                    worker_pid: Arc<AtomicU32>,
+                    in_flight: Arc<AtomicUsize>,
+                    last_used_ms: Arc<AtomicU64>,
+                    scheduler: Arc<FairScheduler>,
+                },
+                Full {
+                    has_evicting: bool,
+                    active_workers: usize,
+                },
+            }
 
-                let client_id = req.id.clone().unwrap_or(RpcId::Null);
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                if scheduler
-                    .enqueue(DispatchJob {
-                        request: req,
-                        reply_tx: Some(reply_tx),
-                        session_key,
-                        priority,
-                        enqueued_at,
-                        sched_enqueued_at: enqueued_at,
-                        mutation_guard,
-                        sequence_cont: None,
-                    })
-                    .is_err()
-                {
-                    let resp = RpcResponse::err(
-                        client_id,
-                        RpcError::worker_unavailable("daemon shutting down"),
-                    );
-                    let _ = write_ndjson(reader.get_mut(), &resp);
-                    break;
-                }
-
-                match reply_rx.recv() {
-                    Ok(mut resp) => {
-                        resp.id = client_id;
-                        if write_ndjson(reader.get_mut(), &resp).is_err() {
-                            break;
+            let action = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if inner.shutting_down {
+                        return Err(RpcError::worker_unavailable("daemon shutting down"));
+                    }
+                    // Double-check if another thread raced to spawn or activate the same key.
+                    if let Some(existing) = inner.slots.values().find(|s| {
+                        (!explicit_private || !s.is_shared)
+                            && s.project_key.as_deref() == Some(project_key.as_str())
+                    }) {
+                        match existing.state {
+                            SlotState::Active => {
+                                break SlotAction::Reuse(existing.id);
+                            }
+                            SlotState::Starting | SlotState::Evicting => {
+                                let now = Instant::now();
+                                if now >= wait_deadline {
+                                    return Err(RpcError::worker_unavailable(format!(
+                                        "timed out waiting for private worker for '{project_key}'"
+                                    )));
+                                }
+                                let wait_dur =
+                                    (wait_deadline - now).min(Duration::from_millis(100));
+                                let (guard, _) = self
+                                    .cv
+                                    .wait_timeout(inner, wait_dur)
+                                    .unwrap_or_else(|p| p.into_inner());
+                                inner = guard;
+                                continue;
+                            }
                         }
                     }
-                    Err(_) => {
-                        let resp = RpcResponse::err(
-                            client_id,
-                            RpcError::worker_unavailable("worker dispatcher terminated"),
+
+                    // Count ALL slots (`Starting`, `Active`, `Evicting`) against `max_workers`
+                    // and reserve a `SlotState::Starting` slot atomically BEFORE releasing lock.
+                    if inner.slots.len() < self.config.max_workers {
+                        let slot_id = inner.next_slot_id;
+                        inner.next_slot_id = inner.next_slot_id.saturating_add(1);
+                        let socket_path = next_worker_socket_path();
+                        let worker_pid = Arc::new(AtomicU32::new(0));
+                        let in_flight = Arc::new(AtomicUsize::new(0));
+                        let last_used_ms = Arc::new(AtomicU64::new(self.shared.elapsed_ms()));
+                        let scheduler = Arc::new(FairScheduler::new(Arc::clone(&self.shared)));
+                        inner.slots.insert(
+                            slot_id,
+                            WorkerSlot {
+                                id: slot_id,
+                                is_shared: false,
+                                project_key: Some(project_key.clone()),
+                                blend_path: blend_path.clone(),
+                                sessions: BTreeSet::new(),
+                                state: SlotState::Starting,
+                                worker_pid: Arc::clone(&worker_pid),
+                                in_flight: Arc::clone(&in_flight),
+                                last_used_ms: Arc::clone(&last_used_ms),
+                                scheduler: Arc::clone(&scheduler),
+                                socket_path: socket_path.clone(),
+                                thread: None,
+                            },
                         );
-                        let _ = write_ndjson(reader.get_mut(), &resp);
-                        break;
+                        break SlotAction::SpawnReserved {
+                            slot_id,
+                            socket_path,
+                            worker_pid,
+                            in_flight,
+                            last_used_ms,
+                            scheduler,
+                        };
                     }
+
+                    let has_evicting = inner.slots.values().any(|s| s.state == SlotState::Evicting);
+                    break SlotAction::Full {
+                        has_evicting,
+                        active_workers: inner.slots.len(),
+                    };
                 }
-            }
-            Ok(None) => break,
-            Err(ProtoError::Io(err))
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(ProtoError::Json(err)) => {
-                let resp = RpcResponse::err(RpcId::Null, RpcError::parse_error(err.to_string()));
-                if write_ndjson(reader.get_mut(), &resp).is_err() {
-                    break;
-                }
-            }
-            Err(ProtoError::FrameTooLarge { limit, actual }) => {
-                let resp = RpcResponse::err(
-                    RpcId::Null,
-                    RpcError::invalid_request(format!(
-                        "frame exceeds maximum {limit} bytes (got {actual})"
-                    )),
-                );
-                let _ = write_ndjson(reader.get_mut(), &resp);
-                break;
-            }
-            Err(_) => break,
-        }
-    }
-}
+            };
 
-enum DispatchOutcome {
-    Complete(RpcResponse),
-    Requeue(DispatchJob),
-}
-
-struct WorkerDispatcher {
-    supervisor: WorkerSupervisor,
-    memory_guard: MemoryGuard,
-    store: AlbedoStore,
-    leases: LeaseManager,
-    shared: Arc<SharedState>,
-    scheduler: Arc<FairScheduler>,
-    active_sessions: BTreeSet<String>,
-    session_heads: HashMap<String, BlobHash>,
-    worker_commit_to_store: HashMap<String, BlobHash>,
-}
-
-impl WorkerDispatcher {
-    fn new(
-        supervisor: WorkerSupervisor,
-        memory_guard: MemoryGuard,
-        store: AlbedoStore,
-        shared: Arc<SharedState>,
-        scheduler: Arc<FairScheduler>,
-    ) -> Self {
-        let mut active_sessions = BTreeSet::new();
-        for session in &supervisor.initial_sessions {
-            active_sessions.insert(session.clone());
-        }
-        Self {
-            supervisor,
-            memory_guard,
-            store,
-            leases: LeaseManager::new(),
-            shared,
-            scheduler,
-            active_sessions,
-            session_heads: HashMap::new(),
-            worker_commit_to_store: HashMap::new(),
-        }
-    }
-
-    fn run(&mut self) {
-        while let Some(mut job) = self.scheduler.dequeue() {
-            let is_continuation = job.sequence_cont.is_some();
-            let dequeued_at = job
-                .sequence_cont
-                .as_ref()
-                .map(|c| c.initial_dequeued_at)
-                .unwrap_or_else(Instant::now);
-
-            if !is_continuation {
-                self.shared.active_requests.fetch_add(1, Ordering::AcqRel);
-                self.shared.total_requests.fetch_add(1, Ordering::AcqRel);
-            }
-
-            let method = job.request.method.clone();
-            let enqueued_at = job.enqueued_at;
-            let outcome = self.dispatch_job(&mut job, dequeued_at);
-
-            match outcome {
-                DispatchOutcome::Requeue(cont_job) => {
-                    if let Err(closed_job) = self.scheduler.requeue_continuation(cont_job) {
-                        let completed_at = Instant::now();
-                        self.shared
-                            .record_timing(&method, enqueued_at, dequeued_at, completed_at);
-                        self.shared.active_requests.fetch_sub(1, Ordering::AcqRel);
-                        if let Some(reply_tx) = closed_job.reply_tx {
-                            let id = closed_job.request.id.clone().unwrap_or(RpcId::Null);
-                            let _ = reply_tx.send(RpcResponse::err(
-                                id,
-                                RpcError::worker_unavailable("daemon shutting down"),
-                            ));
+            match action {
+                SlotAction::Reuse(id) => return Ok(id),
+                SlotAction::SpawnReserved {
+                    slot_id,
+                    socket_path,
+                    worker_pid,
+                    in_flight,
+                    last_used_ms,
+                    scheduler,
+                } => {
+                    let mut reservation = SlotReservationGuard {
+                        pool: self,
+                        slot_id: Some(slot_id),
+                    };
+                    match self.finish_spawn_reserved_slot(
+                        slot_id,
+                        socket_path,
+                        worker_pid,
+                        in_flight,
+                        last_used_ms,
+                        scheduler,
+                    ) {
+                        Ok(()) => {
+                            reservation.disarm();
+                            return Ok(slot_id);
+                        }
+                        Err(err) => {
+                            drop(reservation);
+                            return Err(RpcError::worker_unavailable(format!(
+                                "failed to spawn private worker {slot_id}: {err}"
+                            )));
                         }
                     }
                 }
-                DispatchOutcome::Complete(resp) => {
-                    // Release mutation guard cleanly BEFORE replying so subsequent read-cache
-                    // checks see the updated revision immediately.
-                    if let Some(guard) = job.mutation_guard.take() {
-                        guard.complete(true);
+                SlotAction::Full {
+                    has_evicting,
+                    active_workers,
+                } => {
+                    // Pool is at `max_workers`: checkpoint and evict the coldest idle private worker.
+                    if self.evict_coldest_idle_private_worker(None) {
+                        continue;
                     }
-                    let completed_at = Instant::now();
-                    self.shared
-                        .record_timing(&method, enqueued_at, dequeued_at, completed_at);
-                    self.shared.active_requests.fetch_sub(1, Ordering::AcqRel);
 
-                    if let Some(reply_tx) = job.reply_tx.take() {
-                        let _ = reply_tx.send(resp);
+                    if has_evicting && Instant::now() < wait_deadline {
+                        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        let still_evicting =
+                            inner.slots.values().any(|s| s.state == SlotState::Evicting);
+                        if still_evicting {
+                            let _ = self
+                                .cv
+                                .wait_timeout(inner, Duration::from_millis(50))
+                                .unwrap_or_else(|p| p.into_inner());
+                            continue;
+                        }
                     }
+
+                    if !explicit_private {
+                        let target = self.shared_slot_target()?;
+                        return Ok(target.worker_id);
+                    }
+
+                    return Err(RpcError::with_data(
+                        albedo_proto::ERR_WORKER_UNAVAILABLE,
+                        format!(
+                            "worker pool saturated ({active_workers}/{} workers active and busy); cannot allocate private worker for '{project_key}'",
+                            self.config.max_workers
+                        ),
+                        json!({
+                            "reason": "worker_pool_saturated",
+                            "active_workers": active_workers,
+                            "max_workers": self.config.max_workers,
+                            "project_key": project_key,
+                        }),
+                    ));
                 }
             }
         }
     }
 
-    fn shutdown(&mut self) {
-        self.supervisor.stop();
+    fn shared_slot_target(&self) -> Result<RouteTarget, RpcError> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _slot = inner
+            .slots
+            .get(&0)
+            .ok_or_else(|| RpcError::worker_unavailable("shared worker 0 unavailable"))?;
+        Ok(RouteTarget {
+            worker_id: 0,
+            claimed_shared_key: None,
+            strip_blend_path: false,
+        })
     }
 
-    fn dispatch_job(&mut self, job: &mut DispatchJob, dequeued_at: Instant) -> DispatchOutcome {
-        let id = job.request.id.clone().unwrap_or(RpcId::Null);
-
-        if job.request.method == METHOD_RENDER_SEQUENCE {
-            return self.handle_render_sequence(id, job, dequeued_at);
+    /// Export every active session owned by the coldest idle private worker to its own durable
+    /// checkpoint `.blend` under `<store_dir>/checkpoints/<worker_id>_<sanitized_session>.blend`,
+    /// record best-effort `branch.snapshot` metadata, and evict the worker cleanly.
+    ///
+    /// If exporting ANY session fails, aborts eviction of that worker without terminating it
+    /// and returns `false` rather than silently losing unsaved edits.
+    fn evict_coldest_idle_private_worker(&self, exclude_worker_id: Option<usize>) -> bool {
+        struct EvictCandidate {
+            id: usize,
+            project_key: Option<String>,
+            blend_path: Option<String>,
+            sessions: Vec<String>,
+            scheduler: Arc<FairScheduler>,
+            socket_path: PathBuf,
         }
 
-        let resp = match job.request.method.as_str() {
+        let candidate = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let chosen_id = inner
+                .slots
+                .values()
+                .filter(|s| {
+                    !s.is_shared
+                        && s.state == SlotState::Active
+                        && Some(s.id) != exclude_worker_id
+                        && s.scheduler.queued_len() == 0
+                        && s.in_flight.load(Ordering::Acquire) == 0
+                })
+                .min_by_key(|s| {
+                    let has_sessions = !s.sessions.is_empty();
+                    let last_used = s.last_used_ms.load(Ordering::Acquire);
+                    (has_sessions, last_used, s.id)
+                })
+                .map(|s| s.id);
+
+            let Some(id) = chosen_id else {
+                return false;
+            };
+            let slot = inner.slots.get_mut(&id).expect("chosen slot exists");
+            slot.state = SlotState::Evicting;
+            slot.scheduler.set_evicting(true);
+            EvictCandidate {
+                id,
+                project_key: slot.project_key.clone(),
+                blend_path: slot.blend_path.clone(),
+                sessions: slot.sessions.iter().cloned().collect(),
+                scheduler: Arc::clone(&slot.scheduler),
+                socket_path: slot.socket_path.clone(),
+            }
+        };
+
+        let candidate_id = candidate.id;
+        let abort_eviction = |created_paths: &[PathBuf], reason: &str| -> bool {
+            eprintln!(
+                "[albedo-arbiter] warning: aborting eviction of worker {candidate_id}: {reason}"
+            );
+            for path in created_paths {
+                let _ = fs::remove_file(path);
+            }
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = inner.slots.get_mut(&candidate_id)
+                && slot.state == SlotState::Evicting
+            {
+                slot.state = SlotState::Active;
+                slot.scheduler.set_evicting(false);
+            }
+            self.cv.notify_all();
+            false
+        };
+
+        // 1) Export EVERY active session owned by this worker to its own durable checkpoint
+        //    `.blend` before terminating the worker. Abort eviction on ANY failure.
+        let mut checkpoint_paths: HashMap<String, String> = HashMap::new();
+        let mut created_files: Vec<PathBuf> = Vec::new();
+
+        if !candidate.sessions.is_empty() {
+            let checkpoints_dir = self.config.store_dir.join("checkpoints");
+            if let Err(err) = fs::create_dir_all(&checkpoints_dir) {
+                return abort_eviction(
+                    &created_files,
+                    &format!(
+                        "failed to create checkpoint directory '{}': {err}",
+                        checkpoints_dir.display()
+                    ),
+                );
+            }
+
+            for sess in &candidate.sessions {
+                let sanitized = sanitize_checkpoint_session(sess);
+                let checkpoint_path =
+                    checkpoints_dir.join(format!("{candidate_id}_{sanitized}.blend"));
+                let (tx, rx) = mpsc::sync_channel(1);
+                let now = Instant::now();
+                let export_req = RpcRequest::new(
+                    0,
+                    METHOD_EXPORT,
+                    json!({
+                        "session": sess,
+                        "format": "blend",
+                        "output_path": checkpoint_path.display().to_string(),
+                    }),
+                );
+                let enqueued = candidate.scheduler.enqueue_eviction(DispatchJob {
+                    request: export_req,
+                    reply_tx: Some(tx),
+                    session_key: CONTROL_SESSION_KEY.to_owned(),
+                    priority: PriorityClass::Control,
+                    enqueued_at: now,
+                    sched_enqueued_at: now,
+                    mutation_guard: None,
+                    sequence_cont: None,
+                    bypass_memory_admission: true,
+                    retire_expected_gen: None,
+                    retire_wait_tx: None,
+                });
+                if enqueued.is_err() {
+                    return abort_eviction(
+                        &created_files,
+                        &format!("failed to enqueue checkpoint export for session '{sess}'"),
+                    );
+                }
+                let resp = match rx.recv_timeout(EVICT_CHECKPOINT_TIMEOUT) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        return abort_eviction(
+                            &created_files,
+                            &format!(
+                                "checkpoint export timed out or disconnected for session '{sess}': {err}"
+                            ),
+                        );
+                    }
+                };
+                if let Some(rpc_err) = resp.error {
+                    return abort_eviction(
+                        &created_files,
+                        &format!(
+                            "checkpoint export failed for session '{sess}': {}",
+                            rpc_err.message
+                        ),
+                    );
+                }
+                let saved_path = resp
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("output_path"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| checkpoint_path.clone());
+                if !saved_path.is_file() {
+                    return abort_eviction(
+                        &created_files,
+                        &format!(
+                            "checkpoint export for session '{sess}' did not write file '{}'",
+                            saved_path.display()
+                        ),
+                    );
+                }
+                let saved_str = saved_path.display().to_string();
+                created_files.push(saved_path);
+                checkpoint_paths.insert(sess.clone(), saved_str);
+            }
+        }
+
+        // 2) Record best-effort branch.snapshot metadata in AlbedoStore for each session.
+        let mut snapshots: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        for sess in &candidate.sessions {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let now = Instant::now();
+            let snap_req = RpcRequest::new(
+                0,
+                METHOD_BRANCH_SNAPSHOT,
+                json!({
+                    "session": sess,
+                    "label": "arbiter_evict_checkpoint",
+                }),
+            );
+            let enqueued = candidate.scheduler.enqueue_eviction(DispatchJob {
+                request: snap_req,
+                reply_tx: Some(tx),
+                session_key: CONTROL_SESSION_KEY.to_owned(),
+                priority: PriorityClass::Control,
+                enqueued_at: now,
+                sched_enqueued_at: now,
+                mutation_guard: None,
+                sequence_cont: None,
+                bypass_memory_admission: true,
+                retire_expected_gen: None,
+                retire_wait_tx: None,
+            });
+            if enqueued.is_ok()
+                && let Ok(resp) = rx.recv_timeout(EVICT_CHECKPOINT_TIMEOUT)
+                && let Some(val) = resp.result
+            {
+                let store_hash = val
+                    .get("store_root_hash")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let worker_cid = val
+                    .get("commit_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                snapshots.insert(sess.clone(), (store_hash, worker_cid));
+            }
+        }
+
+        // 3) Take the dispatcher thread handle, close scheduler, and join cleanly to reap worker.
+        let thread_handle = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .slots
+                .get_mut(&candidate_id)
+                .and_then(|s| s.thread.take())
+        };
+        candidate.scheduler.close();
+        if let Some(handle) = thread_handle {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&candidate.socket_path);
+
+        // 4) Invalidate read cache and record each suspended session with its OWN
+        //    `checkpoint_blend_path` for transparent wake-up.
+        self.shared.read_cache.invalidate_worker(candidate_id);
+        for sess in &candidate.sessions {
+            self.shared
+                .read_cache
+                .invalidate_session(candidate_id, sess);
+        }
+        self.shared
+            .evictions_triggered
+            .fetch_add(1, Ordering::AcqRel);
+
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.slots.remove(&candidate_id);
+        for sess in candidate.sessions {
+            if inner.session_to_worker.get(&sess).copied() == Some(candidate_id) {
+                inner.session_to_worker.remove(&sess);
+                let (store_root_hash, worker_commit_id) =
+                    snapshots.remove(&sess).unwrap_or((None, None));
+                let checkpoint_blend_path = checkpoint_paths.remove(&sess).unwrap_or_default();
+                let isolation = if candidate
+                    .project_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("session:") || k.starts_with("project:"))
+                {
+                    Some("private".to_owned())
+                } else {
+                    None
+                };
+                inner.suspended_sessions.insert(
+                    sess.clone(),
+                    SuspendedSession {
+                        session: sess,
+                        project_key: candidate.project_key.clone(),
+                        isolation,
+                        blend_path: candidate.blend_path.clone(),
+                        checkpoint_blend_path,
+                        store_root_hash,
+                        worker_commit_id,
+                    },
+                );
+            } else if let Some(unused_cp) = checkpoint_paths.remove(&sess) {
+                let _ = fs::remove_file(unused_cp);
+            }
+        }
+        self.cv.notify_all();
+        true
+    }
+
+    fn shutdown(&self) {
+        let slots: Vec<WorkerSlot> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.shutting_down = true;
+            let keys: Vec<usize> = inner.slots.keys().copied().collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(slot) = inner.slots.remove(&key) {
+                    out.push(slot);
+                }
+            }
+            inner.session_to_worker.clear();
+            inner.session_gen.clear();
+            inner.suspended_sessions.clear();
+            inner.restoring_sessions.clear();
+            self.cv.notify_all();
+            out
+        };
+
+        for mut slot in slots {
+            slot.scheduler.close();
+            if let Some(handle) = slot.thread.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(&slot.socket_path);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ControlContext {
+    pool: Arc<WorkerPool>,
+    memory_guard: MemoryGuard,
+    store: Arc<Mutex<AlbedoStore>>,
+    leases: LeaseManager,
+    worker_commit_to_store: Arc<Mutex<HashMap<String, BlobHash>>>,
+    shared: Arc<SharedState>,
+}
+
+impl ControlContext {
+    fn is_control_method(method: &str) -> bool {
+        matches!(
+            method,
+            METHOD_ARBITER_STATUS
+                | METHOD_ALBEDO_STATUS
+                | METHOD_STORE_COMMITS
+                | METHOD_STORE_DIFF
+                | METHOD_STORE_GC
+                | METHOD_LEASE_ACQUIRE
+                | METHOD_LEASE_RELEASE
+                | METHOD_LEASE_LIST
+        )
+    }
+
+    fn dispatch(&self, id: RpcId, method: &str, params: &Value) -> RpcResponse {
+        match method {
             METHOD_ARBITER_STATUS | METHOD_ALBEDO_STATUS => {
-                let skip_health = job
-                    .request
-                    .params
+                let skip_health = params
                     .get("skip_worker_health")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.handle_status(id, skip_health)
             }
-            METHOD_STORE_COMMITS => self.handle_store_commits(id, &job.request.params),
-            METHOD_STORE_DIFF => self.handle_store_diff(id, &job.request.params),
+            METHOD_STORE_COMMITS => self.handle_store_commits(id, params),
+            METHOD_STORE_DIFF => self.handle_store_diff(id, params),
             METHOD_STORE_GC => self.handle_store_gc(id),
-            METHOD_LEASE_ACQUIRE => self.handle_lease_acquire(id, &job.request.params),
-            METHOD_LEASE_RELEASE => self.handle_lease_release(id, &job.request.params),
-            METHOD_LEASE_LIST => self.handle_lease_list(id, &job.request.params),
-            _ => self.handle_worker_method(id, &job.request),
-        };
-        DispatchOutcome::Complete(resp)
+            METHOD_LEASE_ACQUIRE => self.handle_lease_acquire(id, params),
+            METHOD_LEASE_RELEASE => self.handle_lease_release(id, params),
+            METHOD_LEASE_LIST => self.handle_lease_list(id, params),
+            _ => RpcResponse::err(id, RpcError::method_not_found(method)),
+        }
     }
 
-    fn handle_status(&mut self, id: RpcId, skip_worker_health: bool) -> RpcResponse {
+    fn handle_status(&self, id: RpcId, skip_worker_health: bool) -> RpcResponse {
         let worker_health = if skip_worker_health {
             None
-        } else {
+        } else if let Some(sched) = self.pool.slot_scheduler(0) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let now = Instant::now();
             let health_req = RpcRequest::new(0, METHOD_HEALTH, json!({}));
-            match self.supervisor.forward(&health_req) {
-                Ok(resp) => match resp.into_result() {
-                    Ok(val) => {
-                        self.sync_sessions_from_value(&val);
-                        Some(val)
-                    }
+            if sched
+                .enqueue(DispatchJob {
+                    request: health_req,
+                    reply_tx: Some(tx),
+                    session_key: CONTROL_SESSION_KEY.to_owned(),
+                    priority: PriorityClass::Control,
+                    enqueued_at: now,
+                    sched_enqueued_at: now,
+                    mutation_guard: None,
+                    sequence_cont: None,
+                    bypass_memory_admission: false,
+                    retire_expected_gen: None,
+                    retire_wait_tx: None,
+                })
+                .is_ok()
+            {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(resp) => resp.into_result().ok().inspect(|val| {
+                        if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+                            let sessions: Vec<String> = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            self.pool.sync_worker_sessions(0, &sessions);
+                        }
+                    }),
                     Err(_) => None,
-                },
-                Err(_) => None,
+                }
+            } else {
+                None
             }
+        } else {
+            None
         };
 
-        let worker_pid = self.current_worker_pid();
-        let memory = self.memory_guard.sample(self.shared.daemon_pid, worker_pid);
+        let worker_pid = self.pool.primary_worker_pid();
+        let (memory, worker_pool) = self.pool.pool_summary();
         let latency = self
             .shared
             .latency
@@ -1540,7 +3286,16 @@ impl WorkerDispatcher {
             .lock()
             .map(|t| t.clone())
             .unwrap_or_default();
-        let store_commits = self.store.list_commits(None).map(|c| c.len()).unwrap_or(0);
+        let (sessions_stats, fairness_ratio) = self.shared.snapshot_session_stats();
+        let store_commits = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.list_commits(None).ok())
+            .map(|c| c.len())
+            .unwrap_or(0);
+
+        let _ = &self.memory_guard;
 
         let status = ArbiterStatus {
             ok: worker_pid.is_some() && (skip_worker_health || worker_health.is_some()),
@@ -1553,7 +3308,7 @@ impl WorkerDispatcher {
             active_requests: self.shared.active_requests.load(Ordering::Acquire),
             rejected_memory_requests: self.shared.rejected_memory_requests.load(Ordering::Acquire),
             evictions_triggered: self.shared.evictions_triggered.load(Ordering::Acquire),
-            active_sessions: self.active_sessions.iter().cloned().collect(),
+            active_sessions: self.pool.all_sessions(),
             memory,
             latency,
             queue_wait_p95_ms: queue_wait_latency.p95_ms,
@@ -1565,8 +3320,11 @@ impl WorkerDispatcher {
             read_cache_hits: self.shared.read_cache_hits.load(Ordering::Acquire),
             scheduler_fair_enqueued: self.shared.scheduler_fair_enqueued.load(Ordering::Acquire),
             coalesced_requests: self.shared.coalesced_requests.load(Ordering::Acquire),
-            queued_requests: self.scheduler.queued_len(),
+            queued_requests: self.pool.total_queued(),
             interrupted_sequences: self.shared.interrupted_sequences.load(Ordering::Acquire),
+            sessions_stats,
+            fairness_ratio,
+            worker_pool,
             worker_health,
             store_commits,
         };
@@ -1579,7 +3337,8 @@ impl WorkerDispatcher {
 
     fn handle_store_commits(&self, id: RpcId, params: &Value) -> RpcResponse {
         let session = params.get("session").and_then(Value::as_str);
-        match self.store.list_commits(session) {
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        match store.list_commits(session) {
             Ok(commits) => {
                 match RpcResponse::ok_typed(id.clone(), &json!({ "commits": commits })) {
                     Ok(resp) => resp,
@@ -1597,21 +3356,23 @@ impl WorkerDispatcher {
         let Some(to_raw) = params.get("to").and_then(Value::as_str) else {
             return RpcResponse::err(id, RpcError::invalid_params("missing string field 'to'"));
         };
-
-        let Some(from_hash) = self.resolve_store_commit(from_raw) else {
+        let Some(from_hash) = resolve_store_commit_shared(&self.worker_commit_to_store, from_raw)
+        else {
             return RpcResponse::err(
                 id,
                 RpcError::invalid_params(format!("unknown commit reference: {from_raw}")),
             );
         };
-        let Some(to_hash) = self.resolve_store_commit(to_raw) else {
+        let Some(to_hash) = resolve_store_commit_shared(&self.worker_commit_to_store, to_raw)
+        else {
             return RpcResponse::err(
                 id,
                 RpcError::invalid_params(format!("unknown commit reference: {to_raw}")),
             );
         };
 
-        match self.store.diff_commits(&from_hash, &to_hash) {
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        match store.diff_commits(&from_hash, &to_hash) {
             Ok(diff) => match RpcResponse::ok_typed(id.clone(), &diff) {
                 Ok(resp) => resp,
                 Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
@@ -1621,7 +3382,8 @@ impl WorkerDispatcher {
     }
 
     fn handle_store_gc(&self, id: RpcId) -> RpcResponse {
-        match self.store.evict_unreferenced_blobs() {
+        let store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        match store.evict_unreferenced_blobs() {
             Ok(report) => match RpcResponse::ok_typed(id.clone(), &report) {
                 Ok(resp) => resp,
                 Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
@@ -1712,6 +3474,706 @@ impl WorkerDispatcher {
             Err(err) => RpcResponse::err(id, RpcError::internal(err.to_string())),
         }
     }
+}
+
+fn resolve_store_commit_shared(
+    worker_commit_to_store: &Mutex<HashMap<String, BlobHash>>,
+    raw: &str,
+) -> Option<BlobHash> {
+    if let Ok(map) = worker_commit_to_store.lock()
+        && let Some(mapped) = map.get(raw)
+    {
+        return Some(mapped.clone());
+    }
+    BlobHash::from_hex(raw).ok()
+}
+
+/// Multi-tenant Albedo control-plane daemon.
+pub struct ArbiterDaemon;
+
+impl ArbiterDaemon {
+    /// Start the daemon: open `AlbedoStore`, spawn and verify the primary resident worker,
+    /// bind the public Unix socket, and launch the bounded multi-worker pool + accept loop.
+    pub fn start(config: DaemonConfig) -> Result<DaemonHandle, ArbiterError> {
+        if config.max_workers == 0 || config.max_workers > MAX_WORKERS_LIMIT {
+            return Err(ArbiterError::InvalidWorkerPool(format!(
+                "max_workers must be between 1 and {MAX_WORKERS_LIMIT} (got {})",
+                config.max_workers
+            )));
+        }
+
+        let memory_guard = match config.override_total_ram_bytes {
+            Some(total_ram) => MemoryGuard::with_total_ram_bytes(config.memory_policy, total_ram)?,
+            None => MemoryGuard::new(config.memory_policy)?,
+        };
+
+        let store = Arc::new(Mutex::new(AlbedoStore::open(&config.store_dir)?));
+        let worker_socket = config.resolved_worker_socket();
+
+        if let Some(parent) = config.client_socket.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(parent) = worker_socket.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        // Remove stale client socket file before binding.
+        if config.client_socket.exists() {
+            if UnixStream::connect(&config.client_socket).is_ok() {
+                return Err(ArbiterError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "another Albedo daemon is already listening on {}",
+                        config.client_socket.display()
+                    ),
+                )));
+            }
+            let _ = fs::remove_file(&config.client_socket);
+        }
+
+        let shared = Arc::new(SharedState {
+            daemon_pid: std::process::id(),
+            worker_pid: AtomicU32::new(0),
+            worker_restarts: AtomicU64::new(0),
+            total_requests: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            active_connections: AtomicUsize::new(0),
+            rejected_memory_requests: AtomicU64::new(0),
+            evictions_triggered: AtomicU64::new(0),
+            read_cache_hits: AtomicU64::new(0),
+            scheduler_fair_enqueued: AtomicU64::new(0),
+            coalesced_requests: AtomicU64::new(0),
+            interrupted_sequences: AtomicU64::new(0),
+            started_at: Instant::now(),
+            socket_path: config.client_socket.display().to_string(),
+            respect_signals: config.respect_signals,
+            latency: Mutex::new(LatencyTracker::default()),
+            queue_wait_latency: Mutex::new(LatencyTracker::default()),
+            exec_latency: Mutex::new(LatencyTracker::default()),
+            last_timing: Mutex::new(RpcTimingTelemetry::default()),
+            session_metrics: Mutex::new(BTreeMap::new()),
+            read_cache: Arc::new(ReadOnlyCache::new()),
+        });
+
+        let leases = LeaseManager::new();
+        let session_heads = Arc::new(Mutex::new(HashMap::new()));
+        let worker_commit_to_store = Arc::new(Mutex::new(HashMap::new()));
+
+        let pool = WorkerPool::start(
+            WorkerPoolConfig {
+                worker_command: config.worker_command.clone(),
+                primary_worker_socket: worker_socket.clone(),
+                store_dir: config.store_dir.clone(),
+                max_workers: config.max_workers,
+                ready_timeout: config.worker_ready_timeout,
+                request_timeout: config.worker_request_timeout,
+                verbose: config.verbose,
+            },
+            memory_guard.clone(),
+            Arc::clone(&store),
+            leases.clone(),
+            Arc::clone(&session_heads),
+            Arc::clone(&worker_commit_to_store),
+            Arc::clone(&shared),
+        )?;
+
+        let control = ControlContext {
+            pool: Arc::clone(&pool),
+            memory_guard,
+            store,
+            leases,
+            worker_commit_to_store,
+            shared: Arc::clone(&shared),
+        };
+
+        let listener = UnixListener::bind(&config.client_socket)?;
+        listener.set_nonblocking(true)?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let accept_stop = Arc::clone(&stop_flag);
+        let accept_shared = Arc::clone(&shared);
+        let accept_thread =
+            thread::Builder::new()
+                .name("albedo-accept".into())
+                .spawn(move || {
+                    run_accept_loop(listener, control, accept_stop, accept_shared);
+                })?;
+
+        Ok(DaemonHandle {
+            client_socket: config.client_socket,
+            worker_socket,
+            stop_flag,
+            shared,
+            pool,
+            accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+fn run_accept_loop(
+    listener: UnixListener,
+    control: ControlContext,
+    stop_flag: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+) {
+    let fd = listener.as_raw_fd();
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    while !stop_flag.load(Ordering::Acquire)
+        && !(shared.respect_signals && global_shutdown_requested())
+    {
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` points to one valid `libc::pollfd` entry.
+        let ready = unsafe { libc::poll(&raw mut pollfd, 1, 50) };
+        if ready <= 0 {
+            continue;
+        }
+        if (pollfd.revents & libc::POLLIN) == 0 {
+            continue;
+        }
+
+        loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    let conn_control = control.clone();
+                    let conn_stop = Arc::clone(&stop_flag);
+                    let conn_shared = Arc::clone(&shared);
+                    conn_shared
+                        .active_connections
+                        .fetch_add(1, Ordering::AcqRel);
+                    let _ = thread::Builder::new()
+                        .name("albedo-client".into())
+                        .spawn(move || {
+                            handle_client_connection(
+                                stream,
+                                conn_control,
+                                conn_stop,
+                                Arc::clone(&conn_shared),
+                            );
+                            conn_shared
+                                .active_connections
+                                .fetch_sub(1, Ordering::AcqRel);
+                        });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn handle_client_connection(
+    stream: UnixStream,
+    control: ControlContext,
+    stop_flag: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream);
+
+    while !stop_flag.load(Ordering::Acquire)
+        && !(shared.respect_signals && global_shutdown_requested())
+    {
+        match read_ndjson::<_, RpcRequest>(&mut reader) {
+            Ok(Some(req)) => {
+                if let Err(err) = req.validate() {
+                    if let Some(id) = req.id {
+                        let resp = RpcResponse::err(id, err);
+                        if write_ndjson(reader.get_mut(), &resp).is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let enqueued_at = Instant::now();
+
+                // Fast control-plane path: status, store, and lease RPCs run without blocking
+                // behind busy render queues.
+                if ControlContext::is_control_method(&req.method) {
+                    if req.is_notification() {
+                        continue;
+                    }
+                    let client_id = req.id.clone().unwrap_or(RpcId::Null);
+                    shared.total_requests.fetch_add(1, Ordering::AcqRel);
+                    let resp = control.dispatch(client_id, &req.method, &req.params);
+                    let completed_at = Instant::now();
+                    shared.record_timing(
+                        CONTROL_SESSION_KEY,
+                        &req.method,
+                        enqueued_at,
+                        enqueued_at,
+                        completed_at,
+                    );
+                    if write_ndjson(reader.get_mut(), &resp).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Fast-path revision-checked read-only cache bypass (`< 0.1 ms`):
+                // serve `scene.skeleton` / `scene.inspect` directly without waiting on the worker
+                // whenever `scene_revision` is current and no mutating RPC is pending.
+                let bypass_cache = req
+                    .params
+                    .get("bypass_cache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !req.is_notification() && !bypass_cache && is_read_cacheable_method(&req.method)
+                {
+                    let session_id = extract_session_id(&req.params);
+                    if !control.pool.is_session_suspended(&session_id) {
+                        let worker_id = control.pool.lookup_worker_for_session(&session_id);
+                        if let Some(cached) = shared.read_cache.lookup_if_clean(
+                            worker_id,
+                            &session_id,
+                            &req.method,
+                            &req.params,
+                        ) {
+                            let completed_at = Instant::now();
+                            shared.total_requests.fetch_add(1, Ordering::AcqRel);
+                            shared.read_cache_hits.fetch_add(1, Ordering::AcqRel);
+                            shared.record_timing(
+                                &session_id,
+                                &req.method,
+                                enqueued_at,
+                                enqueued_at,
+                                completed_at,
+                            );
+                            let client_id = req.id.clone().unwrap_or(RpcId::Null);
+                            let resp = RpcResponse::ok(client_id, cached);
+                            if write_ndjson(reader.get_mut(), &resp).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let enqueue_deadline =
+                    Instant::now() + control.pool.config.ready_timeout + Duration::from_secs(10);
+                let session_key = scheduler_session_key(&req.method, &req.params);
+                let priority = classify_priority(&req.method);
+                let is_open_method =
+                    matches!(req.method.as_str(), METHOD_SESSION_OPEN | "scene.open");
+                let is_notification = req.is_notification();
+                let client_id = req.id.clone().unwrap_or(RpcId::Null);
+
+                type RetireWaitRx = mpsc::Receiver<mpsc::Receiver<RpcResponse>>;
+                let mut pending_reply: Option<(
+                    RouteTarget,
+                    mpsc::Receiver<RpcResponse>,
+                    Option<RetireWaitRx>,
+                )> = None;
+                let mut break_connection = false;
+
+                loop {
+                    // Close suspended (checkpointed & evicted) sessions cleanly without respawning,
+                    // waiting first if a restore or eviction is currently in flight.
+                    if req.method == METHOD_SESSION_CLOSE {
+                        let session_id = extract_session_id(&req.params);
+                        match control.pool.try_close_suspended_session(&session_id) {
+                            Ok(true) => {
+                                let completed_at = Instant::now();
+                                shared.total_requests.fetch_add(1, Ordering::AcqRel);
+                                shared.record_timing(
+                                    &session_id,
+                                    &req.method,
+                                    enqueued_at,
+                                    enqueued_at,
+                                    completed_at,
+                                );
+                                if let Some(cid) = req.id.clone() {
+                                    let resp = RpcResponse::ok(
+                                        cid,
+                                        json!({
+                                            "session": session_id,
+                                            "closed": true,
+                                            "was_suspended": true
+                                        }),
+                                    );
+                                    if write_ndjson(reader.get_mut(), &resp).is_err() {
+                                        break_connection = true;
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                if let Some(cid) = req.id.clone() {
+                                    let resp = RpcResponse::err(cid, err);
+                                    if write_ndjson(reader.get_mut(), &resp).is_err() {
+                                        break_connection = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    let route = match control.pool.route_request(&req.method, &req.params) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if let Some(cid) = req.id.clone() {
+                                let resp = RpcResponse::err(cid, err);
+                                if write_ndjson(reader.get_mut(), &resp).is_err() {
+                                    break_connection = true;
+                                }
+                            }
+                            break;
+                        }
+                    };
+
+                    let mut dispatch_req = req.clone();
+                    if route.strip_blend_path
+                        && let Some(obj) = dispatch_req.params.as_object_mut()
+                    {
+                        for key in ["blend_path", "blend", "file", "path", "filepath"] {
+                            obj.remove(key);
+                        }
+                    }
+                    let mutation_scope =
+                        classify_mutation_scope(&dispatch_req.method, &dispatch_req.params);
+
+                    if is_notification {
+                        let job = DispatchJob {
+                            request: dispatch_req,
+                            reply_tx: None,
+                            session_key: session_key.clone(),
+                            priority,
+                            enqueued_at,
+                            sched_enqueued_at: enqueued_at,
+                            mutation_guard: None,
+                            sequence_cont: None,
+                            bypass_memory_admission: false,
+                            retire_expected_gen: None,
+                            retire_wait_tx: None,
+                        };
+                        match control.pool.try_enqueue_active(
+                            route.worker_id,
+                            job,
+                            mutation_scope,
+                            enqueue_deadline,
+                        ) {
+                            Ok(()) => break,
+                            Err(SlotEnqueueError::RetryRoute) => {
+                                if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                                    control.pool.release_speculative_shared_claim(claimed_key);
+                                }
+                                if Instant::now() >= enqueue_deadline {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(SlotEnqueueError::Closed) => {
+                                if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                                    control.pool.release_speculative_shared_claim(claimed_key);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let (retire_wait_tx, retire_wait_rx) = if is_open_method {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        (Some(tx), Some(rx))
+                    } else {
+                        (None, None)
+                    };
+                    let job = DispatchJob {
+                        request: dispatch_req,
+                        reply_tx: Some(reply_tx),
+                        session_key: session_key.clone(),
+                        priority,
+                        enqueued_at,
+                        sched_enqueued_at: enqueued_at,
+                        mutation_guard: None,
+                        sequence_cont: None,
+                        bypass_memory_admission: false,
+                        retire_expected_gen: None,
+                        retire_wait_tx,
+                    };
+                    match control.pool.try_enqueue_active(
+                        route.worker_id,
+                        job,
+                        mutation_scope,
+                        enqueue_deadline,
+                    ) {
+                        Ok(()) => {
+                            pending_reply = Some((route, reply_rx, retire_wait_rx));
+                            break;
+                        }
+                        Err(SlotEnqueueError::RetryRoute) => {
+                            if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                                control.pool.release_speculative_shared_claim(claimed_key);
+                            }
+                            if Instant::now() >= enqueue_deadline {
+                                let resp = RpcResponse::err(
+                                    client_id.clone(),
+                                    RpcError::worker_unavailable(
+                                        "timed out waiting for worker transition to complete; retry shortly",
+                                    ),
+                                );
+                                if write_ndjson(reader.get_mut(), &resp).is_err() {
+                                    break_connection = true;
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(SlotEnqueueError::Closed) => {
+                            if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                                control.pool.release_speculative_shared_claim(claimed_key);
+                            }
+                            let resp = RpcResponse::err(
+                                client_id.clone(),
+                                RpcError::worker_unavailable("daemon shutting down"),
+                            );
+                            let _ = write_ndjson(reader.get_mut(), &resp);
+                            break_connection = true;
+                            break;
+                        }
+                    }
+                }
+
+                if break_connection {
+                    break;
+                }
+                let Some((route, reply_rx, retire_wait_rx)) = pending_reply else {
+                    continue;
+                };
+
+                match reply_rx.recv() {
+                    Ok(mut resp) => {
+                        if resp.is_ok() {
+                            if let Some(wait_rx) = retire_wait_rx
+                                && let Ok(close_rx) = wait_rx.try_recv()
+                            {
+                                let open_session = extract_session_id(&req.params);
+                                await_session_retire(close_rx, &open_session);
+                            }
+                        } else if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                            control.pool.release_speculative_shared_claim(claimed_key);
+                        }
+                        resp.id = client_id;
+                        if write_ndjson(reader.get_mut(), &resp).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(claimed_key) = route.claimed_shared_key.as_deref() {
+                            control.pool.release_speculative_shared_claim(claimed_key);
+                        }
+                        let resp = RpcResponse::err(
+                            client_id,
+                            RpcError::worker_unavailable("worker dispatcher terminated"),
+                        );
+                        let _ = write_ndjson(reader.get_mut(), &resp);
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(ProtoError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(ProtoError::Json(err)) => {
+                let resp = RpcResponse::err(RpcId::Null, RpcError::parse_error(err.to_string()));
+                if write_ndjson(reader.get_mut(), &resp).is_err() {
+                    break;
+                }
+            }
+            Err(ProtoError::FrameTooLarge { limit, actual }) => {
+                let resp = RpcResponse::err(
+                    RpcId::Null,
+                    RpcError::invalid_request(format!(
+                        "frame exceeds maximum {limit} bytes (got {actual})"
+                    )),
+                );
+                let _ = write_ndjson(reader.get_mut(), &resp);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+enum DispatchOutcome {
+    Complete(RpcResponse),
+    Requeue(DispatchJob),
+}
+
+struct WorkerDispatcher {
+    worker_id: usize,
+    supervisor: WorkerSupervisor,
+    memory_guard: MemoryGuard,
+    store: Arc<Mutex<AlbedoStore>>,
+    leases: LeaseManager,
+    session_heads: Arc<Mutex<HashMap<String, BlobHash>>>,
+    worker_commit_to_store: Arc<Mutex<HashMap<String, BlobHash>>>,
+    shared: Arc<SharedState>,
+    scheduler: Arc<FairScheduler>,
+    pool: Arc<WorkerPool>,
+    in_flight: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+impl WorkerDispatcher {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        worker_id: usize,
+        supervisor: WorkerSupervisor,
+        memory_guard: MemoryGuard,
+        store: Arc<Mutex<AlbedoStore>>,
+        leases: LeaseManager,
+        session_heads: Arc<Mutex<HashMap<String, BlobHash>>>,
+        worker_commit_to_store: Arc<Mutex<HashMap<String, BlobHash>>>,
+        shared: Arc<SharedState>,
+        scheduler: Arc<FairScheduler>,
+        pool: Arc<WorkerPool>,
+        in_flight: Arc<AtomicUsize>,
+        last_used_ms: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            worker_id,
+            supervisor,
+            memory_guard,
+            store,
+            leases,
+            session_heads,
+            worker_commit_to_store,
+            shared,
+            scheduler,
+            pool,
+            in_flight,
+            last_used_ms,
+        }
+    }
+
+    fn run(&mut self) {
+        while let Some(mut job) = self.scheduler.dequeue_for_worker(&self.in_flight) {
+            let is_continuation = job.sequence_cont.is_some();
+            let is_internal_retire = job.retire_expected_gen.is_some();
+            let dequeued_at = job
+                .sequence_cont
+                .as_ref()
+                .map(|c| c.initial_dequeued_at)
+                .unwrap_or_else(Instant::now);
+
+            if !is_continuation && !is_internal_retire {
+                self.shared.active_requests.fetch_add(1, Ordering::AcqRel);
+                self.shared.total_requests.fetch_add(1, Ordering::AcqRel);
+            }
+
+            let method = job.request.method.clone();
+            let timing_session = if classify_priority(&method) == PriorityClass::Control {
+                CONTROL_SESSION_KEY.to_owned()
+            } else {
+                extract_session_id(&job.request.params)
+            };
+            let enqueued_at = job.enqueued_at;
+            let outcome = self.dispatch_job(&mut job, dequeued_at);
+
+            match outcome {
+                DispatchOutcome::Requeue(cont_job) => {
+                    if let Err(closed_job) = self.scheduler.requeue_continuation(cont_job) {
+                        let completed_at = Instant::now();
+                        self.last_used_ms
+                            .store(self.shared.elapsed_ms(), Ordering::Release);
+                        if !is_internal_retire {
+                            self.shared.record_timing(
+                                &timing_session,
+                                &method,
+                                enqueued_at,
+                                dequeued_at,
+                                completed_at,
+                            );
+                            self.shared.active_requests.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(reply_tx) = closed_job.reply_tx {
+                            let id = closed_job.request.id.clone().unwrap_or(RpcId::Null);
+                            let _ = reply_tx.send(RpcResponse::err(
+                                id,
+                                RpcError::worker_unavailable("daemon shutting down"),
+                            ));
+                        }
+                    }
+                }
+                DispatchOutcome::Complete(resp) => {
+                    // Release mutation guard cleanly BEFORE replying so subsequent read-cache
+                    // checks see the updated revision immediately.
+                    if let Some(guard) = job.mutation_guard.take() {
+                        guard.complete(true);
+                    }
+                    let completed_at = Instant::now();
+                    self.last_used_ms
+                        .store(self.shared.elapsed_ms(), Ordering::Release);
+                    if !is_internal_retire {
+                        self.shared.record_timing(
+                            &timing_session,
+                            &method,
+                            enqueued_at,
+                            dequeued_at,
+                            completed_at,
+                        );
+                        self.shared.active_requests.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+
+                    if let Some(reply_tx) = job.reply_tx.take() {
+                        let retire_err = if is_internal_retire {
+                            resp.error.as_ref().map(|e| e.message.clone())
+                        } else {
+                            None
+                        };
+                        if reply_tx.send(resp).is_err()
+                            && let Some(msg) = retire_err
+                        {
+                            eprintln!(
+                                "[albedo-arbiter] warning: internal retirement session.close for '{}' on worker {} failed after waiter disconnected: {}",
+                                timing_session, self.worker_id, msg
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.supervisor.stop();
+    }
+
+    fn dispatch_job(&mut self, job: &mut DispatchJob, dequeued_at: Instant) -> DispatchOutcome {
+        let id = job.request.id.clone().unwrap_or(RpcId::Null);
+
+        if job.request.method == METHOD_RENDER_SEQUENCE {
+            return self.handle_render_sequence(id, job, dequeued_at);
+        }
+
+        let retire_wait_tx = job.retire_wait_tx.take();
+        let resp = self.handle_worker_method(
+            id,
+            &job.request,
+            job.bypass_memory_admission,
+            job.retire_expected_gen,
+            retire_wait_tx,
+        );
+        DispatchOutcome::Complete(resp)
+    }
 
     fn handle_render_sequence(
         &mut self,
@@ -1730,12 +4192,14 @@ impl WorkerDispatcher {
             },
         };
 
-        if is_first_chunk
-            && let Err(err) =
-                self.enforce_memory_admission(&job.request.method, &job.request.params)
-        {
-            return DispatchOutcome::Complete(RpcResponse::err(id, err));
-        }
+        let mut initial_reservation = if is_first_chunk && !job.bypass_memory_admission {
+            match self.enforce_memory_admission(&job.request.method, &job.request.params) {
+                Ok(guard) => Some(guard),
+                Err(err) => return DispatchOutcome::Complete(RpcResponse::err(id, err)),
+            }
+        } else {
+            None
+        };
 
         let explicit_checkpoint = job
             .request
@@ -1766,7 +4230,7 @@ impl WorkerDispatcher {
                 Some(k) if k < total_frames => Some(k),
                 Some(_) => None,
                 None if self.scheduler.has_other_session_work(&job.session_key)
-                    || self.active_sessions.len() > 1 =>
+                    || self.pool.worker_session_count(self.worker_id) > 1 =>
                 {
                     Some(1)
                 }
@@ -1809,7 +4273,9 @@ impl WorkerDispatcher {
             Err(err) => {
                 // Dropping `sequence_cont` best-effort unlinks any accumulated intermediate SHM files.
                 drop(job.sequence_cont.take());
-                self.shared.read_cache.invalidate_session(&session);
+                self.shared
+                    .read_cache
+                    .invalidate_session(self.worker_id, &session);
                 return DispatchOutcome::Complete(RpcResponse::err(id, err));
             }
         };
@@ -1817,13 +4283,17 @@ impl WorkerDispatcher {
 
         if !resp.is_ok() {
             drop(job.sequence_cont.take());
-            self.shared.read_cache.invalidate_session(&session);
+            self.shared
+                .read_cache
+                .invalidate_session(self.worker_id, &session);
             return DispatchOutcome::Complete(resp);
         }
 
         let Some(result_val) = resp.result.as_ref() else {
             if job.sequence_cont.take().is_some() {
-                self.shared.read_cache.invalidate_session(&session);
+                self.shared
+                    .read_cache
+                    .invalidate_session(self.worker_id, &session);
                 return DispatchOutcome::Complete(RpcResponse::err(
                     id,
                     RpcError::internal("sequence continuation chunk returned empty result payload"),
@@ -1847,6 +4317,7 @@ impl WorkerDispatcher {
                             started_at: dequeued_at,
                             initial_dequeued_at: dequeued_at,
                             cleanup_shm_on_drop: true,
+                            _memory_reservation: initial_reservation.take(),
                         })
                     });
                     if let Some(arr) = result_val.get("frames").and_then(Value::as_array) {
@@ -1873,13 +4344,18 @@ impl WorkerDispatcher {
                         sched_enqueued_at: Instant::now(),
                         mutation_guard: job.mutation_guard.take(),
                         sequence_cont: Some(cont),
+                        bypass_memory_admission: job.bypass_memory_admission,
+                        retire_expected_gen: None,
+                        retire_wait_tx: None,
                     };
                     return DispatchOutcome::Requeue(cont_job);
                 }
                 SequenceCheckpointStatus::Stalled(reason) => {
                     cleanup_sequence_shm_files(&[], Some(result_val));
                     drop(job.sequence_cont.take());
-                    self.shared.read_cache.invalidate_session(&session);
+                    self.shared
+                        .read_cache
+                        .invalidate_session(self.worker_id, &session);
                     return DispatchOutcome::Complete(RpcResponse::err(
                         id,
                         RpcError::internal(format!("render.sequence checkpoint aborted: {reason}")),
@@ -1900,7 +4376,9 @@ impl WorkerDispatcher {
             ) {
                 cleanup_sequence_shm_files(&cont.accumulated_frames, Some(result_val));
                 drop(cont);
-                self.shared.read_cache.invalidate_session(&session);
+                self.shared
+                    .read_cache
+                    .invalidate_session(self.worker_id, &session);
                 return DispatchOutcome::Complete(RpcResponse::err(
                     id,
                     RpcError::internal(format!("render.sequence merge aborted: {reason}")),
@@ -1925,7 +4403,9 @@ impl WorkerDispatcher {
                 validate_sequence_completion(&mut single_frames, result_val, total_frames, 0)
             {
                 cleanup_sequence_shm_files(&single_frames, Some(result_val));
-                self.shared.read_cache.invalidate_session(&session);
+                self.shared
+                    .read_cache
+                    .invalidate_session(self.worker_id, &session);
                 return DispatchOutcome::Complete(RpcResponse::err(
                     id,
                     RpcError::internal(format!("render.sequence chunk aborted: {reason}")),
@@ -1933,12 +4413,40 @@ impl WorkerDispatcher {
             }
         }
 
-        self.post_process_success(&job.request, &mut resp);
+        self.post_process_success(&job.request, &mut resp, false, None);
+        drop(initial_reservation);
         DispatchOutcome::Complete(resp)
     }
 
-    fn handle_worker_method(&mut self, id: RpcId, req: &RpcRequest) -> RpcResponse {
+    fn handle_worker_method(
+        &mut self,
+        id: RpcId,
+        req: &RpcRequest,
+        bypass_memory_admission: bool,
+        retire_expected_gen: Option<u64>,
+        retire_wait_tx: Option<mpsc::SyncSender<mpsc::Receiver<RpcResponse>>>,
+    ) -> RpcResponse {
         let session = extract_session_id(&req.params);
+        let is_internal_retire = retire_expected_gen.is_some();
+
+        // Guard against stale A->B->A retirement closing a session that has since bounced back
+        // onto this worker or advanced to a newer generation.
+        if let Some(expected_gen) = retire_expected_gen
+            && !self
+                .pool
+                .should_execute_internal_retire(self.worker_id, &session, expected_gen)
+        {
+            return RpcResponse::ok(
+                id,
+                json!({
+                    "session": session,
+                    "closed": false,
+                    "skipped": true,
+                    "reason": "stale_retirement_generation",
+                }),
+            );
+        }
+
         let bypass_cache = req
             .params
             .get("bypass_cache")
@@ -1948,10 +4456,12 @@ impl WorkerDispatcher {
         // Secondary read-cache hit check on the dispatcher thread (deduplicates concurrent cold misses).
         if !bypass_cache
             && is_read_cacheable_method(&req.method)
-            && let Some(cached) =
-                self.shared
-                    .read_cache
-                    .lookup_at_current_rev(&session, &req.method, &req.params)
+            && let Some(cached) = self.shared.read_cache.lookup_at_current_rev(
+                self.worker_id,
+                &session,
+                &req.method,
+                &req.params,
+            )
         {
             self.shared.read_cache_hits.fetch_add(1, Ordering::AcqRel);
             return RpcResponse::ok(id, cached);
@@ -1969,14 +4479,21 @@ impl WorkerDispatcher {
             }
         }
 
-        if is_heavy_method(&req.method)
-            && let Err(err) = self.enforce_memory_admission(&req.method, &req.params)
-        {
-            return RpcResponse::err(id, err);
-        }
+        let mem_reservation = if !bypass_memory_admission && is_heavy_method(&req.method) {
+            match self.enforce_memory_admission(&req.method, &req.params) {
+                Ok(guard) => Some(guard),
+                Err(err) => return RpcResponse::err(id, err),
+            }
+        } else {
+            None
+        };
 
         let rev_before = if is_read_cacheable_method(&req.method) {
-            Some(self.shared.read_cache.current_revision(&session))
+            Some(
+                self.shared
+                    .read_cache
+                    .current_revision(self.worker_id, &session),
+            )
         } else {
             None
         };
@@ -1986,11 +4503,13 @@ impl WorkerDispatcher {
             Err(err) => {
                 if matches!(
                     classify_mutation_scope(&req.method, &req.params),
-                    Some(MutationScope::AllSessions)
+                    Some(MutationScope::AllSessions | MutationScope::Worker(_))
                 ) {
-                    self.shared.read_cache.invalidate_all();
+                    self.shared.read_cache.invalidate_worker(self.worker_id);
                 } else if req.method.starts_with("render") {
-                    self.shared.read_cache.invalidate_session(&session);
+                    self.shared
+                        .read_cache
+                        .invalidate_session(self.worker_id, &session);
                 }
                 return RpcResponse::err(id, err);
             }
@@ -1999,14 +4518,15 @@ impl WorkerDispatcher {
 
         if matches!(
             classify_mutation_scope(&req.method, &req.params),
-            Some(MutationScope::AllSessions)
+            Some(MutationScope::AllSessions | MutationScope::Worker(_))
         ) {
-            self.shared.read_cache.invalidate_all();
+            self.shared.read_cache.invalidate_worker(self.worker_id);
         }
 
         if resp.is_ok() {
             if let (Some(rev), Some(result_val)) = (rev_before, resp.result.as_ref()) {
                 self.shared.read_cache.insert_if_revision_matches(
+                    self.worker_id,
                     &session,
                     rev,
                     &req.method,
@@ -2014,76 +4534,148 @@ impl WorkerDispatcher {
                     result_val.clone(),
                 );
             }
-            self.post_process_success(req, &mut resp);
+            self.post_process_success(req, &mut resp, is_internal_retire, retire_wait_tx);
         } else if req.method.starts_with("render") {
             // Defensively invalidate cache if a render errored mid-way before restoring state.
-            self.shared.read_cache.invalidate_session(&session);
+            self.shared
+                .read_cache
+                .invalidate_session(self.worker_id, &session);
         }
+        drop(mem_reservation);
         resp
     }
 
-    fn enforce_memory_admission(&mut self, method: &str, params: &Value) -> Result<(), RpcError> {
+    fn enforce_memory_admission(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<MemoryReservationGuard, RpcError> {
         let extra = estimate_request_extra_bytes(method, params);
-        let worker_pid = self.current_worker_pid();
-        let decision =
-            self.memory_guard
-                .check_admission_for_pids(self.shared.daemon_pid, worker_pid, extra);
+        let pool_pids = self.pool.worker_pids();
+        let initial_status = self
+            .memory_guard
+            .sample_pool(self.shared.daemon_pid, &pool_pids);
+        let (_decision, _reserved_before, maybe_guard) = self.pool.memory_reservations.try_admit(
+            &self.memory_guard,
+            initial_status.total_phys_footprint_bytes,
+            extra,
+            false,
+        );
+        if let Some(guard) = maybe_guard {
+            return Ok(guard);
+        }
 
-        match decision {
-            AdmissionDecision::Allow => Ok(()),
-            AdmissionDecision::AllowWithEvict { .. } => {
+        // 1) First, checkpoint and evict coldest idle private workers across the pool.
+        let mut evicted_private_workers = 0u64;
+        let soft_limit = self
+            .memory_guard
+            .policy()
+            .soft_limit_bytes(self.memory_guard.system_total_ram_bytes());
+        while self
+            .pool
+            .evict_coldest_idle_private_worker(Some(self.worker_id))
+        {
+            evicted_private_workers += 1;
+            let after_evict = self
+                .memory_guard
+                .sample_pool(self.shared.daemon_pid, &self.pool.worker_pids());
+            let (_, _, after_guard) = self.pool.memory_reservations.try_admit(
+                &self.memory_guard,
+                after_evict.total_phys_footprint_bytes,
+                extra,
+                false,
+            );
+            if let Some(guard) = after_guard {
+                return Ok(guard);
+            }
+            let current_reserved = self.pool.memory_reservations.current_reserved_bytes();
+            if after_evict
+                .total_phys_footprint_bytes
+                .saturating_add(current_reserved)
+                .saturating_add(extra)
+                < soft_limit
+            {
+                break;
+            }
+        }
+
+        // 2) Re-check unified pool memory (+ in-flight reservations) after any evictions.
+        let post_evict_status = self
+            .memory_guard
+            .sample_pool(self.shared.daemon_pid, &self.pool.worker_pids());
+        let (recheck, _, recheck_guard) = self.pool.memory_reservations.try_admit(
+            &self.memory_guard,
+            post_evict_status.total_phys_footprint_bytes,
+            extra,
+            false,
+        );
+        if let Some(guard) = recheck_guard {
+            return Ok(guard);
+        }
+
+        // 3) Run in-worker GC / blob store eviction when still above soft watermark.
+        if matches!(recheck, AdmissionDecision::AllowWithEvict { .. }) {
+            if evicted_private_workers == 0 {
                 self.shared
                     .evictions_triggered
                     .fetch_add(1, Ordering::AcqRel);
-                self.trigger_soft_eviction();
-
-                // Re-check hard watermark after eviction.
-                let after = self.memory_guard.check_admission_for_pids(
-                    self.shared.daemon_pid,
-                    self.current_worker_pid(),
-                    extra,
-                );
-                if let AdmissionDecision::Reject {
-                    current_bytes,
-                    limit_bytes,
-                    reason,
-                } = after
-                {
-                    self.shared
-                        .rejected_memory_requests
-                        .fetch_add(1, Ordering::AcqRel);
-                    return Err(RpcError::memory_budget(
-                        reason,
-                        json!({
-                            "method": method,
-                            "current_bytes": current_bytes,
-                            "limit_bytes": limit_bytes,
-                            "estimated_extra_bytes": extra,
-                            "after_eviction": true
-                        }),
-                    ));
-                }
-                Ok(())
             }
+            self.trigger_soft_eviction();
+        }
+
+        // 4) Atomically enforce unified 72% hard watermark across daemon + ALL active workers
+        //    + helpers + in-flight reserved bytes, reserving `extra` on admit.
+        let final_status = self
+            .memory_guard
+            .sample_pool(self.shared.daemon_pid, &self.pool.worker_pids());
+        let (final_decision, reserved_before, final_guard) =
+            self.pool.memory_reservations.try_admit(
+                &self.memory_guard,
+                final_status.total_phys_footprint_bytes,
+                extra,
+                true,
+            );
+        if let Some(guard) = final_guard {
+            return Ok(guard);
+        }
+
+        let (current_bytes, limit_bytes, reason) = match final_decision {
             AdmissionDecision::Reject {
                 current_bytes,
                 limit_bytes,
                 reason,
-            } => {
-                self.shared
-                    .rejected_memory_requests
-                    .fetch_add(1, Ordering::AcqRel);
-                Err(RpcError::memory_budget(
-                    reason,
-                    json!({
-                        "method": method,
-                        "current_bytes": current_bytes,
-                        "limit_bytes": limit_bytes,
-                        "estimated_extra_bytes": extra
-                    }),
-                ))
-            }
-        }
+            } => (current_bytes, limit_bytes, reason),
+            _ => (
+                final_status
+                    .total_phys_footprint_bytes
+                    .saturating_add(reserved_before),
+                self.memory_guard
+                    .policy()
+                    .hard_limit_bytes(self.memory_guard.system_total_ram_bytes()),
+                "memory admission rejected".to_owned(),
+            ),
+        };
+        self.shared
+            .rejected_memory_requests
+            .fetch_add(1, Ordering::AcqRel);
+        let active_workers = self.pool.worker_pids().len();
+        Err(RpcError::memory_budget(
+            reason,
+            json!({
+                "method": method,
+                "current_bytes": current_bytes,
+                "pool_footprint_bytes": final_status.total_phys_footprint_bytes,
+                "in_flight_reserved_bytes": reserved_before,
+                "limit_bytes": limit_bytes,
+                "estimated_extra_bytes": extra,
+                "active_workers": active_workers,
+                "max_workers": self.pool.max_workers(),
+                "evicted_private_workers": evicted_private_workers,
+                "deferred": true,
+                "reason": "hard_watermark_exceeded",
+                "after_eviction": true
+            }),
+        ))
     }
 
     fn trigger_soft_eviction(&mut self) {
@@ -2103,10 +4695,18 @@ impl WorkerDispatcher {
             );
             let _ = self.supervisor.forward(&evict_req);
         }
-        let _ = self.store.evict_unreferenced_blobs();
+        if let Ok(store) = self.store.lock() {
+            let _ = store.evict_unreferenced_blobs();
+        }
     }
 
-    fn post_process_success(&mut self, req: &RpcRequest, resp: &mut RpcResponse) {
+    fn post_process_success(
+        &mut self,
+        req: &RpcRequest,
+        resp: &mut RpcResponse,
+        is_internal_retire: bool,
+        retire_wait_tx: Option<mpsc::SyncSender<mpsc::Receiver<RpcResponse>>>,
+    ) {
         let Some(result) = resp.result.as_mut() else {
             return;
         };
@@ -2115,14 +4715,22 @@ impl WorkerDispatcher {
             METHOD_PING | METHOD_HEALTH => {
                 self.sync_sessions_from_value(result);
             }
-            METHOD_SESSION_OPEN => {
+            METHOD_SESSION_OPEN | "scene.open" => {
                 let session = req
                     .params
                     .get("session")
                     .and_then(Value::as_str)
                     .or_else(|| result.get("session").and_then(Value::as_str))
                     .unwrap_or(DEFAULT_SESSION);
-                self.active_sessions.insert(session.to_owned());
+                let project_key = compute_open_project_key(session, &req.params);
+                let blend_path = extract_blend_path_param(&req.params);
+                if let Some(close_rx) =
+                    self.pool
+                        .commit_session_open(self.worker_id, session, project_key, blend_path)
+                    && let Some(wait_tx) = retire_wait_tx
+                {
+                    let _ = wait_tx.send(close_rx);
+                }
             }
             METHOD_SESSION_CLOSE => {
                 let session = req
@@ -2130,8 +4738,13 @@ impl WorkerDispatcher {
                     .get("session")
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_SESSION);
-                self.active_sessions.remove(session);
-                self.leases.clear_session(session);
+                if is_internal_retire {
+                    self.pool
+                        .register_retired_session_close(self.worker_id, session);
+                } else {
+                    self.pool.register_session_close(self.worker_id, session);
+                    self.leases.clear_session(session);
+                }
             }
             METHOD_BRANCH_SNAPSHOT => {
                 let session = req
@@ -2146,7 +4759,11 @@ impl WorkerDispatcher {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let parent = self.session_heads.get(&session).cloned();
+                let parent = self
+                    .session_heads
+                    .lock()
+                    .ok()
+                    .and_then(|h| h.get(&session).cloned());
 
                 let mut blobs = BTreeMap::new();
                 if let Some(blob_map) = result.get("blobs").and_then(Value::as_object) {
@@ -2157,14 +4774,19 @@ impl WorkerDispatcher {
                     }
                 }
 
-                if let Ok(commit) =
-                    self.store
+                let commit_res = self.store.lock().ok().and_then(|store| {
+                    store
                         .commit_branch(&session, &label, parent.as_ref(), result, &blobs)
-                {
-                    self.session_heads.insert(session, commit.root_hash.clone());
-                    if let Some(worker_cid) = result.get("commit_id").and_then(Value::as_str) {
-                        self.worker_commit_to_store
-                            .insert(worker_cid.to_owned(), commit.root_hash.clone());
+                        .ok()
+                });
+                if let Some(commit) = commit_res {
+                    if let Ok(mut heads) = self.session_heads.lock() {
+                        heads.insert(session, commit.root_hash.clone());
+                    }
+                    if let Some(worker_cid) = result.get("commit_id").and_then(Value::as_str)
+                        && let Ok(mut map) = self.worker_commit_to_store.lock()
+                    {
+                        map.insert(worker_cid.to_owned(), commit.root_hash.clone());
                     }
                     if let Some(obj) = result.as_object_mut() {
                         obj.insert(
@@ -2180,10 +4802,11 @@ impl WorkerDispatcher {
                 let to_id = req.params.get("to").and_then(Value::as_str);
                 if let (Some(from_raw), Some(to_raw)) = (from_id, to_id)
                     && let (Some(from_hash), Some(to_hash)) = (
-                        self.resolve_store_commit(from_raw),
-                        self.resolve_store_commit(to_raw),
+                        resolve_store_commit_shared(&self.worker_commit_to_store, from_raw),
+                        resolve_store_commit_shared(&self.worker_commit_to_store, to_raw),
                     )
-                    && let Ok(diff) = self.store.diff_commits(&from_hash, &to_hash)
+                    && let Ok(store) = self.store.lock()
+                    && let Ok(diff) = store.diff_commits(&from_hash, &to_hash)
                     && let Ok(diff_val) = serde_json::to_value(diff)
                     && let Some(obj) = result.as_object_mut()
                 {
@@ -2194,31 +4817,20 @@ impl WorkerDispatcher {
         }
     }
 
-    fn resolve_store_commit(&self, raw: &str) -> Option<BlobHash> {
-        if let Some(mapped) = self.worker_commit_to_store.get(raw) {
-            return Some(mapped.clone());
-        }
-        BlobHash::from_hex(raw).ok()
-    }
-
     fn sync_sessions_from_value(&mut self, val: &Value) {
         if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
-            self.active_sessions.clear();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    self.active_sessions.insert(s.to_owned());
-                }
-            }
+            let sessions: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            self.pool.sync_worker_sessions(self.worker_id, &sessions);
         }
-    }
-
-    fn current_worker_pid(&self) -> Option<u32> {
-        let pid = self.shared.worker_pid.load(Ordering::Acquire);
-        if pid == 0 { None } else { Some(pid) }
     }
 }
 
 struct WorkerSupervisor {
+    worker_id: usize,
     command: WorkerCommand,
     worker_socket: PathBuf,
     ready_timeout: Duration,
@@ -2226,6 +4838,7 @@ struct WorkerSupervisor {
     verbose: bool,
     system_total_ram_bytes: u64,
     shared: Arc<SharedState>,
+    worker_pid: Arc<AtomicU32>,
     child: Option<Child>,
     client: Option<UnixRpcClient>,
     next_worker_req_id: i64,
@@ -2234,7 +4847,9 @@ struct WorkerSupervisor {
 }
 
 impl WorkerSupervisor {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        worker_id: usize,
         command: WorkerCommand,
         worker_socket: PathBuf,
         ready_timeout: Duration,
@@ -2242,8 +4857,10 @@ impl WorkerSupervisor {
         verbose: bool,
         system_total_ram_bytes: u64,
         shared: Arc<SharedState>,
+        worker_pid: Arc<AtomicU32>,
     ) -> Self {
         Self {
+            worker_id,
             command,
             worker_socket,
             ready_timeout,
@@ -2251,11 +4868,19 @@ impl WorkerSupervisor {
             verbose,
             system_total_ram_bytes,
             shared,
+            worker_pid,
             child: None,
             client: None,
             next_worker_req_id: 1,
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             initial_sessions: Vec::new(),
+        }
+    }
+
+    fn store_pid(&self, pid: u32) {
+        self.worker_pid.store(pid, Ordering::Release);
+        if self.worker_id == 0 {
+            self.shared.worker_pid.store(pid, Ordering::Release);
         }
     }
 
@@ -2272,7 +4897,7 @@ impl WorkerSupervisor {
             Ok(Some(_)) | Err(_) => {
                 self.child = None;
                 self.client = None;
-                self.shared.worker_pid.store(0, Ordering::Release);
+                self.store_pid(0);
                 false
             }
         }
@@ -2287,8 +4912,8 @@ impl WorkerSupervisor {
 
     fn restart_worker(&mut self) -> Result<(), RpcError> {
         self.stop();
-        // A fresh Blender process resets all in-memory scenes; drop cached read responses.
-        self.shared.read_cache.invalidate_all();
+        // A fresh Blender process resets all in-memory scenes on this worker; drop its cached reads.
+        self.shared.read_cache.invalidate_worker(self.worker_id);
         self.shared.worker_restarts.fetch_add(1, Ordering::AcqRel);
         self.spawn_and_connect()
             .map_err(|err| RpcError::worker_unavailable(err.to_string()))
@@ -2368,7 +4993,7 @@ impl WorkerSupervisor {
             .map_err(|err| ArbiterError::WorkerStartup(format!("failed to spawn worker: {err}")))?;
 
         let pid = child.id();
-        self.shared.worker_pid.store(pid, Ordering::Release);
+        self.store_pid(pid);
 
         if let Some(stderr) = child.stderr.take() {
             let tail = Arc::clone(&self.stderr_tail);
@@ -2401,7 +5026,7 @@ impl WorkerSupervisor {
                 && let Ok(Some(exit_status)) = child.try_wait()
             {
                 self.child = None;
-                self.shared.worker_pid.store(0, Ordering::Release);
+                self.store_pid(0);
                 return Err(ArbiterError::WorkerStartup(format!(
                     "worker exited prematurely with {exit_status}; stderr:\n{}",
                     self.recent_stderr()
@@ -2518,7 +5143,7 @@ impl WorkerSupervisor {
                 }
             }
         }
-        self.shared.worker_pid.store(0, Ordering::Release);
+        self.store_pid(0);
         let _ = fs::remove_file(&self.worker_socket);
     }
 
@@ -2527,6 +5152,12 @@ impl WorkerSupervisor {
             .lock()
             .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
+    }
+}
+
+impl Drop for WorkerSupervisor {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -2869,7 +5500,21 @@ signal.signal(signal.SIGINT, handle_term)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--socket", required=True)
+parser.add_argument("--startup-delay-ms", type=float, default=0.0)
+parser.add_argument("--fail-once-marker", default="")
 args = parser.parse_args()
+
+if args.fail_once_marker and os.path.exists(args.fail_once_marker):
+    try:
+        os.unlink(args.fail_once_marker)
+    except OSError:
+        pass
+    sys.stderr.write("mock worker failing startup once on marker\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+if args.startup_delay_ms > 0:
+    time.sleep(args.startup_delay_ms / 1000.0)
 
 if os.path.exists(args.socket):
     os.unlink(args.socket)
@@ -2880,6 +5525,9 @@ srv.listen(8)
 srv.settimeout(0.1)
 
 sessions = {"default"}
+session_state = {"default": {"blend_path": None, "edits": []}}
+fail_export_sessions = set()
+export_delay_ms = {}
 evictions = 0
 commit_seq = 0
 in_flight = 0
@@ -2898,23 +5546,50 @@ def dispatch(method, params):
         if method == "health":
             return {"pid": os.getpid(), "sessions": sorted(sessions), "evictions": evictions}
         if method == "session.open":
+            if params.get("mock_fail"):
+                return {"error_code": -32000, "error_message": str(params.get("mock_fail_msg") or "mock session.open failure")}
             sess = params.get("session", "default")
+            bp = params.get("blend_path")
+            edits = []
+            if bp and os.path.isfile(str(bp)):
+                try:
+                    with open(str(bp), "rb") as f:
+                        loaded = json.loads(f.read().decode("utf-8"))
+                    if isinstance(loaded, dict) and loaded.get("albedo_mock_checkpoint"):
+                        edits = list(loaded.get("edits") or [])
+                except Exception:
+                    pass
+            elif not params.get("reset", True) and sess in session_state:
+                edits = list(session_state[sess].get("edits") or [])
             sessions.add(sess)
-            return {"session": sess, "scene_name": f"albedo_sess_{sess}", "objects": 1, "elapsed_ms": 0.5}
+            session_state[sess] = {"blend_path": bp, "edits": edits}
+            return {
+                "session": sess,
+                "scene_name": f"albedo_sess_{sess}",
+                "objects": 1,
+                "elapsed_ms": 0.5,
+                "worker_pid": os.getpid(),
+                "blend_path": bp,
+            }
         if method == "session.close":
             sess = params.get("session", "default")
             sessions.discard(sess)
+            session_state.pop(sess, None)
             return {"session": sess, "closed": True}
         if method == "memory.evict":
             evictions += 1
             return {"evicted": True, "evictions": evictions}
         if method == "scene.inspect":
             inspect_calls += 1
+            sess = params.get("session", "default")
+            st = session_state.get(sess, {"blend_path": None, "edits": []})
             return {
-                "session": params.get("session", "default"),
+                "session": sess,
                 "include_materials": params.get("include_materials", True),
                 "worker_calls": inspect_calls,
                 "worker_pid": os.getpid(),
+                "blend_path": st.get("blend_path"),
+                "edits": list(st.get("edits") or []),
             }
         if method == "scene.skeleton":
             skeleton_calls += 1
@@ -3021,7 +5696,50 @@ def dispatch(method, params):
         if method == "solve_lighting":
             return {"lights": params.get("lights") or ["Key", "Rim"], "solved_weights": [1.4, 0.4], "solve_ms": 1.0}
         if method == "scene.apply_ir":
-            return {"applied": len(params.get("ops") or []), "session": params.get("session", "default")}
+            sleep_s = float(params.get("sleep_ms", 0.0)) / 1000.0
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+            sess = params.get("session", "default")
+            ops = list(params.get("ops") or [])
+            st = session_state.setdefault(sess, {"blend_path": None, "edits": []})
+            st["edits"].extend(ops)
+            return {"applied": len(ops), "session": sess, "worker_pid": os.getpid()}
+        if method == "export":
+            sess = params.get("session", "default")
+            fmt = str(params.get("format", "glb"))
+            out_path = str(params.get("output_path", ""))
+            delay_ms = export_delay_ms.get(sess, 0.0)
+            if delay_ms > 0.0:
+                time.sleep(delay_ms / 1000.0)
+            if sess in fail_export_sessions:
+                return {"error_code": -32000, "error_message": f"mock export failure for {sess}"}
+            if not out_path:
+                return {"error_code": -32602, "error_message": "export requires output_path"}
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            st = session_state.get(sess, {"blend_path": None, "edits": []})
+            payload = json.dumps({
+                "albedo_mock_checkpoint": True,
+                "session": sess,
+                "edits": list(st.get("edits") or []),
+                "orig_blend_path": st.get("blend_path"),
+            }).encode("utf-8")
+            with open(out_path, "wb") as f:
+                f.write(payload)
+            return {
+                "output_path": os.path.abspath(out_path),
+                "format": fmt,
+                "bytes": len(payload),
+                "elapsed_ms": 0.3,
+            }
+        if method == "test.fail_export":
+            sess = params.get("session", "default")
+            if params.get("fail", True):
+                fail_export_sessions.add(sess)
+            else:
+                fail_export_sessions.discard(sess)
+            if "delay_ms" in params:
+                export_delay_ms[sess] = float(params["delay_ms"])
+            return {"ok": True, "session": sess, "fail": sess in fail_export_sessions}
         if method == "solve_constraints":
             return {"object": params.get("object"), "converged": True}
         if method == "agent.optimize_until":
@@ -3029,7 +5747,8 @@ def dispatch(method, params):
         if method == "branch.snapshot":
             commit_seq += 1
             cid = f"c-{commit_seq}"
-            return {"commit_id": cid, "label": params.get("label", ""), "state": {"step": commit_seq}, "elapsed_ms": 0.2}
+            call_log.append(f"snapshot:{params.get('session', 'default')}:{params.get('label', '')}")
+            return {"commit_id": cid, "label": params.get("label", ""), "state": {"step": commit_seq}, "elapsed_ms": 0.2, "worker_pid": os.getpid()}
         if method == "branch.checkout":
             return {"commit_id": params.get("commit_id"), "restored": True}
         if method == "branch.diff":
@@ -3120,6 +5839,7 @@ if os.path.exists(args.socket):
                 store_dir: self.store_dir.clone(),
                 memory_policy: MemoryPolicy::default(),
                 override_total_ram_bytes: None,
+                max_workers: 1,
                 worker_ready_timeout: Duration::from_secs(10),
                 worker_request_timeout: Duration::from_secs(10),
                 respect_signals: false,
@@ -3683,6 +6403,7 @@ if os.path.exists(args.socket):
             queue_wait_latency: Mutex::new(LatencyTracker::default()),
             exec_latency: Mutex::new(LatencyTracker::default()),
             last_timing: Mutex::new(RpcTimingTelemetry::default()),
+            session_metrics: Mutex::new(BTreeMap::new()),
             read_cache: Arc::new(ReadOnlyCache::new()),
         })
     }
@@ -3699,6 +6420,9 @@ if os.path.exists(args.socket):
             sched_enqueued_at: ts,
             mutation_guard: None,
             sequence_cont: None,
+            bypass_memory_admission: false,
+            retire_expected_gen: None,
+            retire_wait_tx: None,
         }
     }
 
@@ -3793,6 +6517,51 @@ if os.path.exists(args.socket):
         assert_eq!(promoted.request.id, Some(RpcId::Number(300)));
         let _ = sched.dequeue().expect("fresh");
         assert_eq!(shared.scheduler_fair_enqueued.load(Ordering::Acquire), 18);
+
+        // 5) Fast-edit burst guarantee: after promoting an aged Heavy job, all waiting Fast edits
+        //    (up to MAX_CONSECUTIVE_HIGHER_PRIORITY) drain before another aged Heavy job cuts in.
+        sched
+            .enqueue(make_sched_job(
+                400,
+                "render",
+                "aged_h0",
+                STARVATION_AGE_THRESHOLD + Duration::from_millis(80),
+            ))
+            .ok();
+        sched
+            .enqueue(make_sched_job(
+                401,
+                "render",
+                "aged_h1",
+                STARVATION_AGE_THRESHOLD + Duration::from_millis(70),
+            ))
+            .ok();
+        for i in 0..4 {
+            sched
+                .enqueue(make_sched_job(
+                    500 + i,
+                    "scene.apply_ir",
+                    &format!("edit_s{i}"),
+                    Duration::ZERO,
+                ))
+                .ok();
+        }
+        let mut burst_ids = Vec::new();
+        for _ in 0..6 {
+            burst_ids.push(sched.dequeue().expect("burst").request.id);
+        }
+        assert_eq!(burst_ids[0], Some(RpcId::Number(400)));
+        assert_eq!(
+            &burst_ids[1..5],
+            &[
+                Some(RpcId::Number(500)),
+                Some(RpcId::Number(501)),
+                Some(RpcId::Number(502)),
+                Some(RpcId::Number(503)),
+            ],
+            "all 4 waiting edits must drain before second aged heavy job runs; got {burst_ids:?}"
+        );
+        assert_eq!(burst_ids[5], Some(RpcId::Number(401)));
     }
 
     #[test]
@@ -4214,6 +6983,9 @@ if os.path.exists(args.socket):
             sched_enqueued_at: orig_enqueued,
             mutation_guard: None,
             sequence_cont: None,
+            bypass_memory_admission: false,
+            retire_expected_gen: None,
+            retire_wait_tx: None,
         };
 
         // Competing session B queues a Fast verify (10ms old) and competing session C queues
@@ -4357,7 +7129,7 @@ if os.path.exists(args.socket):
                 METHOD_SESSION_OPEN,
                 &json!({"session": "s1", "reset": false})
             ),
-            Some(MutationScope::Session("s1".to_owned())),
+            Some(MutationScope::Session(0, "s1".to_owned())),
             "blank session.open without blend path remains session-scoped"
         );
 
@@ -4573,5 +7345,1295 @@ if os.path.exists(args.socket):
         }
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn bounded_worker_pool_validates_max_workers_bounds() {
+        let env0 = TestEnv::new("pool0");
+        let mut cfg0 = env0.config();
+        cfg0.max_workers = 0;
+        assert!(ArbiterDaemon::start(cfg0).is_err());
+
+        let env9 = TestEnv::new("pool9");
+        let mut cfg9 = env9.config();
+        cfg9.max_workers = MAX_WORKERS_LIMIT + 1;
+        assert!(ArbiterDaemon::start(cfg9).is_err());
+    }
+
+    #[test]
+    fn bounded_worker_pool_isolates_private_projects_and_shares_matching_project_id() {
+        let env = TestEnv::new("pooliso");
+        let mut cfg = env.config();
+        cfg.max_workers = 3;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start pool daemon");
+        let sock = handle.client_socket().to_path_buf();
+
+        let mut c = UnixRpcClient::connect(&sock).expect("connect");
+
+        // Initial pool starts lazily with only the shared worker (worker 0).
+        let init_status: ArbiterStatus = c
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("init status");
+        assert_eq!(init_status.worker_pool.active_workers, 1);
+        assert_eq!(init_status.worker_pool.max_workers, 3);
+
+        // 1) Shared session stays on worker 0.
+        let s_shared = c
+            .call(
+                "session.open",
+                json!({"session": "shared_a", "isolation": "shared"}),
+            )
+            .expect("open shared_a");
+        let pid0 = s_shared["worker_pid"].as_u64().expect("pid0");
+
+        // 2) Two sessions with the same project_id share ONE warm private worker (worker 1).
+        let p_a1 = c
+            .call(
+                "session.open",
+                json!({"session": "alpha_1", "isolation": "private", "project_id": "alpha"}),
+            )
+            .expect("open alpha_1");
+        let pid1 = p_a1["worker_pid"].as_u64().expect("pid1");
+        assert_ne!(pid1, pid0, "private project must use a separate worker PID");
+
+        let p_a2 = c
+            .call(
+                "session.open",
+                json!({"session": "alpha_2", "project_id": "alpha"}),
+            )
+            .expect("open alpha_2");
+        assert_eq!(
+            p_a2["worker_pid"].as_u64(),
+            Some(pid1),
+            "sessions sharing project_id must share the warm private worker"
+        );
+
+        // 3) Independent private session gets worker 2.
+        let p_b = c
+            .call(
+                "session.open",
+                json!({"session": "beta", "isolation": "private"}),
+            )
+            .expect("open beta");
+        let pid2 = p_b["worker_pid"].as_u64().expect("pid2");
+        assert_ne!(pid2, pid0);
+        assert_ne!(pid2, pid1);
+
+        let full_status: ArbiterStatus = c
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("full status");
+        assert_eq!(full_status.worker_pool.active_workers, 3);
+        assert_eq!(full_status.worker_pool.max_workers, 3);
+        assert_eq!(
+            full_status.worker_pool.total_workers_phys_footprint_bytes,
+            full_status.memory.worker_phys_footprint_bytes
+        );
+        assert!(full_status.worker_pool.total_workers_phys_footprint_bytes > 0);
+
+        // 4) Cross-worker read-cache isolation: opening a .blend file on private worker alpha
+        //    must NOT invalidate shared_a's read cache on worker 0.
+        let sh_ins1 = c
+            .call("scene.inspect", json!({"session": "shared_a"}))
+            .expect("shared_a inspect 1");
+        assert_eq!(sh_ins1["worker_calls"], json!(1));
+        c.call(
+            "session.open",
+            json!({"session": "alpha_1", "isolation": "private", "project_id": "alpha", "blend_path": "/tmp/alpha.blend"}),
+        )
+        .expect("alpha_1 blend open");
+        let sh_ins2 = c
+            .call("scene.inspect", json!({"session": "shared_a"}))
+            .expect("shared_a inspect 2 still cached");
+        assert_eq!(sh_ins2["worker_calls"], json!(1));
+
+        // 5) Prove true parallel execution across private workers 1 & 2, AND verify saturation
+        //    rejection when requesting a 4th explicit private worker while all private workers are busy.
+        let s1 = sock.clone();
+        let s2 = sock.clone();
+        let t_start = Instant::now();
+        let t1 = thread::spawn(move || {
+            let mut c1 = UnixRpcClient::connect(&s1).expect("c1");
+            c1.call(
+                "render",
+                json!({"session": "alpha_1", "output_path": "a.png", "sleep_ms": 140.0}),
+            )
+            .expect("alpha render")
+        });
+        let t2 = thread::spawn(move || {
+            let mut c2 = UnixRpcClient::connect(&s2).expect("c2");
+            c2.call(
+                "render",
+                json!({"session": "beta", "output_path": "b.png", "sleep_ms": 140.0}),
+            )
+            .expect("beta render")
+        });
+
+        thread::sleep(Duration::from_millis(30));
+        let sat_err = c
+            .call(
+                "session.open",
+                json!({"session": "gamma", "isolation": "private"}),
+            )
+            .expect_err("4th private worker must fail while workers 1 and 2 are busy");
+        match sat_err {
+            ProtoError::Rpc(RpcError {
+                code,
+                data: Some(data),
+                ..
+            }) => {
+                assert_eq!(code, albedo_proto::ERR_WORKER_UNAVAILABLE);
+                assert_eq!(data["reason"], json!("worker_pool_saturated"));
+                assert_eq!(data["active_workers"], json!(3));
+                assert_eq!(data["max_workers"], json!(3));
+            }
+            other => panic!("expected worker_pool_saturated error, got {other:?}"),
+        }
+
+        let _ = t1.join().expect("t1 done");
+        let _ = t2.join().expect("t2 done");
+        let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 260.0,
+            "two 140ms renders on separate private workers should overlap (<260ms), took {elapsed_ms:.1}ms"
+        );
+
+        // 6) Once idle, opening gamma checkpoints and evicts the coldest idle private worker.
+        let p_g = c
+            .call(
+                "session.open",
+                json!({"session": "gamma", "isolation": "private"}),
+            )
+            .expect("gamma evicts coldest idle private worker");
+        let pid3 = p_g["worker_pid"].as_u64().expect("pid3");
+        assert_ne!(pid3, pid0);
+
+        let after_evict: ArbiterStatus = c
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("after evict status");
+        assert_eq!(after_evict.worker_pool.active_workers, 3);
+        assert!(after_evict.evictions_triggered >= 1);
+        assert!(
+            after_evict.store_commits >= 1,
+            "evicted private worker must be checkpointed into AlbedoStore before termination"
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn unified_pool_memory_budget_evicts_coldest_idle_private_worker_and_rejects_hard_limit() {
+        // Measure footprint of a 2-worker pool.
+        let probe_env = TestEnv::new("pmem0");
+        let mut probe_cfg = probe_env.config();
+        probe_cfg.max_workers = 2;
+        let mut probe_handle = ArbiterDaemon::start(probe_cfg).expect("start probe");
+        let mut probe_client =
+            UnixRpcClient::connect(probe_handle.client_socket()).expect("connect probe");
+        probe_client
+            .call(
+                "session.open",
+                json!({"session": "priv_cold", "isolation": "private"}),
+            )
+            .expect("open priv_cold");
+        let probe_status: ArbiterStatus = probe_client
+            .call_typed("albedo.status", &json!({"skip_worker_health": true}))
+            .expect("probe status");
+        assert_eq!(probe_status.worker_pool.active_workers, 2);
+        let two_worker_bytes = probe_status.memory.total_phys_footprint_bytes;
+        probe_handle.shutdown();
+
+        // Set total RAM ceiling so daemon + 2 workers + 32 MiB render sits around ~63% (between 55% soft and 72% hard).
+        let soft_env = TestEnv::new("pmems");
+        let mut soft_cfg = soft_env.config();
+        soft_cfg.max_workers = 2;
+        let render_est = 32 * 1024 * 1024u64;
+        soft_cfg.override_total_ram_bytes =
+            Some(((two_worker_bytes.saturating_add(render_est)) as f64 / 0.63) as u64);
+        let mut soft_handle = ArbiterDaemon::start(soft_cfg).expect("start soft pool");
+        let mut c = UnixRpcClient::connect(soft_handle.client_socket()).expect("connect soft");
+
+        c.call(
+            "session.open",
+            json!({"session": "priv_cold", "isolation": "private"}),
+        )
+        .expect("open priv_cold");
+        let before: ArbiterStatus = c
+            .call_typed("albedo.status", &json!({"skip_worker_health": true}))
+            .expect("before status");
+        assert_eq!(before.worker_pool.active_workers, 2);
+
+        // Heavy render on shared worker 0 must checkpoint & evict idle private worker 1.
+        c.call(
+            "render",
+            json!({"session": "default", "output_path": "ok.png", "res": [320, 240]}),
+        )
+        .expect("render admitted after evicting coldest idle private worker");
+
+        let after: ArbiterStatus = c
+            .call_typed("albedo.status", &json!({"skip_worker_health": true}))
+            .expect("after status");
+        assert_eq!(
+            after.worker_pool.active_workers, 1,
+            "coldest idle private worker must be evicted on soft watermark"
+        );
+        assert!(after.evictions_triggered >= 1);
+        assert!(after.store_commits >= 1);
+        soft_handle.shutdown();
+
+        // Hard watermark test across pool rejects with structured reason fields.
+        let hard_env = TestEnv::new("pmemh");
+        let mut hard_cfg = hard_env.config();
+        hard_cfg.max_workers = 2;
+        hard_cfg.override_total_ram_bytes = Some(two_worker_bytes / 2);
+        let mut hard_handle = ArbiterDaemon::start(hard_cfg).expect("start hard pool");
+        let mut hc = UnixRpcClient::connect(hard_handle.client_socket()).expect("connect hard");
+        let hard_err = hc
+            .call(
+                "render",
+                json!({"session": "default", "output_path": "blocked.png", "res": [960, 720]}),
+            )
+            .expect_err("hard watermark must reject");
+        match hard_err {
+            ProtoError::Rpc(RpcError {
+                code,
+                data: Some(data),
+                ..
+            }) => {
+                assert_eq!(code, ERR_MEMORY_BUDGET);
+                assert_eq!(data["reason"], json!("hard_watermark_exceeded"));
+                assert_eq!(data["deferred"], json!(true));
+                assert_eq!(data["max_workers"], json!(2));
+                assert_eq!(data["active_workers"], json!(1));
+            }
+            other => panic!("expected structured ERR_MEMORY_BUDGET, got {other:?}"),
+        }
+        hard_handle.shutdown();
+    }
+
+    #[test]
+    fn eight_client_fair_scheduling_keeps_edit_p95_under_100ms_and_reports_fairness_ratio() {
+        let env = TestEnv::new("fair8");
+        let mut cfg = env.config();
+        cfg.max_workers = 1;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start fair8 daemon");
+        let sock = handle.client_socket().to_path_buf();
+
+        let mut threads = Vec::new();
+        // 4 heavy render clients (20ms each) + 4 interactive edit clients (1ms each).
+        for idx in 0..4usize {
+            let s = sock.clone();
+            threads.push(thread::spawn(move || {
+                let mut c = UnixRpcClient::connect(&s).expect("connect heavy");
+                c.set_timeout(Some(Duration::from_secs(10)))
+                    .expect("timeout");
+                let sess = format!("heavy_{idx}");
+                for i in 0..4usize {
+                    c.call(
+                        "render",
+                        json!({
+                            "session": sess,
+                            "output_path": format!("h_{idx}_{i}.png"),
+                            "sleep_ms": 20.0
+                        }),
+                    )
+                    .expect("heavy render succeeds");
+                }
+            }));
+        }
+        for idx in 0..4usize {
+            let s = sock.clone();
+            threads.push(thread::spawn(move || {
+                let mut c = UnixRpcClient::connect(&s).expect("connect edit");
+                c.set_timeout(Some(Duration::from_secs(10)))
+                    .expect("timeout");
+                let sess = format!("edit_{idx}");
+                let mut latencies = Vec::new();
+                for _ in 0..5usize {
+                    let t0 = Instant::now();
+                    c.call(
+                        "scene.apply_ir",
+                        json!({
+                            "session": sess,
+                            "ops": [{"op": "set_transform", "object": "Cube"}],
+                            "sleep_ms": 1.0
+                        }),
+                    )
+                    .expect("interactive edit succeeds");
+                    latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(latencies.len(), 5);
+            }));
+        }
+
+        for t in threads {
+            t.join().expect("client thread completed cleanly");
+        }
+
+        let mut admin = UnixRpcClient::connect(&sock).expect("connect admin");
+        let status: ArbiterStatus = admin
+            .call_typed("arbiter.status", &json!({}))
+            .expect("status");
+
+        assert_eq!(status.sessions_stats.len(), 8);
+        assert!(status.fairness_ratio >= 1.0);
+        for idx in 0..4usize {
+            let h = status
+                .sessions_stats
+                .get(&format!("heavy_{idx}"))
+                .expect("heavy stats");
+            assert_eq!(h.requests, 4);
+            assert!(h.total_exec_ms > 0.0);
+            assert!(h.fairness_ratio >= 1.0);
+
+            let e = status
+                .sessions_stats
+                .get(&format!("edit_{idx}"))
+                .expect("edit stats");
+            assert_eq!(e.requests, 5);
+            assert!(e.total_exec_ms > 0.0);
+            assert!(
+                e.edit_p95_ms < 100.0,
+                "edit_{idx} p95 latency must stay < 100ms under 8-client load, got {:.2}ms",
+                e.edit_p95_ms
+            );
+            assert!(e.max_wait_ms >= 0.0);
+            assert!(e.fairness_ratio >= 1.0);
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn eviction_checkpoints_each_session_blend_restores_unsaved_edits_and_aborts_on_export_failure()
+    {
+        let env = TestEnv::new("evictcp");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start daemon");
+        let mut c = UnixRpcClient::connect(handle.client_socket()).expect("connect");
+
+        // Open TWO distinct sessions on private worker 1 sharing project_id "alpha",
+        // and apply unique unsaved edits to each.
+        let open_a1 = c
+            .call(
+                "session.open",
+                json!({"session": "alpha_1", "isolation": "private", "project_id": "alpha"}),
+            )
+            .expect("open alpha_1");
+        let pid1 = open_a1["worker_pid"].as_u64().expect("pid1");
+        let open_a2 = c
+            .call(
+                "session.open",
+                json!({"session": "alpha_2", "project_id": "alpha"}),
+            )
+            .expect("open alpha_2");
+        assert_eq!(open_a2["worker_pid"].as_u64(), Some(pid1));
+
+        c.call(
+            "scene.apply_ir",
+            json!({"session": "alpha_1", "ops": [{"op": "move", "tag": "edit_alpha_1"}]}),
+        )
+        .expect("apply edit to alpha_1");
+        c.call(
+            "scene.apply_ir",
+            json!({"session": "alpha_2", "ops": [{"op": "move", "tag": "edit_alpha_2"}]}),
+        )
+        .expect("apply edit to alpha_2");
+
+        // 1) Inject export failure on alpha_2: eviction of worker 1 MUST ABORT without
+        //    terminating worker 1 or dropping unsaved edits.
+        c.call(
+            "test.fail_export",
+            json!({"session": "alpha_2", "fail": true}),
+        )
+        .expect("arm fail_export");
+
+        let abort_err = c
+            .call(
+                "session.open",
+                json!({"session": "beta", "isolation": "private"}),
+            )
+            .expect_err("beta must fail when worker 1 checkpoint export fails");
+        assert!(matches!(
+            abort_err,
+            ProtoError::Rpc(RpcError {
+                code: albedo_proto::ERR_WORKER_UNAVAILABLE,
+                ..
+            })
+        ));
+
+        let checkpoints_dir = env.store_dir.join("checkpoints");
+        assert!(
+            !checkpoints_dir.join("1_alpha_1.blend").exists(),
+            "aborted eviction must clean up partial checkpoint files"
+        );
+        let a1_after_abort = c
+            .call(
+                "scene.inspect",
+                json!({"session": "alpha_1", "bypass_cache": true}),
+            )
+            .expect("alpha_1 still live on worker 1 after aborted eviction");
+        assert_eq!(a1_after_abort["worker_pid"].as_u64(), Some(pid1));
+        assert_eq!(
+            a1_after_abort["edits"],
+            json!([{"op": "move", "tag": "edit_alpha_1"}])
+        );
+        let a2_after_abort = c
+            .call(
+                "scene.inspect",
+                json!({"session": "alpha_2", "bypass_cache": true}),
+            )
+            .expect("alpha_2 still live on worker 1 after aborted eviction");
+        assert_eq!(a2_after_abort["worker_pid"].as_u64(), Some(pid1));
+        assert_eq!(
+            a2_after_abort["edits"],
+            json!([{"op": "move", "tag": "edit_alpha_2"}])
+        );
+
+        // 2) Clear export failure and open beta: worker 1 exports EACH session to its own
+        //    durable `<store_dir>/checkpoints/<worker_id>_<sanitized_session>.blend`.
+        c.call(
+            "test.fail_export",
+            json!({"session": "alpha_2", "fail": false}),
+        )
+        .expect("disarm fail_export");
+
+        let open_beta = c
+            .call(
+                "session.open",
+                json!({"session": "beta", "isolation": "private"}),
+            )
+            .expect("beta evicts worker 1 cleanly once checkpoint exports succeed");
+        let pid_beta = open_beta["worker_pid"].as_u64().expect("pid_beta");
+        assert_ne!(pid_beta, pid1);
+
+        let cp_a1 = checkpoints_dir.join("1_alpha_1.blend");
+        let cp_a2 = checkpoints_dir.join("1_alpha_2.blend");
+        assert!(cp_a1.is_file(), "alpha_1 checkpoint .blend must exist");
+        assert!(cp_a2.is_file(), "alpha_2 checkpoint .blend must exist");
+
+        // 3) Wake up alpha_1 and alpha_2 transparently: each MUST restore from its OWN
+        //    checkpoint `.blend` with its own unsaved edits preserved.
+        let restored_a1 = c
+            .call("scene.inspect", json!({"session": "alpha_1"}))
+            .expect("alpha_1 restores transparently from its own checkpoint");
+        let pid_restored = restored_a1["worker_pid"].as_u64().expect("pid_restored");
+        assert_ne!(pid_restored, pid1);
+        assert_eq!(
+            restored_a1["edits"],
+            json!([{"op": "move", "tag": "edit_alpha_1"}])
+        );
+        assert!(
+            restored_a1["blend_path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("1_alpha_1.blend")),
+            "alpha_1 must restore from 1_alpha_1.blend, got {:?}",
+            restored_a1["blend_path"]
+        );
+        assert!(
+            !cp_a1.exists(),
+            "temporary checkpoint 1_alpha_1.blend must be removed after restore"
+        );
+
+        let restored_a2 = c
+            .call("scene.inspect", json!({"session": "alpha_2"}))
+            .expect("alpha_2 restores transparently from its own checkpoint");
+        assert_eq!(restored_a2["worker_pid"].as_u64(), Some(pid_restored));
+        assert_eq!(
+            restored_a2["edits"],
+            json!([{"op": "move", "tag": "edit_alpha_2"}])
+        );
+        assert!(
+            restored_a2["blend_path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("1_alpha_2.blend")),
+            "alpha_2 must restore from 1_alpha_2.blend, got {:?}",
+            restored_a2["blend_path"]
+        );
+        assert!(
+            !cp_a2.exists(),
+            "temporary checkpoint 1_alpha_2.blend must be removed after restore"
+        );
+
+        // 4) If a suspended session's checkpoint file is missing on wake-up, restore MUST fail
+        //    clearly instead of silently dispatching on a blank scene.
+        let _ = c
+            .call("scene.inspect", json!({"session": "beta"}))
+            .expect("waking beta suspends alpha worker");
+        let mut removed_any = false;
+        if let Ok(entries) = fs::read_dir(&checkpoints_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with("_alpha_1.blend"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                    removed_any = true;
+                }
+            }
+        }
+        assert!(
+            removed_any,
+            "expected alpha_1 checkpoint file before delete"
+        );
+
+        let restore_err = c
+            .call("scene.inspect", json!({"session": "alpha_1"}))
+            .expect_err("missing checkpoint must fail restore clearly");
+        match restore_err {
+            ProtoError::Rpc(RpcError { code, message, .. }) => {
+                assert_eq!(code, albedo_proto::ERR_WORKER_UNAVAILABLE);
+                assert!(
+                    message.contains("alpha_1") && message.contains("checkpoint"),
+                    "restore failure message should explain missing checkpoint: {message}"
+                );
+            }
+            other => panic!("expected ERR_WORKER_UNAVAILABLE on restore failure, got {other:?}"),
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn transactional_session_migration_preserves_ownership_on_failure_and_retires_old_worker() {
+        let env = TestEnv::new("txmig");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start daemon");
+        let mut c = UnixRpcClient::connect(handle.client_socket()).expect("connect");
+
+        // 1) Open session `proj_s` on shared Worker 0 and mutate its scene.
+        let open_shared = c
+            .call(
+                "session.open",
+                json!({"session": "proj_s", "isolation": "shared"}),
+            )
+            .expect("open proj_s on worker 0");
+        let pid0 = open_shared["worker_pid"].as_u64().expect("pid0");
+        c.call(
+            "scene.apply_ir",
+            json!({"session": "proj_s", "ops": [{"op": "tag", "project": "project_a"}]}),
+        )
+        .expect("apply project_a edit");
+
+        // 2) Attempt a failing migration to private worker 1: existing ownership on Worker 0
+        //    MUST remain completely untouched.
+        let fail_mig = c
+            .call(
+                "session.open",
+                json!({
+                    "session": "proj_s",
+                    "isolation": "private",
+                    "project_id": "proj_b",
+                    "mock_fail": true,
+                    "mock_fail_msg": "simulated bad blend"
+                }),
+            )
+            .expect_err("failing migration must return RPC error");
+        assert!(matches!(fail_mig, ProtoError::Rpc(_)));
+
+        let ins_after_fail = c
+            .call(
+                "scene.inspect",
+                json!({"session": "proj_s", "bypass_cache": true}),
+            )
+            .expect("proj_s remains owned by Worker 0 after failed migration");
+        assert_eq!(ins_after_fail["worker_pid"].as_u64(), Some(pid0));
+        assert_eq!(
+            ins_after_fail["edits"],
+            json!([{"op": "tag", "project": "project_a"}])
+        );
+
+        // 3) Succeed migration onto private worker 1: ownership atomically moves AND Worker 0's
+        //    stale scene is closed via `session.close` so it can never resurface via health sync.
+        let open_priv = c
+            .call(
+                "session.open",
+                json!({
+                    "session": "proj_s",
+                    "isolation": "private",
+                    "project_id": "proj_b"
+                }),
+            )
+            .expect("successful migration to private worker");
+        let pid1 = open_priv["worker_pid"].as_u64().expect("pid1");
+        assert_ne!(pid1, pid0);
+
+        let ins_migrated = c
+            .call(
+                "scene.inspect",
+                json!({"session": "proj_s", "bypass_cache": true}),
+            )
+            .expect("proj_s routes to private worker 1");
+        assert_eq!(ins_migrated["worker_pid"].as_u64(), Some(pid1));
+        assert_eq!(ins_migrated["edits"], json!([]));
+
+        // Trigger full `arbiter.status` (queries Worker 0 `health` + `sync_worker_sessions`).
+        let status: ArbiterStatus = c
+            .call_typed("arbiter.status", &json!({}))
+            .expect("arbiter status");
+        let worker0_sessions: Vec<&str> = status
+            .worker_health
+            .as_ref()
+            .and_then(|h| h["sessions"].as_array())
+            .expect("worker 0 health sessions")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !worker0_sessions.contains(&"proj_s"),
+            "Worker 0 must have retired stale 'proj_s' via session.close; worker0_sessions={worker0_sessions:?}"
+        );
+
+        // Confirm `proj_s` is still owned by private worker 1 after health sync.
+        let ins_post_sync = c
+            .call(
+                "scene.inspect",
+                json!({"session": "proj_s", "bypass_cache": true}),
+            )
+            .expect("proj_s still on worker 1 after health sync");
+        assert_eq!(ins_post_sync["worker_pid"].as_u64(), Some(pid1));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn concurrent_private_opens_respect_max_workers_dedup_same_project_and_release_failed_slot() {
+        // Part A: 4 concurrent distinct private opens with slow startup on `max_workers = 2`
+        //         MUST reserve `SlotState::Starting` atomically and never exceed `max_workers`.
+        let env_distinct = TestEnv::new("concd");
+        let mut cfg_d = env_distinct.config();
+        cfg_d.max_workers = 2;
+        cfg_d.worker_command = WorkerCommand::Custom {
+            program: PathBuf::from("python3"),
+            args: vec![
+                env_distinct.script_path.display().to_string(),
+                "--startup-delay-ms".to_owned(),
+                "150".to_owned(),
+            ],
+        };
+        let mut handle_d = ArbiterDaemon::start(cfg_d).expect("start distinct daemon");
+        let sock_d = handle_d.client_socket().to_path_buf();
+
+        let barrier_d = Arc::new(std::sync::Barrier::new(4));
+        let mut threads_d = Vec::new();
+        for idx in 0..4usize {
+            let s = sock_d.clone();
+            let b = Arc::clone(&barrier_d);
+            threads_d.push(thread::spawn(move || {
+                let mut client = UnixRpcClient::connect(&s).expect("connect");
+                client
+                    .set_timeout(Some(Duration::from_secs(10)))
+                    .expect("timeout");
+                b.wait();
+                client.call(
+                    "session.open",
+                    json!({"session": format!("uniq_{idx}"), "isolation": "private"}),
+                )
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut saturated_count = 0usize;
+        for t in threads_d {
+            match t.join().expect("thread finished") {
+                Ok(_) => ok_count += 1,
+                Err(ProtoError::Rpc(RpcError {
+                    code,
+                    data: Some(data),
+                    ..
+                })) if code == albedo_proto::ERR_WORKER_UNAVAILABLE
+                    && data["reason"] == json!("worker_pool_saturated") =>
+                {
+                    saturated_count += 1;
+                }
+                Err(other) => panic!("unexpected error on concurrent open: {other:?}"),
+            }
+        }
+        assert_eq!(
+            ok_count, 1,
+            "only 1 private slot available for max_workers=2"
+        );
+        assert_eq!(
+            saturated_count, 3,
+            "other 3 concurrent opens must see pool saturated"
+        );
+        assert!(
+            handle_d.worker_pids().len() <= 2,
+            "active worker PIDs must never exceed max_workers=2"
+        );
+        let mut admin_d = UnixRpcClient::connect(&sock_d).expect("admin");
+        let st_d: ArbiterStatus = admin_d
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status");
+        assert_eq!(st_d.worker_pool.active_workers, 2);
+        handle_d.shutdown();
+
+        // Part B: 4 concurrent opens for the SAME `project_id` MUST coalesce onto ONE
+        //         starting private worker instead of spawning duplicate workers.
+        let env_same = TestEnv::new("concs");
+        let mut cfg_s = env_same.config();
+        cfg_s.max_workers = 2;
+        cfg_s.worker_command = WorkerCommand::Custom {
+            program: PathBuf::from("python3"),
+            args: vec![
+                env_same.script_path.display().to_string(),
+                "--startup-delay-ms".to_owned(),
+                "150".to_owned(),
+            ],
+        };
+        let mut handle_s = ArbiterDaemon::start(cfg_s).expect("start same-project daemon");
+        let sock_s = handle_s.client_socket().to_path_buf();
+        let pid0_s = handle_s.worker_pid().expect("worker 0 pid") as u64;
+
+        let barrier_s = Arc::new(std::sync::Barrier::new(4));
+        let mut threads_s = Vec::new();
+        for idx in 0..4usize {
+            let s = sock_s.clone();
+            let b = Arc::clone(&barrier_s);
+            threads_s.push(thread::spawn(move || {
+                let mut client = UnixRpcClient::connect(&s).expect("connect");
+                client
+                    .set_timeout(Some(Duration::from_secs(10)))
+                    .expect("timeout");
+                b.wait();
+                client
+                    .call(
+                        "session.open",
+                        json!({
+                            "session": format!("dup_{idx}"),
+                            "isolation": "private",
+                            "project_id": "shared_proj"
+                        }),
+                    )
+                    .expect("duplicate concurrent project_id open must succeed")
+            }));
+        }
+
+        let mut pids = BTreeSet::new();
+        for t in threads_s {
+            let res = t.join().expect("thread finished");
+            let pid = res["worker_pid"].as_u64().expect("worker_pid");
+            assert_ne!(pid, pid0_s);
+            pids.insert(pid);
+        }
+        assert_eq!(
+            pids.len(),
+            1,
+            "all 4 concurrent opens for same project_id must share 1 private worker, got {pids:?}"
+        );
+        let mut admin_s = UnixRpcClient::connect(&sock_s).expect("admin");
+        let st_s: ArbiterStatus = admin_s
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status");
+        assert_eq!(st_s.worker_pool.active_workers, 2);
+        handle_s.shutdown();
+
+        // Part C: Failed spawn/handshake MUST release the reserved `SlotState::Starting` slot.
+        let env_fail = TestEnv::new("concf");
+        let fail_marker = env_fail.dir.join("fail_once.marker");
+        let mut cfg_f = env_fail.config();
+        cfg_f.max_workers = 2;
+        cfg_f.worker_command = WorkerCommand::Custom {
+            program: PathBuf::from("python3"),
+            args: vec![
+                env_fail.script_path.display().to_string(),
+                "--fail-once-marker".to_owned(),
+                fail_marker.display().to_string(),
+            ],
+        };
+        let mut handle_f = ArbiterDaemon::start(cfg_f).expect("start fail-once daemon");
+        let mut cf = UnixRpcClient::connect(handle_f.client_socket()).expect("connect");
+
+        // Arm the marker AFTER Worker 0 is already running so only the private spawn fails once.
+        fs::write(&fail_marker, b"fail").expect("write fail marker");
+        let spawn_err = cf
+            .call(
+                "session.open",
+                json!({"session": "fail_priv", "isolation": "private"}),
+            )
+            .expect_err("first private worker spawn must fail");
+        assert!(matches!(
+            spawn_err,
+            ProtoError::Rpc(RpcError {
+                code: albedo_proto::ERR_WORKER_UNAVAILABLE,
+                ..
+            })
+        ));
+
+        let st_after_fail: ArbiterStatus = cf
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status after failed spawn");
+        assert_eq!(
+            st_after_fail.worker_pool.active_workers, 1,
+            "failed Starting slot must be removed and not leaked"
+        );
+
+        // Next private open succeeds into the freed slot.
+        let ok_priv = cf
+            .call(
+                "session.open",
+                json!({"session": "ok_priv", "isolation": "private"}),
+            )
+            .expect("subsequent private open succeeds after slot release");
+        assert!(ok_priv["worker_pid"].as_u64().is_some());
+        handle_f.shutdown();
+    }
+
+    #[test]
+    fn parallel_memory_admission_reserves_in_flight_bytes_and_releases_on_drop() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // Part A: Deterministic tracker + RAII Drop verification (normal drop & panic unwind).
+        let guard = MemoryGuard::with_total_ram_bytes(MemoryPolicy::default(), 8 * GIB)
+            .expect("valid 8 GiB guard");
+        let tracker = Arc::new(MemoryReservationTracker::new());
+        let base_footprint = 4 * GIB;
+        let job_extra = GIB;
+
+        // First job: 4 GiB + 0 + 1 GiB = 5 GiB (< 5.76 GiB hard limit) -> admitted & reserved.
+        let (dec1, res1, guard1) = tracker.try_admit(&guard, base_footprint, job_extra, true);
+        assert!(matches!(dec1, AdmissionDecision::AllowWithEvict { .. }));
+        assert_eq!(res1, 0);
+        let guard1 = guard1.expect("first job reserved");
+        assert_eq!(tracker.current_reserved_bytes(), job_extra);
+
+        // Second parallel job sees `4 GiB + 1 GiB reserved + 1 GiB extra = 6 GiB >= 5.76 GiB` -> Reject.
+        let (dec2, res2, guard2) = tracker.try_admit(&guard, base_footprint, job_extra, true);
+        assert!(matches!(dec2, AdmissionDecision::Reject { .. }));
+        assert_eq!(res2, job_extra);
+        assert!(guard2.is_none());
+        assert_eq!(tracker.current_reserved_bytes(), job_extra);
+
+        // Panic while holding guard1 MUST still unwind and release `in_flight_reserved_bytes`.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = guard1;
+            panic!("simulated worker panic");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(
+            tracker.current_reserved_bytes(),
+            0,
+            "RAII guard must release in_flight_reserved_bytes on panic"
+        );
+
+        // After release, the second job is now cleanly admitted and releases on normal drop.
+        let (_dec3, res3, guard3) = tracker.try_admit(&guard, base_footprint, job_extra, true);
+        assert_eq!(res3, 0);
+        assert!(guard3.is_some());
+        assert_eq!(tracker.current_reserved_bytes(), job_extra);
+        drop(guard3);
+        assert_eq!(tracker.current_reserved_bytes(), 0);
+
+        // Part B: End-to-end 2-worker parallel heavy render admission test.
+        let probe_env = TestEnv::new("parmp");
+        let mut probe_cfg = probe_env.config();
+        probe_cfg.max_workers = 2;
+        let mut probe_handle = ArbiterDaemon::start(probe_cfg).expect("start probe");
+        let mut probe_client =
+            UnixRpcClient::connect(probe_handle.client_socket()).expect("connect probe");
+        probe_client
+            .call(
+                "session.open",
+                json!({"session": "priv_p", "isolation": "private"}),
+            )
+            .expect("open priv_p");
+        let probe_status: ArbiterStatus = probe_client
+            .call_typed("albedo.status", &json!({"skip_worker_health": true}))
+            .expect("probe status");
+        let two_worker_bytes = probe_status.memory.total_phys_footprint_bytes;
+        probe_handle.shutdown();
+
+        let render_params = json!({"res": [1920, 1440]});
+        let render_est = estimate_request_extra_bytes(METHOD_RENDER, &render_params);
+        // Set total RAM so 1 render sits at ~52% (< 55% soft, < 72% hard) while
+        // 2 simultaneous renders cross the 72% hard watermark via `in_flight_reserved_bytes`.
+        let synthetic_total_ram =
+            (((two_worker_bytes.saturating_add(render_est)) as f64) / 0.52) as u64;
+
+        let env = TestEnv::new("parm");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        cfg.override_total_ram_bytes = Some(synthetic_total_ram);
+        let mut handle = ArbiterDaemon::start(cfg).expect("start parallel mem daemon");
+        let sock = handle.client_socket().to_path_buf();
+
+        let mut c = UnixRpcClient::connect(&sock).expect("connect");
+        c.call(
+            "session.open",
+            json!({"session": "priv_p", "isolation": "private"}),
+        )
+        .expect("open priv_p");
+
+        // Occupy Worker 0 with a 220ms 2K render reserving `render_est`.
+        let sock_w0 = sock.clone();
+        let w0_thread = thread::spawn(move || {
+            let mut c0 = UnixRpcClient::connect(&sock_w0).expect("connect w0");
+            c0.call(
+                "render",
+                json!({
+                    "session": "default",
+                    "output_path": "w0.png",
+                    "res": [1920, 1440],
+                    "sleep_ms": 220.0
+                }),
+            )
+            .expect("worker 0 render must succeed")
+        });
+
+        thread::sleep(Duration::from_millis(45));
+
+        // While Worker 0's render is in flight, a simultaneous 2K render on Worker 1 MUST be
+        // rejected because `pool_footprint + in_flight_reserved_bytes + render_est >= 72%`.
+        let par_err = c
+            .call(
+                "render",
+                json!({
+                    "session": "priv_p",
+                    "output_path": "w1.png",
+                    "res": [1920, 1440],
+                    "sleep_ms": 10.0
+                }),
+            )
+            .expect_err(
+                "parallel 2nd heavy render must be rejected to prevent RAM oversubscription",
+            );
+        match par_err {
+            ProtoError::Rpc(RpcError {
+                code,
+                data: Some(data),
+                ..
+            }) => {
+                assert_eq!(code, ERR_MEMORY_BUDGET);
+                assert!(
+                    data["in_flight_reserved_bytes"].as_u64().unwrap_or(0) >= render_est,
+                    "error payload must reflect Worker 0's in_flight_reserved_bytes, got {data:?}"
+                );
+            }
+            other => panic!("expected ERR_MEMORY_BUDGET with reservation data, got {other:?}"),
+        }
+
+        let _ = w0_thread.join().expect("w0 thread finished");
+
+        // Once Worker 0 completes, its RAII guard releases `in_flight_reserved_bytes` and
+        // Worker 1's render is immediately admitted.
+        let retry_ok = c
+            .call(
+                "render",
+                json!({
+                    "session": "priv_p",
+                    "output_path": "w1_ok.png",
+                    "res": [1920, 1440],
+                    "sleep_ms": 10.0
+                }),
+            )
+            .expect("render on worker 1 must succeed once worker 0 releases reservation");
+        assert_eq!(retry_ok["output_path"], json!("w1_ok.png"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn hardening_eviction_enqueue_stale_retire_noreset_and_close_restore() {
+        // 1) FairScheduler rejects normal enqueue while evicting, while allowing eviction RPCs.
+        let shared = make_test_shared();
+        let sched = FairScheduler::new(Arc::clone(&shared));
+        sched.set_evicting(true);
+        assert!(
+            sched
+                .enqueue(make_sched_job(1, "scene.apply_ir", "s1", Duration::ZERO))
+                .is_err(),
+            "normal enqueue must be blocked while scheduler is evicting"
+        );
+        assert!(
+            sched
+                .enqueue_eviction(make_sched_job(
+                    2,
+                    "export",
+                    CONTROL_SESSION_KEY,
+                    Duration::ZERO
+                ))
+                .is_ok(),
+            "eviction checkpoint export must remain allowed while evicting"
+        );
+        assert_eq!(
+            sched.dequeue().expect("export job").request.method,
+            "export"
+        );
+        sched.set_evicting(false);
+        assert!(
+            sched
+                .enqueue(make_sched_job(3, "scene.apply_ir", "s1", Duration::ZERO))
+                .is_ok()
+        );
+
+        // 2) Live edit arriving while slot is `Evicting` must wait/restore and never be lost.
+        let env = TestEnv::new("hrd1");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start daemon");
+        let mut c = UnixRpcClient::connect(handle.client_socket()).expect("connect");
+
+        let open_ev = c
+            .call(
+                "session.open",
+                json!({"session": "s_evict", "isolation": "private"}),
+            )
+            .expect("open s_evict");
+        let pid_ev1 = open_ev["worker_pid"].as_u64().expect("pid_ev1");
+        c.call(
+            "scene.apply_ir",
+            json!({"session": "s_evict", "ops": [{"op": "move", "tag": "before_evict"}]}),
+        )
+        .expect("apply before_evict");
+        c.call(
+            "test.fail_export",
+            json!({"session": "s_evict", "fail": false, "delay_ms": 150.0}),
+        )
+        .expect("arm slow export");
+
+        let pool_ev = Arc::clone(&handle.pool);
+        let evict_thread = thread::spawn(move || pool_ev.evict_coldest_idle_private_worker(None));
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(2) {
+            let is_evicting = handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .values()
+                .any(|s| !s.is_shared && s.state == SlotState::Evicting);
+            if is_evicting {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let edit_during = c
+            .call(
+                "scene.apply_ir",
+                json!({"session": "s_evict", "ops": [{"op": "move", "tag": "during_evict"}]}),
+            )
+            .expect("edit during eviction must wait and execute on restored worker");
+        assert!(evict_thread.join().expect("eviction finished"));
+        assert_ne!(
+            edit_during["worker_pid"].as_u64(),
+            Some(pid_ev1),
+            "edit must not execute on the dying worker after checkpoint export"
+        );
+        let ins_ev = c
+            .call(
+                "scene.inspect",
+                json!({"session": "s_evict", "bypass_cache": true}),
+            )
+            .expect("inspect s_evict");
+        assert_eq!(
+            ins_ev["edits"],
+            json!([
+                {"op": "move", "tag": "before_evict"},
+                {"op": "move", "tag": "during_evict"}
+            ])
+        );
+
+        // 3) `session.open(reset=false)` on a suspended session must restore its checkpoint
+        //    first (preserving unsaved edits) and remove the temporary checkpoint `.blend`.
+        assert!(handle.pool.evict_coldest_idle_private_worker(None));
+        let cp_dir = env.store_dir.join("checkpoints");
+        let cp_before: Vec<PathBuf> = fs::read_dir(&cp_dir)
+            .expect("read checkpoints dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_s_evict.blend"))
+            })
+            .collect();
+        assert_eq!(
+            cp_before.len(),
+            1,
+            "expected exactly one checkpoint file for suspended s_evict"
+        );
+
+        c.call(
+            "session.open",
+            json!({"session": "s_evict", "reset": false}),
+        )
+        .expect("session.open(reset=false) restores suspended session");
+        assert!(
+            !cp_before[0].exists(),
+            "temporary checkpoint .blend must be deleted after reset=false restore"
+        );
+        let ins_noreset = c
+            .call(
+                "scene.inspect",
+                json!({"session": "s_evict", "bypass_cache": true}),
+            )
+            .expect("inspect s_evict after reset=false");
+        assert_eq!(
+            ins_noreset["edits"],
+            json!([
+                {"op": "move", "tag": "before_evict"},
+                {"op": "move", "tag": "during_evict"}
+            ]),
+            "session.open(reset=false) on suspended session must preserve restored edits"
+        );
+
+        // 4) Stale retirement A->B->A race: a retirement job carrying an older `expected_gen`
+        //    must be skipped on Worker A once `bounce` has bounced back onto Worker A.
+        let open_a1 = c
+            .call(
+                "session.open",
+                json!({"session": "bounce", "isolation": "shared"}),
+            )
+            .expect("open bounce on A (worker 0)");
+        let pid_a = open_a1["worker_pid"].as_u64().expect("pid_a");
+        let open_b = c
+            .call(
+                "session.open",
+                json!({"session": "bounce", "isolation": "private", "project_id": "pb"}),
+            )
+            .expect("migrate bounce A->B");
+        assert_ne!(open_b["worker_pid"].as_u64(), Some(pid_a));
+        let gen_ab = handle
+            .pool
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_gen
+            .get("bounce")
+            .copied()
+            .expect("bounce session_gen after A->B");
+
+        c.call(
+            "session.open",
+            json!({"session": "bounce", "isolation": "shared"}),
+        )
+        .expect("bounce B->A");
+        c.call(
+            "scene.apply_ir",
+            json!({"session": "bounce", "ops": [{"op": "tag", "v": "reopened_on_a"}]}),
+        )
+        .expect("edit reopened bounce on A");
+
+        assert!(
+            !handle
+                .pool
+                .should_execute_internal_retire(0, "bounce", gen_ab),
+            "stale generation from A->B must not retire reopened bounce on A"
+        );
+        let sched_a = handle.pool.slot_scheduler(0).expect("worker 0 scheduler");
+        let (ret_tx, ret_rx) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        sched_a
+            .enqueue(DispatchJob {
+                request: RpcRequest::new(0, METHOD_SESSION_CLOSE, json!({"session": "bounce"})),
+                reply_tx: Some(ret_tx),
+                session_key: CONTROL_SESSION_KEY.to_owned(),
+                priority: PriorityClass::Control,
+                enqueued_at: now,
+                sched_enqueued_at: now,
+                mutation_guard: None,
+                sequence_cont: None,
+                bypass_memory_admission: true,
+                retire_expected_gen: Some(gen_ab),
+                retire_wait_tx: None,
+            })
+            .unwrap_or_else(|_| panic!("enqueue stale retirement on A"));
+        let ret_resp = ret_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale retirement reply");
+        assert_eq!(
+            ret_resp.result.as_ref().and_then(|v| v.get("skipped")),
+            Some(&json!(true))
+        );
+        let ins_bounce = c
+            .call(
+                "scene.inspect",
+                json!({"session": "bounce", "bypass_cache": true}),
+            )
+            .expect("bounce remains live on A after skipped stale retirement");
+        assert_eq!(ins_bounce["worker_pid"].as_u64(), Some(pid_a));
+        assert_eq!(
+            ins_bounce["edits"],
+            json!([{"op": "tag", "v": "reopened_on_a"}])
+        );
+        handle.shutdown();
+
+        // 5) `session.close` arriving while `session` is in `restoring_sessions` waits on `cv`
+        //    until restoration completes and closes the restored session cleanly (no resurrection).
+        let env_cr = TestEnv::new("hrd2");
+        let mut cfg_cr = env_cr.config();
+        cfg_cr.max_workers = 2;
+        cfg_cr.worker_command = WorkerCommand::Custom {
+            program: PathBuf::from("python3"),
+            args: vec![
+                env_cr.script_path.display().to_string(),
+                "--startup-delay-ms".to_owned(),
+                "150".to_owned(),
+            ],
+        };
+        let mut handle_cr = ArbiterDaemon::start(cfg_cr).expect("start slow-restore daemon");
+        let sock_cr = handle_cr.client_socket().to_path_buf();
+        let mut c_cr = UnixRpcClient::connect(&sock_cr).expect("connect cr");
+
+        c_cr.call(
+            "session.open",
+            json!({"session": "s_close", "isolation": "private"}),
+        )
+        .expect("open s_close");
+        c_cr.call(
+            "scene.apply_ir",
+            json!({"session": "s_close", "ops": [{"op": "tag", "v": "saved"}]}),
+        )
+        .expect("edit s_close");
+        assert!(handle_cr.pool.evict_coldest_idle_private_worker(None));
+
+        let sock_restore = sock_cr.clone();
+        let restore_thread = thread::spawn(move || {
+            let mut cr = UnixRpcClient::connect(&sock_restore).expect("connect restore");
+            cr.set_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            cr.call("scene.inspect", json!({"session": "s_close"}))
+        });
+
+        let wait_r = Instant::now();
+        while wait_r.elapsed() < Duration::from_secs(2) {
+            let restoring = handle_cr
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .restoring_sessions
+                .contains("s_close");
+            if restoring {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let close_res = c_cr
+            .call("session.close", json!({"session": "s_close"}))
+            .expect("session.close while restoring must wait and close restored session");
+        assert_eq!(close_res["closed"], json!(true));
+        assert!(
+            close_res.get("was_suspended").is_none(),
+            "close during restore must wait and close the live restored session, got {close_res:?}"
+        );
+        let _ = restore_thread.join().expect("restore thread joined");
+
+        let st_cr: ArbiterStatus = c_cr
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status after close");
+        assert!(
+            !st_cr.active_sessions.contains(&"s_close".to_owned()),
+            "closed session must not be resurrected by in-flight restore; active={:?}",
+            st_cr.active_sessions
+        );
+        handle_cr.shutdown();
     }
 }

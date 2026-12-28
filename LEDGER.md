@@ -200,6 +200,46 @@ All numbers below were measured live on the same 8 GB Apple M3 MacBook (`Blender
 - **Rust Proto / CLI / MCP / Arbiter (`77/77` workspace tests passing, `0` clippy `-D warnings`):**
   - Exposed `--subframes`, `--refine-fraction`, `--refine-samples` on `render.turbo` and `--format`, `--jpeg-quality`, `--persistent-preview`, `--inprocess-upscale` on `render.lookdev` across CLI + 22-tool MCP server + bounded arbiter RAM headroom (`<= 128 MiB`).
 
+## Wave 7 — Multi-Project Isolation, Bounded Worker Pool, Incremental Rendering & Same-Commit Controls (35 Patches `0001`–`0035`)
+All numbers below were measured on the same 8 GB Apple M3 MacBook (`Blender 5.2.6 LTS` @ `7ff2de0bb2c1`) against a freshly built **unpatched same-commit `Stock 5.2.6` control binary** (`7ff2de0bb2c1`, zero Albedo patches) with strictly sequential single-owner GPU runs and warm Metal PSO caches:
+
+- **Same-Commit Strict `E0` Attribution (`0033` Compact Opaque Principled Fast-Path, `ALBEDO_COMPACT_OPAQUE=1`):**
+  - **Held-Out Botanical Honeybee (`186,931` Chiang hairs + 420 star-florets + 40 refractive dewdrops, Native 2K `1920×1440`, `96 spp` Adaptive + OIDN):**
+    - Same-commit `Stock 5.2.6`: **`135.94 s`**.
+    - Wave 7 Default (`0001`–`0035`, `ALBEDO_COMPACT_OPAQUE=0`): **`96.79 s`** (**`1.40×` strict E0**, `44.41 dB` PSNR, `0.9994` SSIM, `+0.64%` bee-crop sharpness).
+    - **Wave 7 + `ALBEDO_COMPACT_OPAQUE=1` (`0033`):** **`63.20 s`** (**`2.15×` strict E0 over same-commit Stock 5.2.6 / `1.53×` over Wave 7 Default** at `44.39 dB` PSNR, `0.9994` SSIM, `-4e-6` signed bias, `+0.46%` bee-crop sharpness).
+  - **Jozi Skyline Cut (`1280×720`, `64 spp` + OIDN):** `Stock 5.2.6` **`14.28 s`** vs Wave 7 `ALBEDO_COMPACT_OPAQUE=1` **`13.26 s`** (**`1.08×`**, `92.25 dB` PSNR, `1.0000` SSIM).
+  - **Honest Non-Hair Overhead Receipt (`Albedo-Skyline.blend` 70k mesh emitters, `1280×640`, `64 spp` raw E0; `jozi_street_shot.blend` street):**
+    - Exact E0 parity confirmed (`97.08 dB` linear PSNR on Skyline, `93.31 dB` on Jozi Street, `0.0` signed bias, `1.0000` SSIM), **but** raw E0 ran slower on pure-polygon non-hair scenes (`12.42–12.75 s` vs `10.16 s` Stock on Skyline; `29.93 s` vs `25.39 s` on Jozi Street) due to opt-in shader/integrator state occupancy overhead when no hair primitives amortize it. Tracking PSO dead-code stripping for `ALBEDO_*=0` in Wave 8.
+- **Native-Resolution Primary Visibility & Direct-Emission Edge Guide (`0035`, `ALBEDO_NATIVE_PRIMARY_EDGE=1`):**
+  - **70k-Emitter City Skyline / Ponte City 2–4 px Window Veto (`1280×640` vs `17.69 s` Stock Native `64 spp` OIDN):**
+    - Baseline 1-sf MetalFX `2×` upscale (`32 spp`): `2.68 s` (`6.6×`), smeared Ponte windows (`0.1236×` crop sharpness, `22.84 dB` Ponte / `22.93 dB` full, `+0.0122` bias).
+    - **MetalFX 1-sf + `ALBEDO_NATIVE_PRIMARY_EDGE=1` (`0035`):** **`1.96 s` (`9.0×` faster than Stock!)**, full PSNR **`24.07 dB` (`+1.14 dB`)**, SSIM **`0.925`** (`+0.026`), signed bias cut **`13×`** (`+0.0122 → -0.00096`), Ponte window sharpness restored **`12.2×`** (`0.1236× → 1.51×`) with crisp individual windows and rooftop beacon ring.
+    - Note: `0035` currently hooks `PathTrace::denoise()` (1-sf path); wiring `0035` into `PathTrace::render_metalfx_subframes()` (`SUBFRAMES=4`) and 2× AA native edges is queued for Wave 8.
+  - **Jozi Dusk Street (`1280×720`):** `25.39 s` Stock `64 spp` → **`2.94 s` (`8.6×` faster)** with laser-sharp neon signage, Hillbrow Tower rings, and distant Ponte windows (`skyline_mfx_4sf`: **`1.69 s` = `8.4×`** vs `14.28 s` Stock).
+- **Temporal ReSTIR DI (`0034`, `ALBEDO_RESTIR_TEMPORAL=1` — Kept Strictly Opt-In / Experimental):**
+  - Fixed visibility survivorship bias, added exact solid-angle reconnection Jacobian (`48 B/pixel`), and added per-frame `frame_gen` validation + incoming ping-pong buffer clear (`<= 0.20%` error in 200k-trial Monte Carlo verification; `0.0` bias on hard camera-cut reset `37.544 dB` exact match).
+  - **Honest live M3 Skyline receipt (`16 spp` 4-frame pan vs `128 spp` Stock GT):** Ran **`1.53×` slower** (`5.04 s` vs `3.29 s`) with **`-2.0 dB` (`35.57` vs `37.57 dB`)** and `-0.0098` negative bias on 70k mesh-triangle emitters. Remains off by default until triangle-emitter MIS/barycentric reconstruction is debugged.
+- **Forward Linear Relighting (`render.relight_batch`) & Correlated Residual Path Integrals (`render.residual_edit`):**
+  - **1,024-Rig Forward Linear Relighting on `jozi_street_shot.blend` (`1280×720`, 16 lights, `albedo relight --count 1024`):**
+    - Cold (16-light basis capture + 1,024 full-res linear frames + top-8 OCIO AgX LUT33 PNGs): **`17.87 s`** (`additivity_max_err = 0.0`, `reconstruction_max_err_f32 = 7.6e-6`, strictly bounded `peak_working_mb = 196.88 MiB`, **~1,455× faster** than 1,024 brute-force Stock `25.39 s` frames).
+    - Warm 1,024 full-res `1280×720` linear frames: **`6.49 s`** total (**`280.15 FPS`** pure BLAS / **`157.72 FPS`** end-to-end with luminance stats).
+    - Warm 1-rig interactive relight + AgX PNG: **`199.8 ms`** (`6.36 ms` recombine, **`21.9×`** faster than fresh 32 spp Cycles at **`57.73 dB`** linear PSNR; **`127×`** faster than Stock 64 spp).
+  - **Correlated Residual Path Integrals (`move_car +4.0 m`, `1280×720` `32 spp` base / `8 spp` paired ROI / `1 spp` sparse unbiased bg):**
+    - Preserves full signed negative/positive differences (`delta_min = -114.00`, `delta_max = +132.50`, `25.5%` negative ROI pixels cleanly removing old car + wet-puddle taillight reflections!), **`signed_bias = -0.00007`**, **`52.89 dB`** linear PSNR vs fresh render; `1.04×` edit speedup at `32 spp` (`40.7%` screen ROI; scales up cleanly at `128–256 spp`).
+    - Hard camera cut (`Cam_Skyline_Cut`): `strategy = "full_rerender_camera_cut"`, `invalidated_history = true`, **`58.07 dB`** linear PSNR, zero ghosting.
+- **Multi-Project Isolation, Bounded Worker Pool (`--max-workers 1..=8`), Fair Scheduling & 29-Tool MCP (`90/90` Rust tests, `9/9` isolation tests, `0` clippy `-D warnings`):**
+  - Fixed all four cross-project isolation hazards: per-session logical-to-physical material ownership + cross-scene COW on donor/clone/branch writes (`slot.link = 'OBJECT'` preserving shared meshes), scoped reachable-only `.blend` export restoring clean logical names, non-destructive `bpy.data.libraries.load`, deep camera-data separation, and session-scoped object/material resolution.
+  - Added transactional cross-worker session migration with monotonic generation retirement, durable per-session checkpoint export + automatic cleanup on eviction/restore, atomic `SlotState::Starting` reservation enforcing `--max-workers`, and pool-wide RAII `in_flight_reserved_bytes` memory admission.
+  - **Live 8-Client Stress Gauntlet on Wave 7 Daemon (`--max-workers 2`, `106.4 MiB` idle MetalRT footprint, peak `4.04 GiB` live on 8 GB M3, `0` OOMs, `0` restarts):**
+    - **8-Client Isolated Projects (`Paint` material collision + 8 RGB colors + 8 lenses inside one warm worker):** **`8/8` live isolated (`0.0` color/lens error), `8/8` reopened `.blend` exports isolated (`scenes_count=1`, clean `"Paint"`, `0.0` error), `edit_p50 = 7.78 ms`, `edit_p95 = 49.27 ms`, fairness `1.016×`, `0` errors.**
+    - **8-Client Shared Jozi City (`285k` tris, mixed skeleton/impact/inspect/edit/verify/lookdev/Cycles):** **`8/8` clients, `0` errors**, `edit_p50 = 161.34 ms` (note: blocking 8 s shared-session Cycles render raised shared-session `edit_p95` to `7.91 s`; Wave 8 targets non-blocking read snapshots / copy-on-render worker offloading).
+  - First-class CLI commands (`albedo edit`, `albedo relight`, `albedo residual`, `albedo open --isolation private --project <id>`) and expanded **29-tool MCP server** passing `scripts/check.sh` (`6/6` gates).
+
 ## Next Steps
-1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`, `0030`, `0032`) to `projects.blender.org`.
-2. Build optional unpatched `7ff2de0b` control binary when preparing public benchmark publication for exact same-revision patch attribution.
+1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`, `0030`, `0032`, `0033`) to `projects.blender.org`.
+2. Wave 8 priorities from live Wave 7 receipts:
+   - Strip dead opt-in `ALBEDO_*=0` code from default Cycles Metal PSO specialization to eliminate the `+22%` non-hair E0 occupancy overhead on building scenes.
+   - Wire Patch `0035` (`ALBEDO_NATIVE_PRIMARY_EDGE=1`) into the 4-subframe Halton MetalFX path (`SUBFRAMES=4`) with 2× jittered native primary edges so curved thin neon rings stay anti-aliased AND concrete facades stay clean.
+   - Debug `0034` Temporal ReSTIR DI triangle-emitter reconstruction/MIS before ever enabling outside experimental mode.
+   - Support non-blocking read/edit concurrency alongside long shared-session Cycles renders.

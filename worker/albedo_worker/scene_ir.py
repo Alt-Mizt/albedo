@@ -13,8 +13,12 @@ from mathutils import Euler, Vector
 
 from .utils import (
     activate_scene,
+    assign_object_material,
     compute_object_world_aabb,
-    ensure_principled_material,
+    ensure_session_material,
+    ensure_unique_object_data,
+    get_material_logical_name,
+    resolve_scene_object,
 )
 
 
@@ -66,7 +70,8 @@ def inspect_scene(scene: bpy.types.Scene, include_materials: bool = True) -> dic
 
         for slot in obj.material_slots:
             if slot.material is not None:
-                mat_names.append(slot.material.name)
+                logical = get_material_logical_name(slot.material)
+                mat_names.append(logical)
                 used_materials[slot.material.name] = slot.material
 
         entry: dict[str, Any] = {
@@ -121,10 +126,12 @@ def inspect_scene(scene: bpy.types.Scene, include_materials: bool = True) -> dic
 
     materials_out: list[dict[str, Any]] = []
     if include_materials:
-        for mat_name in sorted(used_materials.keys()):
-            mat = used_materials[mat_name]
+        for _phys_name, mat in sorted(
+            used_materials.items(),
+            key=lambda kv: (get_material_logical_name(kv[1]), kv[0]),
+        ):
             mat_info: dict[str, Any] = {
-                "name": mat.name,
+                "name": get_material_logical_name(mat),
                 "users": int(mat.users),
                 "textures": [],
             }
@@ -177,15 +184,28 @@ def _link_object_to_scene(scene: bpy.types.Scene, obj: bpy.types.Object) -> None
         scene.collection.objects.link(obj)
 
 
-def _assign_material(obj: bpy.types.Object, mat_name: str | None) -> None:
+def _assign_material(scene: bpy.types.Scene, obj: bpy.types.Object, mat_name: str | None) -> None:
     if not mat_name:
         return
-    mat, _ = ensure_principled_material(mat_name)
-    if obj.data is not None and hasattr(obj.data, "materials"):
-        if len(obj.data.materials) == 0:
-            obj.data.materials.append(mat)
+    mat, _, _ = ensure_session_material(scene, mat_name, for_write=True)
+    assign_object_material(obj, mat, 0)
+
+
+def _apply_object_role(obj: bpy.types.Object, spec: dict[str, Any]) -> None:
+    for key in ("role", "albedo_role"):
+        if key in spec:
+            role = spec[key]
+            if role is None or str(role).strip() == "":
+                if "albedo_role" in obj:
+                    del obj["albedo_role"]
+            else:
+                obj["albedo_role"] = str(role).strip().lower()
+    if "is_backdrop" in spec:
+        if spec["is_backdrop"] is None:
+            if "albedo_backdrop" in obj:
+                del obj["albedo_backdrop"]
         else:
-            obj.data.materials[0] = mat
+            obj["albedo_backdrop"] = bool(spec["is_backdrop"])
 
 
 def _op_create_primitive(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
@@ -275,9 +295,21 @@ def _op_create_primitive(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
 
         existing = scene.objects.get(name)
         if existing is not None and existing.type == "MESH" and spec.get("replace", True):
-            mesh = existing.data
-            bm.to_mesh(mesh)
-            mesh.update()
+            if existing.data is None or int(getattr(existing.data, "users", 1)) > 1:
+                slot_mats = [slot.material for slot in existing.material_slots]
+                slot_links = [slot.link for slot in existing.material_slots]
+                mesh = bpy.data.meshes.new(name=f"{name}_Mesh")
+                bm.to_mesh(mesh)
+                mesh.update()
+                existing.data = mesh
+                for idx, (sm, sl) in enumerate(zip(slot_mats, slot_links)):
+                    assign_object_material(existing, sm, idx)
+                    if idx < len(existing.material_slots):
+                        existing.material_slots[idx].link = sl
+            else:
+                mesh = existing.data
+                bm.to_mesh(mesh)
+                mesh.update()
             obj = existing
             action = "modified"
         else:
@@ -306,7 +338,8 @@ def _op_create_primitive(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
         if parent_obj is not None:
             obj.parent = parent_obj
     if "material" in spec and spec["material"]:
-        _assign_material(obj, str(spec["material"]))
+        _assign_material(scene, obj, str(spec["material"]))
+    _apply_object_role(obj, spec)
 
     obj.update_tag()
     return {"op": "create_primitive", "object": obj.name, "action": action}
@@ -314,7 +347,7 @@ def _op_create_primitive(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
 
 def _op_set_transform(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     obj_name = str(spec["object"])
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         raise KeyError(f"Object '{obj_name}' not found in scene '{scene.name}'")
     if "location" in spec and spec["location"] is not None:
@@ -335,6 +368,7 @@ def _op_set_transform(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str,
         obj.hide_render = bool(spec["hide_render"])
     if "hide_viewport" in spec and spec["hide_viewport"] is not None:
         obj.hide_viewport = bool(spec["hide_viewport"])
+    _apply_object_role(obj, spec)
     obj.update_tag()
     return {"op": "set_transform", "object": obj.name, "action": "modified"}
 
@@ -342,7 +376,7 @@ def _op_set_transform(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str,
 def _op_set_light(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     obj_name = str(spec["object"])
     light_type = str(spec.get("light_type", "AREA")).upper()
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         ld = bpy.data.lights.new(name=f"{obj_name}_Data", type=light_type)
         obj = bpy.data.objects.new(name=obj_name, object_data=ld)
@@ -351,7 +385,7 @@ def _op_set_light(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any
     else:
         if obj.type != "LIGHT":
             raise TypeError(f"Object '{obj_name}' is of type '{obj.type}', not 'LIGHT'")
-        ld = obj.data
+        ld = ensure_unique_object_data(obj)
         if "light_type" in spec and spec["light_type"] is not None:
             ld.type = light_type
         action = "modified"
@@ -391,7 +425,7 @@ def _op_set_light(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any
 
 def _op_set_camera(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     obj_name = str(spec.get("object", "Camera"))
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         cd = bpy.data.cameras.new(name=f"{obj_name}_Data")
         obj = bpy.data.objects.new(name=obj_name, object_data=cd)
@@ -400,7 +434,7 @@ def _op_set_camera(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, An
     else:
         if obj.type != "CAMERA":
             raise TypeError(f"Object '{obj_name}' is of type '{obj.type}', not 'CAMERA'")
-        cd = obj.data
+        cd = ensure_unique_object_data(obj)
         action = "modified"
 
     if "location" in spec and spec["location"] is not None:
@@ -446,8 +480,7 @@ def _op_set_camera(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, An
 
 def _op_set_material_pbr(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     mat_name = str(spec["material"])
-    existed = bpy.data.materials.get(mat_name) is not None
-    mat, bsdf = ensure_principled_material(mat_name)
+    mat, bsdf, existed = ensure_session_material(scene, mat_name, for_write=True)
 
     if "base_color" in spec and spec["base_color"] is not None:
         bc = list(spec["base_color"])
@@ -465,6 +498,7 @@ def _op_set_material_pbr(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
         ("alpha", "Alpha"),
         ("subsurface_weight", "Subsurface Weight"),
         ("specular_ior_level", "Specular IOR Level"),
+        ("transmission_weight", "Transmission Weight"),
     )
     for key, sock_name in scalar_map:
         if key in spec and spec[key] is not None and sock_name in bsdf.inputs:
@@ -478,13 +512,13 @@ def _op_set_material_pbr(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
             bsdf.inputs["Emission Color"].default_value = tuple(float(v) for v in ec[:4])
 
     if "object" in spec and spec["object"]:
-        obj = scene.objects.get(str(spec["object"]))
+        obj = resolve_scene_object(scene, str(spec["object"]))
         if obj is not None:
-            _assign_material(obj, mat.name)
+            assign_object_material(obj, mat, 0)
 
     return {
         "op": "set_material_pbr",
-        "material": mat.name,
+        "material": get_material_logical_name(mat),
         "action": "modified" if existed else "created",
     }
 
@@ -565,7 +599,8 @@ def _op_create_mesh_bulk(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[s
         sc = spec["scale"]
         obj.scale = (float(sc), float(sc), float(sc)) if isinstance(sc, (int, float)) else tuple(float(v) for v in sc)
     if "material" in spec and spec["material"]:
-        _assign_material(obj, str(spec["material"]))
+        _assign_material(scene, obj, str(spec["material"]))
+    _apply_object_role(obj, spec)
 
     obj.update_tag()
     return {
@@ -612,7 +647,7 @@ def _get_or_create_fcurve(
 
 def _op_set_fcurve_bulk(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     obj_name = str(spec["object"])
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         raise KeyError(f"Object '{obj_name}' not found in scene '{scene.name}'")
     data_path = str(spec["data_path"])
@@ -655,7 +690,7 @@ def _op_set_fcurve_bulk(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[st
 
 def _op_delete_object(scene: bpy.types.Scene, spec: dict[str, Any]) -> dict[str, Any]:
     obj_name = str(spec["object"])
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         return {"op": "delete_object", "object": obj_name, "action": "missing"}
     if scene.camera == obj:

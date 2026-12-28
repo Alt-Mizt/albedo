@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use daemon::{
-    ArbiterDaemon, DaemonConfig, DaemonHandle, WorkerCommand, install_signal_handlers,
+    ArbiterDaemon, DEFAULT_MAX_WORKERS, DaemonConfig, DaemonHandle, MAX_WORKERS_LIMIT,
+    WorkerCommand, default_max_workers, install_signal_handlers,
 };
 pub use discovery::{
     default_store_dir, discover_blender_bin, discover_metalfx_bin, discover_worker_dir,
@@ -38,6 +39,8 @@ pub enum ArbiterError {
     Store(#[from] albedo_store::StoreError),
     #[error("invalid memory policy: {0}")]
     InvalidMemoryPolicy(String),
+    #[error("invalid worker pool configuration: {0}")]
+    InvalidWorkerPool(String),
     #[error("failed to query process memory for pid {pid}: {message}")]
     MemoryTelemetry { pid: u32, message: String },
     #[error("worker startup failed: {0}")]

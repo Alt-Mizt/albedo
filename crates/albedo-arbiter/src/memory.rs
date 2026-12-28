@@ -4,9 +4,9 @@ use std::collections::{HashSet, VecDeque};
 
 use albedo_proto::{
     METHOD_AGENT_OPTIMIZE_UNTIL, METHOD_EXPORT, METHOD_RENDER, METHOD_RENDER_LOOKDEV,
-    METHOD_RENDER_ROI, METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SESSION_OPEN,
-    METHOD_SOLVE_CONSTRAINTS, METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, MemoryPressure,
-    MemoryStatus,
+    METHOD_RENDER_RELIGHT_BATCH, METHOD_RENDER_RESIDUAL_EDIT, METHOD_RENDER_ROI,
+    METHOD_RENDER_SEQUENCE, METHOD_RENDER_TURBO, METHOD_SESSION_OPEN, METHOD_SOLVE_CONSTRAINTS,
+    METHOD_SOLVE_DIFFERENTIABLE, METHOD_SOLVE_LIGHTING, MemoryPressure, MemoryStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,13 +135,32 @@ impl MemoryGuard {
     /// Sample live physical footprints for the daemon, optional worker PID,
     /// and any active child helper processes spawned by the worker (e.g. `albedo-metalfx serve`).
     pub fn sample(&self, daemon_pid: u32, worker_pid: Option<u32>) -> MemoryStatus {
+        match worker_pid {
+            Some(pid) if pid > 0 => self.sample_pool(daemon_pid, &[pid]),
+            _ => self.sample_pool(daemon_pid, &[]),
+        }
+    }
+
+    /// Sample live unified physical footprints across the daemon, ALL active worker PIDs in the
+    /// pool, and ALL active descendant helper processes spawned by those workers.
+    pub fn sample_pool(&self, daemon_pid: u32, worker_pids: &[u32]) -> MemoryStatus {
         let daemon_bytes = process_phys_footprint_bytes(daemon_pid).unwrap_or(0);
-        let worker_bytes = worker_pid
-            .and_then(|pid| process_phys_footprint_bytes(pid).ok())
-            .unwrap_or(0);
-        let helper_bytes = worker_pid
-            .map(|pid| descendant_phys_footprint_bytes(pid, Some(daemon_pid)))
-            .unwrap_or(0);
+        let mut seen = HashSet::new();
+        if daemon_pid > 0 {
+            seen.insert(daemon_pid);
+        }
+        let mut worker_bytes = 0u64;
+        let mut helper_bytes = 0u64;
+        for &pid in worker_pids {
+            if pid == 0 || !seen.insert(pid) {
+                continue;
+            }
+            if let Ok(bytes) = process_phys_footprint_bytes(pid) {
+                worker_bytes = worker_bytes.saturating_add(bytes);
+            }
+            helper_bytes =
+                helper_bytes.saturating_add(descendant_phys_footprint_bytes(pid, Some(daemon_pid)));
+        }
         self.status_from_bytes_with_helpers(daemon_bytes, worker_bytes, helper_bytes)
     }
 
@@ -201,6 +220,19 @@ impl MemoryGuard {
         self.check_admission(status.total_phys_footprint_bytes, estimated_extra_bytes)
     }
 
+    /// Check admission across the daemon plus ALL active workers and helpers in the pool.
+    pub fn check_admission_for_pool(
+        &self,
+        daemon_pid: u32,
+        worker_pids: &[u32],
+        estimated_extra_bytes: u64,
+    ) -> (MemoryStatus, AdmissionDecision) {
+        let status = self.sample_pool(daemon_pid, worker_pids);
+        let decision =
+            self.check_admission(status.total_phys_footprint_bytes, estimated_extra_bytes);
+        (status, decision)
+    }
+
     /// Check admission against `current_total_bytes` plus `estimated_extra_bytes`.
     pub fn check_admission(
         &self,
@@ -257,6 +289,8 @@ pub fn is_heavy_method(method: &str) -> bool {
             | METHOD_RENDER_TURBO
             | METHOD_RENDER_SEQUENCE
             | METHOD_RENDER_LOOKDEV
+            | METHOD_RENDER_RELIGHT_BATCH
+            | METHOD_RENDER_RESIDUAL_EDIT
             | METHOD_SOLVE_LIGHTING
             | METHOD_SOLVE_CONSTRAINTS
             | METHOD_SOLVE_DIFFERENTIABLE
@@ -469,6 +503,76 @@ pub fn estimate_request_extra_bytes(method: &str, params: &Value) -> u64 {
                 .saturating_mul(3)
                 .saturating_add(16 * MIB)
                 .max(64 * MIB)
+        }
+        METHOD_RENDER_RELIGHT_BATCH => {
+            // Forward linear relighting batch:
+            // - Light-group basis matrix `(K, H*W*3)` f32 (`pixels * 12 * lights`)
+            // - Fixed ambient/emission pass `(H*W*3)` f32 (`pixels * 12`)
+            // - Optional contiguous RGB channel split (`vary_color: true`) doubling basis bytes
+            // - Recombination chunk buffer + stats scratch (`max_working_mb` in [16, 256] MiB,
+            //   default 128 MiB, or at least one full f32 RGB output frame + stats scratch)
+            // Intentionally uncapped on the high end so giant `res * lights` batches exceed the
+            // 72% hard watermark on 8 GB Macs instead of sneaking under a low 320 MiB cap.
+            let pixels = res_pixels.unwrap_or(1280 * 960);
+            let light_count = params
+                .get("lights")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len().max(1) as u64)
+                .unwrap_or(16);
+            let vary_color = params
+                .get("vary_color")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let working_budget_mb = params
+                .get("max_working_mb")
+                .and_then(|v| {
+                    v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                            .map(|f| f.round() as u64)
+                    })
+                })
+                .unwrap_or(128)
+                .clamp(16, 256);
+            let rig_count = params
+                .get("weights")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len().max(1) as u64)
+                .or_else(|| {
+                    params
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .map(|c| c.max(1))
+                })
+                .unwrap_or(8);
+
+            let frame_bytes = pixels.saturating_mul(12);
+            let basis_bytes = frame_bytes.saturating_mul(light_count);
+            let fixed_emission_bytes = frame_bytes;
+            let channel_split_bytes = if vary_color { basis_bytes } else { 0 };
+            let stats_scratch_bytes = pixels.saturating_mul(8);
+            let chunk_frames = rig_count.min(4);
+            let chunk_buffer_bytes = frame_bytes.saturating_add(stats_scratch_bytes).max(
+                working_budget_mb.saturating_mul(MIB).min(
+                    frame_bytes
+                        .saturating_mul(chunk_frames)
+                        .saturating_add(16 * MIB),
+                ),
+            );
+
+            basis_bytes
+                .saturating_add(fixed_emission_bytes)
+                .saturating_add(channel_split_bytes)
+                .saturating_add(chunk_buffer_bytes)
+                .max(32 * MIB)
+        }
+        METHOD_RENDER_RESIDUAL_EDIT => {
+            // Correlated residual path integral: base buffer + residual edit buffer + scratch film.
+            let pixels = res_pixels.unwrap_or(1280 * 960);
+            pixels
+                .saturating_mul(96)
+                .saturating_add(16 * MIB)
+                .clamp(32 * MIB, 384 * MIB)
         }
         METHOD_SOLVE_CONSTRAINTS => 16 * MIB,
         METHOD_AGENT_OPTIMIZE_UNTIL => 32 * MIB,
@@ -1245,6 +1349,59 @@ mod tests {
     }
 
     #[test]
+    fn sample_pool_sums_multiple_workers_and_deduplicates_pids() {
+        use std::process::Command;
+
+        let mut w1 = Command::new("python3")
+            .arg("-c")
+            .arg("import time; b = bytearray(5 * 1024 * 1024); time.sleep(5)")
+            .spawn()
+            .expect("spawn w1");
+        let mut w2 = Command::new("python3")
+            .arg("-c")
+            .arg("import time; b = bytearray(7 * 1024 * 1024); time.sleep(5)")
+            .spawn()
+            .expect("spawn w2");
+        let p1 = w1.id();
+        let p2 = w2.id();
+
+        for _ in 0..40 {
+            let f1 = process_phys_footprint_bytes(p1).unwrap_or(0);
+            let f2 = process_phys_footprint_bytes(p2).unwrap_or(0);
+            if f1 >= 4 * 1024 * 1024 && f2 >= 6 * 1024 * 1024 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let guard = MemoryGuard::with_total_ram_bytes(MemoryPolicy::default(), EIGHT_GIB)
+            .expect("valid guard");
+        let single = guard.sample_pool(std::process::id(), &[p1]);
+        let pooled = guard.sample_pool(std::process::id(), &[p1, p2, p1, 0]);
+
+        let _ = w1.kill();
+        let _ = w1.wait();
+        let _ = w2.kill();
+        let _ = w2.wait();
+
+        assert!(
+            pooled.worker_phys_footprint_bytes > single.worker_phys_footprint_bytes,
+            "pooled worker bytes ({}) must exceed single worker bytes ({})",
+            pooled.worker_phys_footprint_bytes,
+            single.worker_phys_footprint_bytes
+        );
+        assert!(pooled.worker_phys_footprint_bytes >= 10 * 1024 * 1024);
+        assert_eq!(
+            pooled.total_phys_footprint_bytes,
+            pooled.daemon_phys_footprint_bytes
+                + pooled.worker_phys_footprint_bytes
+                + pooled.helper_phys_footprint_bytes
+        );
+        assert!(is_heavy_method(METHOD_RENDER_RELIGHT_BATCH));
+        assert!(is_heavy_method(METHOD_RENDER_RESIDUAL_EDIT));
+    }
+
+    #[test]
     fn wave6_turbo_refine_fraction_adds_bounded_headroom() {
         const MIB: u64 = 1024 * 1024;
         let res_2k = [1920, 1440];
@@ -1312,6 +1469,105 @@ mod tests {
             "2K half-res turbo with 30% native refine ({} MiB) should stay below full-res 2K render ({} MiB)",
             refine_30 / MIB,
             render_2k / MIB
+        );
+    }
+
+    #[test]
+    fn relight_batch_accounts_for_lights_and_rejects_oversized_8gb_oom_requests() {
+        const MIB: u64 = 1024 * 1024;
+        let guard = MemoryGuard::with_total_ram_bytes(MemoryPolicy::default(), EIGHT_GIB)
+            .expect("valid 8 GiB guard");
+
+        // 1) Explicit `lights` array scales basis memory linearly; omitting `lights` uses
+        //    conservative default of 16 lights.
+        let lights_4: Vec<String> = (0..4).map(|i| format!("L{i}")).collect();
+        let lights_16: Vec<String> = (0..16).map(|i| format!("L{i}")).collect();
+        let lights_64: Vec<String> = (0..64).map(|i| format!("L{i}")).collect();
+
+        let est_4k_4 = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [3840, 2160], "lights": lights_4}),
+        );
+        let est_4k_16 = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [3840, 2160], "lights": lights_16}),
+        );
+        let est_4k_default = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [3840, 2160]}),
+        );
+        assert_eq!(
+            est_4k_default, est_4k_16,
+            "omitted lights must default conservatively to 16 lights"
+        );
+        let px_4k: u64 = 3840 * 2160;
+        assert!(
+            est_4k_4 >= px_4k * 12 * 4 + px_4k * 12,
+            "4K 4-light relight must account for pixels*12*lights + fixed/chunk buffers"
+        );
+        assert!(
+            est_4k_16 > 320 * MIB && est_4k_16 >= px_4k * 12 * 16 + px_4k * 12,
+            "4K 16-light relight ({} MiB) must not be capped down to 320 MiB",
+            est_4k_16 / MIB
+        );
+        assert!(est_4k_16 > est_4k_4);
+
+        // 2) `vary_color: true` accounts for contiguous per-channel basis copies.
+        let est_2k_scalar = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [1920, 1440], "lights": lights_4, "vary_color": false}),
+        );
+        let est_2k_rgb = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [1920, 1440], "lights": lights_4, "vary_color": true}),
+        );
+        assert_eq!(est_2k_rgb - est_2k_scalar, (1920 * 1440) * 12 * 4);
+
+        // 3) Modest interactive batch at 512x384 with 4 lights stays compact and is admitted.
+        let est_small = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [512, 384], "lights": lights_4}),
+        );
+        assert!((32 * MIB..=64 * MIB).contains(&est_small));
+        assert_eq!(
+            guard.check_admission(GIB, est_small),
+            AdmissionDecision::Allow
+        );
+
+        // 4) Truly giant 4K x 64-light and 8K x default-16-light requests exceed the 72% hard
+        //    watermark (5.76 GiB) on an 8 GB Mac and are rejected before OOMing Blender.
+        let est_4k_64 = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [3840, 2160], "lights": lights_64}),
+        );
+        assert!(
+            est_4k_64 >= 6 * GIB,
+            "4K x 64-light relight must estimate >= 6 GiB, got {} MiB",
+            est_4k_64 / MIB
+        );
+        assert!(
+            matches!(
+                guard.check_admission(512 * MIB, est_4k_64),
+                AdmissionDecision::Reject { .. }
+            ),
+            "4K x 64-light relight must be rejected by 8 GB hard watermark"
+        );
+
+        let est_8k_default = estimate_request_extra_bytes(
+            METHOD_RENDER_RELIGHT_BATCH,
+            &json!({"res": [7680, 4320]}),
+        );
+        assert!(
+            est_8k_default >= 6 * GIB,
+            "8K x default 16-light relight must estimate >= 6 GiB, got {} MiB",
+            est_8k_default / MIB
+        );
+        assert!(
+            matches!(
+                guard.check_admission(512 * MIB, est_8k_default),
+                AdmissionDecision::Reject { .. }
+            ),
+            "8K x default 16-light relight must be rejected by 8 GB hard watermark"
         );
     }
 }

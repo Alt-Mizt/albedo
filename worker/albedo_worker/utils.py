@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
+import hashlib
+import json
 import os
 import resource
+import secrets
 import sys
 from typing import Any
 
@@ -15,6 +19,12 @@ from mathutils import Vector
 
 _METALRT_CONFIGURED = False
 _METALRT_ACTIVE = False
+
+_OWNER_TAG_PROP = "_albedo_owner_tag"
+_LOGICAL_NAME_PROP = "_albedo_logical_name"
+_MAT_MAP_PROP = "_albedo_mat_l2p"
+_SCOPED_MAT_PREFIX = "__alb_"
+_MAX_BLENDER_ID_BYTES = 63
 
 
 class _TaskVmInfo(ctypes.Structure):
@@ -150,10 +160,28 @@ def activate_scene(scene: bpy.types.Scene) -> bpy.types.Depsgraph:
     return bpy.context.evaluated_depsgraph_get()
 
 
+def resolve_scene_object(scene: bpy.types.Scene, name: str) -> bpy.types.Object | None:
+    """Resolve an object inside `scene`, matching Blender's `.NNN` library-load suffix if unique."""
+    if not name:
+        return None
+    direct = scene.objects.get(name)
+    if direct is not None:
+        return direct
+    prefix = f"{name}."
+    matches = [o for o in scene.objects if o.name.startswith(prefix) and o.name[len(prefix) :].isdigit()]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def resolve_camera(scene: bpy.types.Scene, camera_name: str | None = None) -> bpy.types.Object | None:
     """Resolve explicit camera by name, active scene camera, or first camera in scene."""
     if camera_name:
-        cam = scene.objects.get(camera_name) or bpy.data.objects.get(camera_name)
+        cam = resolve_scene_object(scene, camera_name)
+        if cam is None:
+            cand = bpy.data.objects.get(camera_name)
+            if cand is not None and cand.name in scene.objects:
+                cam = cand
         if cam is None or cam.type != "CAMERA":
             raise ValueError(f"Camera '{camera_name}' not found in scene '{scene.name}'")
         return cam
@@ -337,11 +365,8 @@ def set_gn_input(obj: bpy.types.Object, mod: bpy.types.Modifier, key: str, value
     obj.update_tag()
 
 
-def ensure_principled_material(name: str) -> tuple[bpy.types.Material, bpy.types.ShaderNode]:
-    """Get or create a material with a Principled BSDF connected to Material Output."""
-    mat = bpy.data.materials.get(name)
-    if mat is None:
-        mat = bpy.data.materials.new(name=name)
+def _ensure_principled_nodes(mat: bpy.types.Material) -> bpy.types.ShaderNode:
+    """Ensure `mat` has a Principled BSDF connected to Material Output and return the BSDF."""
     if mat.node_tree is None and hasattr(mat, "use_nodes"):
         mat.use_nodes = True
     nt = mat.node_tree
@@ -358,7 +383,354 @@ def ensure_principled_material(name: str) -> tuple[bpy.types.Material, bpy.types
         out = nt.nodes.new("ShaderNodeOutputMaterial")
     if not out.inputs["Surface"].is_linked:
         nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-    return mat, bsdf
+    return bsdf
+
+
+def _mint_unique_owner_tag(exclude_scene: bpy.types.Scene | None = None) -> str:
+    used = {
+        str(sc.get(_OWNER_TAG_PROP))
+        for sc in bpy.data.scenes
+        if sc != exclude_scene and sc.get(_OWNER_TAG_PROP)
+    }
+    while True:
+        tag = secrets.token_hex(4)
+        if tag not in used:
+            return tag
+
+
+def ensure_scene_owner_tag(scene: bpy.types.Scene) -> str:
+    """Return a unique per-scene owner tag, minting one if missing or duplicated by copy()."""
+    cur = scene.get(_OWNER_TAG_PROP)
+    if isinstance(cur, str) and cur:
+        collision = any(sc != scene and sc.get(_OWNER_TAG_PROP) == cur for sc in bpy.data.scenes)
+        if not collision:
+            return cur
+    tag = _mint_unique_owner_tag(exclude_scene=scene)
+    scene[_OWNER_TAG_PROP] = tag
+    return tag
+
+
+def reset_scene_owner_tag(scene: bpy.types.Scene, *, clear_mat_map: bool = False) -> str:
+    """Force-assign a brand-new unique owner tag to `scene`."""
+    tag = _mint_unique_owner_tag(exclude_scene=scene)
+    scene[_OWNER_TAG_PROP] = tag
+    if clear_mat_map and _MAT_MAP_PROP in scene:
+        del scene[_MAT_MAP_PROP]
+    return tag
+
+
+def _load_scene_mat_map(scene: bpy.types.Scene) -> dict[str, str]:
+    raw = scene.get(_MAT_MAP_PROP)
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_scene_mat_map(scene: bpy.types.Scene, mapping: dict[str, str]) -> None:
+    if mapping:
+        scene[_MAT_MAP_PROP] = json.dumps(mapping, sort_keys=True, separators=(",", ":"))
+    elif _MAT_MAP_PROP in scene:
+        del scene[_MAT_MAP_PROP]
+
+
+def get_scene_mat_map(scene: bpy.types.Scene) -> dict[str, str]:
+    """Return a copy of the logical-to-physical material registry stored on `scene`."""
+    return _load_scene_mat_map(scene)
+
+
+def set_scene_mat_map(scene: bpy.types.Scene, mapping: dict[str, str]) -> None:
+    """Replace the logical-to-physical material registry stored on `scene`."""
+    _save_scene_mat_map(scene, mapping)
+
+
+def get_material_logical_name(mat: bpy.types.Material | None) -> str:
+    """Return the clean logical material name exposed outside Blender's global namespace."""
+    if mat is None:
+        return ""
+    prop = mat.get(_LOGICAL_NAME_PROP)
+    if isinstance(prop, str) and prop:
+        return prop
+    return str(mat.name)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def make_scoped_material_name(owner_tag: str, logical_name: str) -> str:
+    """Build a collision-free physical Blender material name strictly within 63 UTF-8 bytes."""
+    prefix = f"{_SCOPED_MAT_PREFIX}{owner_tag}_"
+    full = f"{prefix}{logical_name}"
+    if len(full.encode("utf-8")) <= _MAX_BLENDER_ID_BYTES and full not in bpy.data.materials:
+        return full
+
+    h = hashlib.blake2b(logical_name.encode("utf-8"), digest_size=3).hexdigest()
+    prefix_len = len(prefix.encode("utf-8"))
+    for attempt in range(1000):
+        suffix = f"_{h}" if attempt == 0 else f"_{h}{attempt}"
+        budget = _MAX_BLENDER_ID_BYTES - prefix_len - len(suffix.encode("utf-8"))
+        cand = f"{prefix}{_truncate_utf8(logical_name, budget)}{suffix}"
+        if cand not in bpy.data.materials:
+            return cand
+    return f"{prefix}{secrets.token_hex(6)}"
+
+
+def _count_local_material_users(mat: bpy.types.Material, scene: bpy.types.Scene) -> int:
+    """Count Blender ID users of `mat` accounted for strictly by objects/data in `scene`."""
+    local_users = 0
+    seen_data_ptrs: set[int] = set()
+    for obj in scene.objects:
+        for slot in obj.material_slots:
+            if slot.link == "OBJECT" and slot.material == mat:
+                local_users += 1
+        data = obj.data
+        if data is not None and hasattr(data, "materials"):
+            ptr = int(data.as_pointer()) if hasattr(data, "as_pointer") else id(data)
+            if ptr not in seen_data_ptrs:
+                seen_data_ptrs.add(ptr)
+                for m in data.materials:
+                    if m == mat:
+                        local_users += 1
+    if bool(getattr(mat, "use_fake_user", False)):
+        local_users += 1
+    return local_users
+
+
+def is_material_used_by_other_scene(mat: bpy.types.Material, scene: bpy.types.Scene) -> bool:
+    """Return True if any other scene or external datablock references `mat`."""
+    mat_name = mat.name
+    for other_sc in bpy.data.scenes:
+        if other_sc == scene:
+            continue
+        for obj in other_sc.objects:
+            for slot in obj.material_slots:
+                if slot.material == mat:
+                    return True
+            data = obj.data
+            if data is not None and hasattr(data, "materials"):
+                for m in data.materials:
+                    if m == mat:
+                        return True
+        if mat_name in _load_scene_mat_map(other_sc).values():
+            return True
+    mat_users = int(getattr(mat, "users", 0))
+    if mat_users > _count_local_material_users(mat, scene):
+        return True
+    return False
+
+
+def ensure_unique_object_data(obj: bpy.types.Object) -> Any:
+    """Copy-on-write `obj.data` if it is shared with another object."""
+    data = obj.data
+    if data is not None and int(getattr(data, "users", 1)) > 1:
+        obj.data = data.copy()
+    return obj.data
+
+
+def assign_object_material(
+    obj: bpy.types.Object,
+    mat: bpy.types.Material | None,
+    slot_index: int = 0,
+) -> None:
+    """Assign `mat` to `obj` slot `slot_index` without leaking across shared static meshes."""
+    if obj.data is None or not hasattr(obj.data, "materials"):
+        return
+    idx = int(slot_index)
+    if int(getattr(obj.data, "users", 1)) > 1:
+        if idx < len(obj.material_slots):
+            slot = obj.material_slots[idx]
+            slot.link = "OBJECT"
+            slot.material = mat
+            return
+        # Extending slot count on a shared mesh requires COW so other sessions' meshes stay clean.
+        obj.data = obj.data.copy()
+
+    mats = obj.data.materials
+    if idx < len(mats):
+        if idx < len(obj.material_slots) and obj.material_slots[idx].link == "OBJECT":
+            obj.material_slots[idx].material = None
+            obj.material_slots[idx].link = "DATA"
+        mats[idx] = mat
+    else:
+        while len(mats) < idx:
+            mats.append(None)
+        mats.append(mat)
+
+
+def resolve_scene_material(
+    scene: bpy.types.Scene,
+    logical_name: str,
+) -> bpy.types.Material | None:
+    """Resolve `logical_name` strictly within `scene` (never leaks another session's material)."""
+    owner_tag = ensure_scene_owner_tag(scene)
+    mat_map = _load_scene_mat_map(scene)
+
+    def _belongs_or_used_in_scene(candidate: bpy.types.Material) -> bool:
+        c_tag = candidate.get(_OWNER_TAG_PROP)
+        if c_tag == owner_tag:
+            return True
+        for obj in scene.objects:
+            for slot in obj.material_slots:
+                if slot.material == candidate:
+                    return True
+        return False
+
+    phys = mat_map.get(logical_name)
+    if phys:
+        cand = bpy.data.materials.get(phys)
+        if cand is not None and _belongs_or_used_in_scene(cand):
+            return cand
+
+    # Scan materials actually attached to objects in `scene` (prefer owned over inherited).
+    inherited: bpy.types.Material | None = None
+    for obj in scene.objects:
+        for slot in obj.material_slots:
+            m = slot.material
+            if m is None:
+                continue
+            if get_material_logical_name(m) == logical_name or m.name == logical_name:
+                if m.get(_OWNER_TAG_PROP) == owner_tag:
+                    mat_map[logical_name] = m.name
+                    _save_scene_mat_map(scene, mat_map)
+                    return m
+                if inherited is None:
+                    inherited = m
+    if inherited is not None:
+        return inherited
+
+    return None
+
+
+def ensure_writable_session_material(
+    scene: bpy.types.Scene,
+    mat: bpy.types.Material,
+    logical_name: str | None = None,
+) -> bpy.types.Material:
+    """Copy-on-write `mat` whenever referenced outside `scene`, even if its owner tag matches."""
+    owner_tag = ensure_scene_owner_tag(scene)
+    mat_map = _load_scene_mat_map(scene)
+    resolved_logical = logical_name or get_material_logical_name(mat)
+    mat_tag = mat.get(_OWNER_TAG_PROP)
+
+    shared_other = is_material_used_by_other_scene(mat, scene) or (
+        isinstance(mat_tag, str) and bool(mat_tag) and mat_tag != owner_tag
+    )
+    if shared_other:
+        old_mat = mat
+        new_mat = old_mat.copy()
+        new_mat[_LOGICAL_NAME_PROP] = resolved_logical
+        new_mat[_OWNER_TAG_PROP] = owner_tag
+        new_mat.name = make_scoped_material_name(owner_tag, resolved_logical)
+        for obj in scene.objects:
+            for idx, slot in enumerate(obj.material_slots):
+                if slot.material == old_mat:
+                    if obj.data is not None and int(getattr(obj.data, "users", 1)) > 1:
+                        slot.link = "OBJECT"
+                        slot.material = new_mat
+                    else:
+                        assign_object_material(obj, new_mat, idx)
+        mat_map[resolved_logical] = new_mat.name
+        _save_scene_mat_map(scene, mat_map)
+        return new_mat
+
+    if mat_tag != owner_tag:
+        mat[_LOGICAL_NAME_PROP] = resolved_logical
+        mat[_OWNER_TAG_PROP] = owner_tag
+        if not mat.name.startswith(f"{_SCOPED_MAT_PREFIX}{owner_tag}_"):
+            mat.name = make_scoped_material_name(owner_tag, resolved_logical)
+        mat_map[resolved_logical] = mat.name
+        _save_scene_mat_map(scene, mat_map)
+    elif mat_map.get(resolved_logical) != mat.name:
+        mat_map[resolved_logical] = mat.name
+        _save_scene_mat_map(scene, mat_map)
+    return mat
+
+
+ensure_session_material_writable = ensure_writable_session_material
+
+
+def ensure_session_material(
+    scene: bpy.types.Scene,
+    logical_name: str,
+    *,
+    for_write: bool = True,
+) -> tuple[bpy.types.Material, bpy.types.ShaderNode, bool]:
+    """Get, copy-on-write, or create a session-isolated material for `logical_name`.
+
+    Returns `(material, principled_bsdf, existed_in_scene)`.
+    """
+    owner_tag = ensure_scene_owner_tag(scene)
+    mat_map = _load_scene_mat_map(scene)
+    mat = resolve_scene_material(scene, logical_name)
+
+    if mat is not None:
+        existed = True
+        if for_write:
+            mat = ensure_writable_session_material(scene, mat, logical_name=logical_name)
+        elif mat.get(_OWNER_TAG_PROP) == owner_tag and mat_map.get(logical_name) != mat.name:
+            mat_map[logical_name] = mat.name
+            _save_scene_mat_map(scene, mat_map)
+    else:
+        existed = False
+        phys_name = make_scoped_material_name(owner_tag, logical_name)
+        mat = bpy.data.materials.new(name=phys_name)
+        mat[_LOGICAL_NAME_PROP] = logical_name
+        mat[_OWNER_TAG_PROP] = owner_tag
+        mat_map[logical_name] = mat.name
+        _save_scene_mat_map(scene, mat_map)
+
+    bsdf = _ensure_principled_nodes(mat)
+    return mat, bsdf, existed
+
+
+@contextlib.contextmanager
+def scoped_material_name_park(
+    names: set[str],
+    exclude: set[bpy.types.Material] | None = None,
+):
+    """Temporarily rename materials holding any name in `names` so load/export never collides."""
+    excluded = exclude or set()
+    parked: list[tuple[bpy.types.Material, str]] = []
+    for name in sorted(names):
+        existing = bpy.data.materials.get(name)
+        if existing is None or existing in excluded:
+            continue
+        orig_name = existing.name
+        existing.name = f"__alb_park_{secrets.token_hex(6)}"
+        parked.append((existing, orig_name))
+    try:
+        yield
+    finally:
+        for mat, orig_name in reversed(parked):
+            try:
+                mat.name = orig_name
+            except Exception:
+                pass
+
+
+def ensure_principled_material(
+    name: str,
+    scene: bpy.types.Scene | None = None,
+) -> tuple[bpy.types.Material, bpy.types.ShaderNode]:
+    """Get or create a material with a Principled BSDF connected to Material Output."""
+    if scene is not None:
+        mat, bsdf, _ = ensure_session_material(scene, name, for_write=True)
+        return mat, bsdf
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=name)
+    return mat, _ensure_principled_nodes(mat)
 
 
 def ensure_scene_world(scene: bpy.types.Scene) -> bpy.types.World:

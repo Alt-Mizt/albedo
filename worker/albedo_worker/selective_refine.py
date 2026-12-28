@@ -1045,8 +1045,14 @@ def run_selective_native_refinement(
             "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
             "CYCLES_ALBEDO_METALFX_TEMPORAL": "0",
             "CYCLES_ALBEDO_METALFX_RESET": "1",
-            "CYCLES_ALBEDO_METALFX_SUBFRAMES": None,
+            "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
         }
+        if "ALBEDO_METALFX_SUBFRAMES" in os.environ:
+            base_env["ALBEDO_METALFX_SUBFRAMES"] = "1"
+        if "ALBEDO_METALFX_UPSCALE" in os.environ:
+            base_env["ALBEDO_METALFX_UPSCALE"] = "1.0"
+        if "ALBEDO_METALFX_RESET" in os.environ:
+            base_env["ALBEDO_METALFX_RESET"] = "1"
         if dn_mode in ("none", "off", "raw"):
             scene.cycles.use_denoising = False
             if vl is not None and hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
@@ -1127,7 +1133,16 @@ def run_selective_native_refinement(
             box_shm_path = _allocate_shm_path(f"sref_b{box_idx}")
             temp_shm_paths.append(box_shm_path)
             box_env = dict(base_env)
+            box_env["CYCLES_ALBEDO_METALFX_SUBFRAMES"] = "1"
+            box_env["CYCLES_ALBEDO_METALFX_UPSCALE"] = "1.0"
+            box_env["CYCLES_ALBEDO_METALFX_TEMPORAL"] = "0"
+            box_env["CYCLES_ALBEDO_METALFX_RESET"] = "1"
             box_env["CYCLES_ALBEDO_SHM_OUT"] = box_shm_path
+            if "ALBEDO_SHM_OUT" in os.environ:
+                box_env["ALBEDO_SHM_OUT"] = box_shm_path
+            scene.update_tag()
+            if vl is not None:
+                vl.update()
 
             t_r0 = time.perf_counter()
             with _scoped_env(box_env):
