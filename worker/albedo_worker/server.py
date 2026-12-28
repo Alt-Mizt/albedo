@@ -217,7 +217,7 @@ class AlbedoWorkerServer:
         exit_lookdev: bool = True,
     ) -> tuple[_SessionState, bpy.types.Scene]:
         """Resolve an existing session or auto-create a clean isolated scene for it."""
-        sid = str(session_id or "default")
+        sid = str(session_id or "default").strip() or "default"
         sess = self._sessions.get(sid)
         if sess is not None:
             sc = bpy.data.scenes.get(sess.scene_name)
@@ -477,7 +477,7 @@ class AlbedoWorkerServer:
 
     def _handle_session_open(self, params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
-        sid = str(params.get("session") or "default")
+        sid = str(params.get("session") or "default").strip() or "default"
         blend_path = params.get("blend_path")
         reset = bool(params.get("reset", True))
         reset_all = bool(params.get("reset_all", False))
@@ -697,7 +697,7 @@ class AlbedoWorkerServer:
         }
 
     def _handle_session_close(self, params: dict[str, Any]) -> dict[str, Any]:
-        sid = str(params.get("session") or "default")
+        sid = str(params.get("session") or "default").strip() or "default"
         clear_session_temporal_state(sid)
         clear_sequence_checkpoint_state(sid)
         self._clear_incremental(sid)
@@ -925,6 +925,8 @@ class AlbedoWorkerServer:
             extra["refine_fraction"] = float(params["refine_fraction"])
         if params.get("refine_samples") is not None:
             extra["refine_samples"] = int(params["refine_samples"])
+        if params.get("native_edge") is not None:
+            extra["native_edge"] = bool(params["native_edge"])
         supported_extra = _filter_supported_kwargs(render_turbo, extra)
         res = render_turbo(
             sc,

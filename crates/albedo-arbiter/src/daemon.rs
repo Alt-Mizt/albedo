@@ -461,7 +461,54 @@ fn scheduler_session_key(method: &str, params: &Value) -> String {
 }
 
 fn is_read_cacheable_method(method: &str) -> bool {
-    matches!(method, METHOD_SCENE_SKELETON | METHOD_SCENE_INSPECT)
+    matches!(
+        method,
+        METHOD_SCENE_SKELETON
+            | METHOD_SCENE_INSPECT
+            | METHOD_SCENE_IMPACT
+            | METHOD_SCENE_MEMORY_AUDIT
+            | METHOD_VERIFY
+    )
+}
+
+/// Return whether a method is a heavy blocking render/solver job that occupies a worker slot's
+/// `heavy_in_flight` counter for busy-worker spillover load-balancing.
+fn is_heavy_render_or_solver_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_RENDER
+            | METHOD_RENDER_TURBO
+            | METHOD_RENDER_SEQUENCE
+            | METHOD_RENDER_LOOKDEV
+            | METHOD_RENDER_ROI
+            | "render.roi"
+            | METHOD_RENDER_RELIGHT_BATCH
+            | METHOD_RENDER_RESIDUAL_EDIT
+            | METHOD_SOLVE_LIGHTING
+            | "solve.lighting"
+            | METHOD_SOLVE_DIFFERENTIABLE
+            | METHOD_AGENT_OPTIMIZE_UNTIL
+    )
+}
+
+/// RAII guard tracking an actively executing heavy render/solver job on a worker slot.
+struct HeavyInFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl HeavyInFlightGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for HeavyInFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -621,11 +668,12 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
         }
         METHOD_RENDER
         | METHOD_RENDER_ROI
+        | "render.roi"
         | METHOD_RENDER_TURBO
         | METHOD_RENDER_SEQUENCE
-        | METHOD_RENDER_LOOKDEV => {
+        | METHOD_RENDER_LOOKDEV
+        | METHOD_RENDER_RELIGHT_BATCH => {
             let mutates = params.get("curve_shape").is_some()
-                || params.get("engine").is_some()
                 || params.get("mutate").and_then(Value::as_bool) == Some(true);
             if mutates {
                 Some(MutationScope::Session(0, extract_session_id(params)))
@@ -635,7 +683,6 @@ fn classify_mutation_scope(method: &str, params: &Value) -> Option<MutationScope
         }
         other if other.starts_with("render.") => {
             let mutates = params.get("curve_shape").is_some()
-                || params.get("engine").is_some()
                 || params.get("mutate").and_then(Value::as_bool) == Some(true);
             if mutates {
                 Some(MutationScope::Session(0, extract_session_id(params)))
@@ -725,7 +772,8 @@ struct ReadCacheState {
     order: VecDeque<ReadCacheKey>,
 }
 
-/// Thread-safe revision-checked response cache for pure read queries (`scene.skeleton`, `scene.inspect`).
+/// Thread-safe revision-checked response cache for pure read queries
+/// (`scene.skeleton`, `scene.inspect`, `scene.impact`, `scene.memory_audit`, `verify`).
 struct ReadOnlyCache {
     inner: Mutex<ReadCacheState>,
 }
@@ -1348,16 +1396,26 @@ impl FairScheduler {
     }
 
     /// Pop the next fair job for a worker dispatcher, atomically incrementing `in_flight`
-    /// (for non-continuation jobs) before releasing the scheduler lock so eviction idleness
-    /// checks (`queued_len() == 0 && in_flight == 0`) can never observe a transient zero gap.
-    fn dequeue_for_worker(&self, in_flight: &AtomicUsize) -> Option<DispatchJob> {
+    /// (for non-continuation jobs) and acquiring a [`HeavyInFlightGuard`] (for heavy render/solver
+    /// jobs) before releasing the scheduler lock so eviction idleness and busy-worker spillover
+    /// checks can never observe a transient zero gap.
+    fn dequeue_for_worker(
+        &self,
+        in_flight: &AtomicUsize,
+        heavy_in_flight: &Arc<AtomicUsize>,
+    ) -> Option<(DispatchJob, Option<HeavyInFlightGuard>)> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(job) = Self::pop_next_locked(&mut guard, Instant::now()) {
                 if job.sequence_cont.is_none() {
                     in_flight.fetch_add(1, Ordering::AcqRel);
                 }
-                return Some(job);
+                let heavy_guard = if is_heavy_render_or_solver_method(&job.request.method) {
+                    Some(HeavyInFlightGuard::acquire(heavy_in_flight))
+                } else {
+                    None
+                };
+                return Some((job, heavy_guard));
             }
             if guard.closed {
                 return None;
@@ -1540,10 +1598,76 @@ struct WorkerSlot {
     state: SlotState,
     worker_pid: Arc<AtomicU32>,
     in_flight: Arc<AtomicUsize>,
+    heavy_in_flight: Arc<AtomicUsize>,
     last_used_ms: Arc<AtomicU64>,
     scheduler: Arc<FairScheduler>,
     socket_path: PathBuf,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Return whether `slot` belongs to the shared/spillover `.blend` pool for `requested_blend`
+/// (never matching isolated `session:` or explicit `project:` private workers).
+fn is_blend_pool_slot(slot: &WorkerSlot, requested_blend: &str) -> bool {
+    if slot.blend_path.as_deref() != Some(requested_blend) {
+        return false;
+    }
+    match slot.project_key.as_deref() {
+        None => true,
+        Some(k) => k.starts_with("blend:") || k.starts_with("spill:"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BlendPoolScan {
+    best_idle: Option<usize>,
+    best_busy: Option<usize>,
+    has_starting: bool,
+    has_evicting: bool,
+}
+
+fn scan_blend_pool_slots(
+    slots: &BTreeMap<usize, WorkerSlot>,
+    requested_blend: &str,
+) -> BlendPoolScan {
+    type SlotLoadRank = (usize, usize, usize, usize, usize);
+    let mut best_idle: Option<(SlotLoadRank, usize)> = None;
+    let mut best_busy: Option<(SlotLoadRank, usize)> = None;
+    let mut has_starting = false;
+    let mut has_evicting = false;
+
+    for slot in slots
+        .values()
+        .filter(|s| is_blend_pool_slot(s, requested_blend))
+    {
+        match slot.state {
+            SlotState::Active => {
+                let heavy = slot.heavy_in_flight.load(Ordering::Acquire);
+                let queued = slot.scheduler.queued_len();
+                let in_flight = slot.in_flight.load(Ordering::Acquire);
+                let rank = (heavy, queued, in_flight, slot.sessions.len(), slot.id);
+                if heavy == 0 && queued == 0 {
+                    if best_idle.is_none_or(|(best_r, _)| rank < best_r) {
+                        best_idle = Some((rank, slot.id));
+                    }
+                } else if best_busy.is_none_or(|(best_r, _)| rank < best_r) {
+                    best_busy = Some((rank, slot.id));
+                }
+            }
+            SlotState::Starting => {
+                has_starting = true;
+            }
+            SlotState::Evicting => {
+                has_evicting = true;
+            }
+        }
+    }
+
+    BlendPoolScan {
+        best_idle: best_idle.map(|(_, wid)| wid),
+        best_busy: best_busy.map(|(_, wid)| wid),
+        has_starting,
+        has_evicting,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1716,6 +1840,7 @@ impl WorkerPool {
         let primary_socket = pool.config.primary_worker_socket.clone();
         let worker_pid = Arc::new(AtomicU32::new(0));
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let heavy_in_flight = Arc::new(AtomicUsize::new(0));
         let last_used_ms = Arc::new(AtomicU64::new(pool.shared.elapsed_ms()));
         let scheduler = Arc::new(FairScheduler::new(Arc::clone(&pool.shared)));
         {
@@ -1731,6 +1856,7 @@ impl WorkerPool {
                     state: SlotState::Starting,
                     worker_pid: Arc::clone(&worker_pid),
                     in_flight: Arc::clone(&in_flight),
+                    heavy_in_flight: Arc::clone(&heavy_in_flight),
                     last_used_ms: Arc::clone(&last_used_ms),
                     scheduler: Arc::clone(&scheduler),
                     socket_path: primary_socket.clone(),
@@ -1748,6 +1874,7 @@ impl WorkerPool {
                 primary_socket,
                 worker_pid,
                 in_flight,
+                heavy_in_flight,
                 last_used_ms,
                 scheduler,
             )?;
@@ -1763,6 +1890,7 @@ impl WorkerPool {
         socket_path: PathBuf,
         worker_pid: Arc<AtomicU32>,
         in_flight: Arc<AtomicUsize>,
+        heavy_in_flight: Arc<AtomicUsize>,
         last_used_ms: Arc<AtomicU64>,
         scheduler: Arc<FairScheduler>,
     ) -> Result<(), ArbiterError> {
@@ -1791,6 +1919,7 @@ impl WorkerPool {
         let disp_commits = Arc::clone(&self.worker_commit_to_store);
         let disp_memory = self.memory_guard.clone();
         let disp_in_flight = Arc::clone(&in_flight);
+        let disp_heavy_in_flight = Arc::clone(&heavy_in_flight);
         let disp_last_used = Arc::clone(&last_used_ms);
 
         let thread = thread::Builder::new()
@@ -1808,6 +1937,7 @@ impl WorkerPool {
                     disp_scheduler,
                     disp_pool,
                     disp_in_flight,
+                    disp_heavy_in_flight,
                     disp_last_used,
                 );
                 dispatcher.run();
@@ -2569,6 +2699,56 @@ impl WorkerPool {
             }
         }
 
+        // Busy-worker spillover load-balancing for NEW non-private `.blend` opens (no explicit
+        // `project_id`): keep an already-owned session on its active owner (avoiding mid-sequence
+        // migration/retirement races), and for newly opened sessions reuse the least-busy warm
+        // slot hosting `blend_path` or spill onto a fresh spillover worker when every matching
+        // warm slot is busy (`heavy_in_flight > 0` or `queued_len() > 0`), capacity remains
+        // (`active_slots < max_workers`), and pool RAM has ample headroom (`< soft - 10%`).
+        if !is_internal_restore
+            && override_project_key.is_none()
+            && isolation != Some("private")
+            && project_id.is_none()
+            && let Some(ref requested_blend) = blend_path
+        {
+            let existing_owner = {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner
+                    .session_to_worker
+                    .get(session)
+                    .copied()
+                    .and_then(|wid| {
+                        let slot = inner.slots.get(&wid)?;
+                        if slot.state != SlotState::Active {
+                            return None;
+                        }
+                        // If explicit `isolation: "shared"` is requested, never stay on a non-shared slot.
+                        if isolation == Some("shared") && !slot.is_shared {
+                            return None;
+                        }
+                        // Keep already-owned blend-pool sessions on their active owner (even on reset=true)
+                        // so a same-session reopen never migrates/retires an active render sequence.
+                        if is_blend_pool_slot(slot, requested_blend) {
+                            Some(wid)
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some(wid) = existing_owner {
+                return Ok(RouteTarget {
+                    worker_id: wid,
+                    claimed_shared_key: None,
+                    strip_blend_path: false,
+                });
+            }
+            if isolation != Some("shared")
+                && let Some(target) = self.route_blend_with_spillover(requested_blend)?
+            {
+                return Ok(target);
+            }
+        }
+
         // Explicit shared isolation with no project override stays on Worker 0.
         if override_project_key.is_none() && isolation == Some("shared") && project_id.is_none() {
             return self.shared_slot_target();
@@ -2607,6 +2787,268 @@ impl WorkerPool {
             claimed_shared_key: None,
             strip_blend_path: false,
         })
+    }
+
+    /// Return whether unified pool memory usage (live footprints + active heavy reservations)
+    /// stays below `soft_watermark_pct - 10%` (e.g. `< 45%` on an 8 GB Mac), ensuring a spillover
+    /// worker spawn will not immediately trigger soft-watermark eviction thrash.
+    ///
+    /// Must NOT be called while holding `self.inner`.
+    fn has_spillover_memory_headroom(&self) -> bool {
+        let total_ram = self.memory_guard.system_total_ram_bytes();
+        if total_ram == 0 {
+            return false;
+        }
+        let max_spill_pct = (self.memory_guard.policy().soft_watermark_pct - 10.0).max(0.0);
+        let (mem_status, _) = self.pool_summary();
+        let reserved = self.memory_reservations.current_reserved_bytes();
+        let effective_bytes = mem_status
+            .total_phys_footprint_bytes
+            .saturating_add(reserved);
+        let effective_usage_pct = (effective_bytes as f64 / total_ram as f64) * 100.0;
+        effective_usage_pct < max_spill_pct
+    }
+
+    /// Load-balance a non-private `.blend` `session.open` across warm slots already hosting
+    /// `requested_blend`, spilling onto a new spillover worker slot when every matching warm slot
+    /// is busy (`heavy_in_flight > 0` or `queued_len() > 0`), `active_slots < max_workers`, and
+    /// pool memory has ample headroom (`< soft_watermark_pct - 10%`).
+    ///
+    /// Returns `Ok(None)` if no existing slot hosts `requested_blend` yet.
+    fn route_blend_with_spillover(
+        self: &Arc<Self>,
+        requested_blend: &str,
+    ) -> Result<Option<RouteTarget>, RpcError> {
+        let deadline = Instant::now() + self.config.ready_timeout + Duration::from_secs(5);
+        loop {
+            enum SpillDecision {
+                NoMatch,
+                Route(usize),
+                WaitTransition,
+                TrySpill { fallback_worker_id: usize },
+            }
+
+            let decision = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if inner.shutting_down {
+                        return Err(RpcError::worker_unavailable("daemon shutting down"));
+                    }
+
+                    let scan = scan_blend_pool_slots(&inner.slots, requested_blend);
+
+                    if let Some(idle_wid) = scan.best_idle {
+                        break SpillDecision::Route(idle_wid);
+                    }
+
+                    if scan.has_starting {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let wait_dur = (deadline - now).min(Duration::from_millis(100));
+                            let (guard, _) = self
+                                .cv
+                                .wait_timeout(inner, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            inner = guard;
+                            continue;
+                        }
+                        if let Some(busy_wid) = scan.best_busy {
+                            break SpillDecision::Route(busy_wid);
+                        }
+                        return Err(RpcError::worker_unavailable(format!(
+                            "timed out waiting for spillover worker for '{requested_blend}'"
+                        )));
+                    }
+
+                    if let Some(busy_wid) = scan.best_busy {
+                        if inner.slots.len() < self.config.max_workers {
+                            break SpillDecision::TrySpill {
+                                fallback_worker_id: busy_wid,
+                            };
+                        }
+                        let any_evicting =
+                            inner.slots.values().any(|s| s.state == SlotState::Evicting);
+                        if any_evicting && Instant::now() < deadline {
+                            break SpillDecision::WaitTransition;
+                        }
+                        break SpillDecision::Route(busy_wid);
+                    }
+
+                    if scan.has_evicting {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let wait_dur = (deadline - now).min(Duration::from_millis(100));
+                            let (guard, _) = self
+                                .cv
+                                .wait_timeout(inner, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            inner = guard;
+                            continue;
+                        }
+                        break SpillDecision::NoMatch;
+                    }
+
+                    break SpillDecision::NoMatch;
+                }
+            };
+
+            match decision {
+                SpillDecision::NoMatch => return Ok(None),
+                SpillDecision::Route(worker_id) => {
+                    return Ok(Some(RouteTarget {
+                        worker_id,
+                        claimed_shared_key: None,
+                        strip_blend_path: false,
+                    }));
+                }
+                SpillDecision::WaitTransition => {
+                    let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = self
+                        .cv
+                        .wait_timeout(inner, Duration::from_millis(50))
+                        .unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                SpillDecision::TrySpill { fallback_worker_id } => {
+                    // Check memory headroom outside `self.inner` so process footprint syscalls
+                    // never hold the pool mutex.
+                    if !self.has_spillover_memory_headroom() {
+                        return Ok(Some(RouteTarget {
+                            worker_id: fallback_worker_id,
+                            claimed_shared_key: None,
+                            strip_blend_path: false,
+                        }));
+                    }
+
+                    // Atomically re-verify conditions and reserve the spillover `Starting` slot.
+                    enum ReserveOutcome {
+                        Spawn {
+                            slot_id: usize,
+                            socket_path: PathBuf,
+                            worker_pid: Arc<AtomicU32>,
+                            in_flight: Arc<AtomicUsize>,
+                            heavy_in_flight: Arc<AtomicUsize>,
+                            last_used_ms: Arc<AtomicU64>,
+                            scheduler: Arc<FairScheduler>,
+                        },
+                        Route(usize),
+                        Retry,
+                    }
+
+                    let reserve = {
+                        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        if inner.shutting_down {
+                            return Err(RpcError::worker_unavailable("daemon shutting down"));
+                        }
+
+                        // Re-check whether a matching slot became idle or another thread already
+                        // started a spillover worker while we measured memory headroom.
+                        let scan = scan_blend_pool_slots(&inner.slots, requested_blend);
+
+                        if let Some(wid) = scan.best_idle {
+                            ReserveOutcome::Route(wid)
+                        } else if scan.has_starting {
+                            ReserveOutcome::Retry
+                        } else if inner.slots.len() < self.config.max_workers {
+                            let slot_id = inner.next_slot_id;
+                            inner.next_slot_id = inner.next_slot_id.saturating_add(1);
+                            let spill_key = format!("spill:{requested_blend}:{slot_id}");
+                            let socket_path = next_worker_socket_path();
+                            let worker_pid = Arc::new(AtomicU32::new(0));
+                            let in_flight = Arc::new(AtomicUsize::new(0));
+                            let heavy_in_flight = Arc::new(AtomicUsize::new(0));
+                            let last_used_ms = Arc::new(AtomicU64::new(self.shared.elapsed_ms()));
+                            let scheduler = Arc::new(FairScheduler::new(Arc::clone(&self.shared)));
+                            inner.slots.insert(
+                                slot_id,
+                                WorkerSlot {
+                                    id: slot_id,
+                                    is_shared: false,
+                                    project_key: Some(spill_key),
+                                    blend_path: Some(requested_blend.to_owned()),
+                                    sessions: BTreeSet::new(),
+                                    state: SlotState::Starting,
+                                    worker_pid: Arc::clone(&worker_pid),
+                                    in_flight: Arc::clone(&in_flight),
+                                    heavy_in_flight: Arc::clone(&heavy_in_flight),
+                                    last_used_ms: Arc::clone(&last_used_ms),
+                                    scheduler: Arc::clone(&scheduler),
+                                    socket_path: socket_path.clone(),
+                                    thread: None,
+                                },
+                            );
+                            ReserveOutcome::Spawn {
+                                slot_id,
+                                socket_path,
+                                worker_pid,
+                                in_flight,
+                                heavy_in_flight,
+                                last_used_ms,
+                                scheduler,
+                            }
+                        } else if let Some(wid) = scan.best_busy {
+                            ReserveOutcome::Route(wid)
+                        } else {
+                            ReserveOutcome::Retry
+                        }
+                    };
+
+                    match reserve {
+                        ReserveOutcome::Route(worker_id) => {
+                            return Ok(Some(RouteTarget {
+                                worker_id,
+                                claimed_shared_key: None,
+                                strip_blend_path: false,
+                            }));
+                        }
+                        ReserveOutcome::Retry => continue,
+                        ReserveOutcome::Spawn {
+                            slot_id,
+                            socket_path,
+                            worker_pid,
+                            in_flight,
+                            heavy_in_flight,
+                            last_used_ms,
+                            scheduler,
+                        } => {
+                            let mut reservation = SlotReservationGuard {
+                                pool: self,
+                                slot_id: Some(slot_id),
+                            };
+                            match self.finish_spawn_reserved_slot(
+                                slot_id,
+                                socket_path,
+                                worker_pid,
+                                in_flight,
+                                heavy_in_flight,
+                                last_used_ms,
+                                scheduler,
+                            ) {
+                                Ok(()) => {
+                                    reservation.disarm();
+                                    return Ok(Some(RouteTarget {
+                                        worker_id: slot_id,
+                                        claimed_shared_key: None,
+                                        strip_blend_path: false,
+                                    }));
+                                }
+                                Err(err) => {
+                                    drop(reservation);
+                                    eprintln!(
+                                        "[albedo-arbiter] warning: spillover worker {slot_id} spawn failed for '{requested_blend}' ({err}); falling back to worker {fallback_worker_id}"
+                                    );
+                                    return Ok(Some(RouteTarget {
+                                        worker_id: fallback_worker_id,
+                                        claimed_shared_key: None,
+                                        strip_blend_path: false,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn find_or_wait_slot_by_key(
@@ -2696,6 +3138,7 @@ impl WorkerPool {
                     socket_path: PathBuf,
                     worker_pid: Arc<AtomicU32>,
                     in_flight: Arc<AtomicUsize>,
+                    heavy_in_flight: Arc<AtomicUsize>,
                     last_used_ms: Arc<AtomicU64>,
                     scheduler: Arc<FairScheduler>,
                 },
@@ -2747,6 +3190,7 @@ impl WorkerPool {
                         let socket_path = next_worker_socket_path();
                         let worker_pid = Arc::new(AtomicU32::new(0));
                         let in_flight = Arc::new(AtomicUsize::new(0));
+                        let heavy_in_flight = Arc::new(AtomicUsize::new(0));
                         let last_used_ms = Arc::new(AtomicU64::new(self.shared.elapsed_ms()));
                         let scheduler = Arc::new(FairScheduler::new(Arc::clone(&self.shared)));
                         inner.slots.insert(
@@ -2760,6 +3204,7 @@ impl WorkerPool {
                                 state: SlotState::Starting,
                                 worker_pid: Arc::clone(&worker_pid),
                                 in_flight: Arc::clone(&in_flight),
+                                heavy_in_flight: Arc::clone(&heavy_in_flight),
                                 last_used_ms: Arc::clone(&last_used_ms),
                                 scheduler: Arc::clone(&scheduler),
                                 socket_path: socket_path.clone(),
@@ -2771,6 +3216,7 @@ impl WorkerPool {
                             socket_path,
                             worker_pid,
                             in_flight,
+                            heavy_in_flight,
                             last_used_ms,
                             scheduler,
                         };
@@ -2791,6 +3237,7 @@ impl WorkerPool {
                     socket_path,
                     worker_pid,
                     in_flight,
+                    heavy_in_flight,
                     last_used_ms,
                     scheduler,
                 } => {
@@ -2803,6 +3250,7 @@ impl WorkerPool {
                         socket_path,
                         worker_pid,
                         in_flight,
+                        heavy_in_flight,
                         last_used_ms,
                         scheduler,
                     ) {
@@ -3717,8 +4165,9 @@ fn handle_client_connection(
                     continue;
                 }
 
-                // Fast-path revision-checked read-only cache bypass (`< 0.1 ms`):
-                // serve `scene.skeleton` / `scene.inspect` directly without waiting on the worker
+                // Fast-path revision-checked read-only cache bypass (`< 0.5 ms`):
+                // serve pure read queries (`scene.skeleton`, `scene.inspect`, `scene.impact`,
+                // `scene.memory_audit`, `verify`) directly without waiting on the worker
                 // whenever `scene_revision` is current and no mutating RPC is pending.
                 let bypass_cache = req
                     .params
@@ -4027,6 +4476,7 @@ struct WorkerDispatcher {
     scheduler: Arc<FairScheduler>,
     pool: Arc<WorkerPool>,
     in_flight: Arc<AtomicUsize>,
+    heavy_in_flight: Arc<AtomicUsize>,
     last_used_ms: Arc<AtomicU64>,
 }
 
@@ -4044,6 +4494,7 @@ impl WorkerDispatcher {
         scheduler: Arc<FairScheduler>,
         pool: Arc<WorkerPool>,
         in_flight: Arc<AtomicUsize>,
+        heavy_in_flight: Arc<AtomicUsize>,
         last_used_ms: Arc<AtomicU64>,
     ) -> Self {
         Self {
@@ -4058,12 +4509,16 @@ impl WorkerDispatcher {
             scheduler,
             pool,
             in_flight,
+            heavy_in_flight,
             last_used_ms,
         }
     }
 
     fn run(&mut self) {
-        while let Some(mut job) = self.scheduler.dequeue_for_worker(&self.in_flight) {
+        while let Some((mut job, _heavy_guard)) = self
+            .scheduler
+            .dequeue_for_worker(&self.in_flight, &self.heavy_in_flight)
+        {
             let is_continuation = job.sequence_cont.is_some();
             let is_internal_retire = job.retire_expected_gen.is_some();
             let dequeued_at = job
@@ -5533,11 +5988,14 @@ commit_seq = 0
 in_flight = 0
 inspect_calls = 0
 skeleton_calls = 0
+impact_calls = 0
+memory_audit_calls = 0
+verify_calls = 0
 lookdev_calls = 0
 call_log = []
 
 def dispatch(method, params):
-    global evictions, commit_seq, in_flight, inspect_calls, skeleton_calls, lookdev_calls
+    global evictions, commit_seq, in_flight, inspect_calls, skeleton_calls, impact_calls, memory_audit_calls, verify_calls, lookdev_calls
     in_flight += 1
     assert in_flight == 1, f"concurrent call reached worker: {in_flight}"
     try:
@@ -5599,11 +6057,28 @@ def dispatch(method, params):
                 "worker_calls": skeleton_calls,
                 "worker_pid": os.getpid(),
             }
+        if method == "scene.impact":
+            impact_calls += 1
+            return {
+                "session": params.get("session", "default"),
+                "object": params.get("object"),
+                "material": params.get("material"),
+                "dependents": [],
+                "worker_calls": impact_calls,
+                "worker_pid": os.getpid(),
+            }
         if method == "verify":
+            verify_calls += 1
             call_log.append(f"verify:{params.get('session', 'default')}")
-            return {"ok": True, "session": params.get("session", "default"), "issues": []}
+            return {
+                "ok": True,
+                "session": params.get("session", "default"),
+                "issues": [],
+                "worker_calls": verify_calls,
+                "worker_pid": os.getpid(),
+            }
         if method == "render":
-            sleep_s = float(params.get("sleep_ms", 10.0)) / 1000.0
+            sleep_s = float(params.get("delay_ms", params.get("sleep_ms", 10.0))) / 1000.0
             time.sleep(sleep_s)
             call_log.append(f"render:{params.get('session', 'default')}:{params.get('tag', '')}")
             return {"output_path": params.get("output_path", "out.png"), "elapsed_ms": sleep_s * 1000.0, "worker_pid": os.getpid(), "tag": params.get("tag")}
@@ -5688,7 +6163,14 @@ def dispatch(method, params):
         if method == "test.log":
             return {"log": list(call_log)}
         if method == "scene.memory_audit":
-            return {"session": params.get("session", "default"), "total_bytes": 1024, "ok": True}
+            memory_audit_calls += 1
+            return {
+                "session": params.get("session", "default"),
+                "total_bytes": 1024,
+                "ok": True,
+                "worker_calls": memory_audit_calls,
+                "worker_pid": os.getpid(),
+            }
         if method == "scene.compress":
             return {"session": params.get("session", "default"), "reclaimed_bytes": 512, "ok": True}
         if method == "solve.differentiable":
@@ -8635,5 +9117,428 @@ if os.path.exists(args.socket):
             st_cr.active_sessions
         );
         handle_cr.shutdown();
+    }
+
+    #[test]
+    fn all_five_read_only_methods_hit_cache_during_blocking_render_and_invalidate_on_edit() {
+        // 1) Verify classification invariants across pure reads, read-only renders, and mutations.
+        for method in [
+            METHOD_SCENE_SKELETON,
+            METHOD_SCENE_INSPECT,
+            METHOD_SCENE_IMPACT,
+            METHOD_SCENE_MEMORY_AUDIT,
+            METHOD_VERIFY,
+        ] {
+            assert!(
+                is_read_cacheable_method(method),
+                "{method} must be cacheable in ReadOnlyCache"
+            );
+            assert_eq!(
+                classify_mutation_scope(method, &json!({"session": "jozi_shared"})),
+                None,
+                "{method} must never be classified as mutating"
+            );
+        }
+        for render_method in [
+            METHOD_RENDER,
+            METHOD_RENDER_LOOKDEV,
+            METHOD_RENDER_TURBO,
+            METHOD_RENDER_ROI,
+            "render.roi",
+            METHOD_RENDER_SEQUENCE,
+            METHOD_RENDER_RELIGHT_BATCH,
+        ] {
+            assert_eq!(
+                classify_mutation_scope(
+                    render_method,
+                    &json!({"session": "jozi_shared", "engine": "CYCLES", "output_path": "a.png"})
+                ),
+                None,
+                "read-only {render_method} must not increment pending mutation counters"
+            );
+        }
+        for mut_method in [
+            METHOD_SCENE_APPLY_IR,
+            METHOD_SESSION_OPEN,
+            "scene.open",
+            METHOD_BRANCH_CHECKOUT,
+            METHOD_SCENE_COMPRESS,
+            METHOD_SOLVE_CONSTRAINTS,
+            "solve.constraints",
+            METHOD_SOLVE_DIFFERENTIABLE,
+            METHOD_SOLVE_LIGHTING,
+            "solve.lighting",
+            METHOD_AGENT_OPTIMIZE_UNTIL,
+            METHOD_RENDER_RESIDUAL_EDIT,
+        ] {
+            assert!(
+                classify_mutation_scope(mut_method, &json!({"session": "jozi_shared"})).is_some(),
+                "mutating {mut_method} must increment pending mutations and invalidate cache"
+            );
+        }
+
+        // 2) Live daemon test: warm all 5 read-only methods on `jozi_shared`, then start a
+        //    blocking 400ms Cycles render on that EXACT session and confirm all 5 return from
+        //    `ReadOnlyCache` in < 20ms without waiting on the worker.
+        let env = TestEnv::new("ro5");
+        let mut handle = ArbiterDaemon::start(env.config()).expect("start daemon");
+        let sock = handle.client_socket().to_path_buf();
+        let mut client = UnixRpcClient::connect(&sock).expect("connect");
+
+        client
+            .call("session.open", json!({"session": "jozi_shared"}))
+            .expect("open jozi_shared");
+
+        let read_calls = [
+            (
+                METHOD_SCENE_SKELETON,
+                json!({"session": "jozi_shared", "max_objects": 32}),
+            ),
+            (
+                METHOD_SCENE_INSPECT,
+                json!({"session": "jozi_shared", "include_materials": true}),
+            ),
+            (
+                METHOD_SCENE_IMPACT,
+                json!({"session": "jozi_shared", "object": "Tower"}),
+            ),
+            (METHOD_SCENE_MEMORY_AUDIT, json!({"session": "jozi_shared"})),
+            (
+                METHOD_VERIFY,
+                json!({"session": "jozi_shared", "ground_z": 0.0}),
+            ),
+        ];
+
+        // Cold misses populate ReadOnlyCache.
+        for (method, params) in &read_calls {
+            let res = client
+                .call(method, params.clone())
+                .unwrap_or_else(|e| panic!("cold {method} failed: {e}"));
+            assert_eq!(res["worker_calls"], json!(1), "cold {method} call count");
+        }
+
+        // Launch a 400ms blocking Cycles render on `jozi_shared`.
+        let render_sock = sock.clone();
+        let render_thread = thread::spawn(move || {
+            let mut rc = UnixRpcClient::connect(&render_sock).expect("connect render");
+            rc.set_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            rc.call(
+                METHOD_RENDER,
+                json!({
+                    "session": "jozi_shared",
+                    "engine": "CYCLES",
+                    "output_path": "jozi.png",
+                    "delay_ms": 400.0
+                }),
+            )
+            .expect("blocking render succeeds")
+        });
+
+        // Wait deterministically until Worker 0 is actively executing the heavy render.
+        let wait_heavy = Instant::now();
+        while wait_heavy.elapsed() < Duration::from_secs(2) {
+            let heavy = handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .get(&0)
+                .map(|s| s.heavy_in_flight.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if heavy > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .get(&0)
+                .map(|s| s.heavy_in_flight.load(Ordering::Acquire)),
+            Some(1),
+            "Worker 0 must report heavy_in_flight == 1 while render is executing"
+        );
+
+        // All 5 pure read queries on `jozi_shared` MUST hit ReadOnlyCache in < 20ms!
+        for (method, params) in &read_calls {
+            let t0 = Instant::now();
+            let cached = client
+                .call(method, params.clone())
+                .unwrap_or_else(|e| panic!("cached {method} failed: {e}"));
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(
+                cached["worker_calls"],
+                json!(1),
+                "{method} must serve from ReadOnlyCache during in-flight render"
+            );
+            assert!(
+                elapsed_ms < 20.0,
+                "{method} cache hit during 400ms render must complete in < 20ms, took {elapsed_ms:.2}ms"
+            );
+        }
+
+        let _ = render_thread.join().expect("render thread finished");
+        assert_eq!(
+            handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .get(&0)
+                .map(|s| s.heavy_in_flight.load(Ordering::Acquire)),
+            Some(0),
+            "heavy_in_flight RAII guard must release back to 0 on render completion"
+        );
+
+        // Mutate `jozi_shared` via `scene.apply_ir` -> all 5 read caches MUST invalidate!
+        client
+            .call(
+                METHOD_SCENE_APPLY_IR,
+                json!({
+                    "session": "jozi_shared",
+                    "ops": [{"op": "set_transform", "object": "Tower"}]
+                }),
+            )
+            .expect("apply_ir succeeds");
+
+        for (method, params) in &read_calls {
+            let fresh = client
+                .call(method, params.clone())
+                .unwrap_or_else(|e| panic!("post-edit {method} failed: {e}"));
+            assert_eq!(
+                fresh["worker_calls"],
+                json!(2),
+                "{method} must invalidate immediately after scene.apply_ir"
+            );
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn busy_worker_blend_open_spills_onto_worker_1_and_respects_idle_and_memory_headroom() {
+        // Part A: `--max-workers 2` with ample RAM headroom.
+        let env = TestEnv::new("spill");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        let mut handle = ArbiterDaemon::start(cfg).expect("start spillover daemon");
+        let sock = handle.client_socket().to_path_buf();
+        let mut client = UnixRpcClient::connect(&sock).expect("connect");
+
+        let blend_a = env.dir.join("blend_a.blend");
+        fs::write(&blend_a, b"mock-blend-a").expect("write mock blend_a");
+        let blend_a_str = blend_a.display().to_string();
+
+        // 1) First open on `blend_a.blend` claims Worker 0 (only 1 worker active).
+        let open1 = client
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "jozi_shared", "blend_path": blend_a_str}),
+            )
+            .expect("open jozi_shared");
+        let pid0 = open1["worker_pid"].as_u64().expect("pid0");
+
+        // 2) Second open on `blend_a.blend` while Worker 0 is IDLE reuses Worker 0 (zero extra worker).
+        let open_idle = client
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "jozi_idle_2", "blend_path": blend_a_str}),
+            )
+            .expect("open jozi_idle_2 while idle");
+        assert_eq!(
+            open_idle["worker_pid"].as_u64(),
+            Some(pid0),
+            "idle Worker 0 must be reused without spawning a spillover worker"
+        );
+        let st_idle: ArbiterStatus = client
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status idle");
+        assert_eq!(st_idle.worker_pool.active_workers, 1);
+
+        // 3) Start a blocking 400ms render on `jozi_shared` (Worker 0).
+        let render_sock = sock.clone();
+        let render_thread = thread::spawn(move || {
+            let mut rc = UnixRpcClient::connect(&render_sock).expect("connect render");
+            rc.set_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            rc.call(
+                METHOD_RENDER,
+                json!({
+                    "session": "jozi_shared",
+                    "engine": "CYCLES",
+                    "output_path": "jozi_spill.png",
+                    "delay_ms": 400.0
+                }),
+            )
+            .expect("worker 0 blocking render succeeds")
+        });
+
+        // Wait deterministically until Worker 0's `heavy_in_flight == 1`.
+        let wait_heavy = Instant::now();
+        while wait_heavy.elapsed() < Duration::from_secs(2) {
+            let heavy = handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .get(&0)
+                .map(|s| s.heavy_in_flight.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if heavy > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 4) Concurrent `session.open` for `jozi_branch_2` on `blend_a.blend` MUST spill onto
+        //    Worker 1 and complete WITHOUT waiting for Worker 0's 400ms render!
+        let t_spill = Instant::now();
+        let open_spill = client
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "jozi_branch_2", "blend_path": blend_a_str}),
+            )
+            .expect("spillover session.open succeeds");
+        let spill_ms = t_spill.elapsed().as_secs_f64() * 1000.0;
+        let pid1 = open_spill["worker_pid"].as_u64().expect("pid1");
+        assert_ne!(
+            pid1, pid0,
+            "busy Worker 0 must spill jozi_branch_2 onto Worker 1"
+        );
+        assert!(
+            spill_ms < 320.0,
+            "spillover open must complete without waiting for 400ms Worker 0 render, took {spill_ms:.1}ms"
+        );
+
+        // 5) Another concurrent `session.open` (`jozi_cam_4`) and interactive edit on
+        //    `jozi_branch_2` while Worker 0 is STILL rendering reuse idle spillover Worker 1!
+        let open_cam4 = client
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "jozi_cam_4", "blend_path": blend_a_str}),
+            )
+            .expect("jozi_cam_4 reuses warm spillover Worker 1");
+        assert_eq!(
+            open_cam4["worker_pid"].as_u64(),
+            Some(pid1),
+            "jozi_cam_4 should route onto idle warm spillover Worker 1"
+        );
+        let edit_b2 = client
+            .call(
+                METHOD_SCENE_APPLY_IR,
+                json!({
+                    "session": "jozi_branch_2",
+                    "ops": [{"op": "set_transform", "object": "Tower"}]
+                }),
+            )
+            .expect("edit on spillover worker succeeds in parallel");
+        assert_eq!(edit_b2["worker_pid"].as_u64(), Some(pid1));
+
+        let st_spilled: ArbiterStatus = client
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status spilled");
+        assert_eq!(st_spilled.worker_pool.active_workers, 2);
+
+        let render_res = render_thread.join().expect("render thread done");
+        assert_eq!(render_res["worker_pid"].as_u64(), Some(pid0));
+        handle.shutdown();
+
+        // Part B: Memory headroom gate (`< soft_watermark_pct - 10%`, i.e., `< 45%`):
+        // When pool memory usage is already >= 45%, busy Worker 0 must NOT spawn a spillover
+        // worker (preventing soft-watermark eviction thrash on 8 GB Macs).
+        let probe_env = TestEnv::new("spillm0");
+        let mut probe_handle = ArbiterDaemon::start(probe_env.config()).expect("start probe");
+        let mut probe_c =
+            UnixRpcClient::connect(probe_handle.client_socket()).expect("connect probe");
+        let probe_st: ArbiterStatus = probe_c
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("probe status");
+        let single_worker_bytes = probe_st.memory.total_phys_footprint_bytes;
+        probe_handle.shutdown();
+
+        let tight_env = TestEnv::new("spillmt");
+        let mut tight_cfg = tight_env.config();
+        tight_cfg.max_workers = 2;
+        // Choose synthetic RAM so baseline + 32 MiB render reservation sits at ~48% (>= 45% gate, < 55% soft).
+        let render_est = 32 * 1024 * 1024u64;
+        tight_cfg.override_total_ram_bytes =
+            Some((((single_worker_bytes.saturating_add(render_est)) as f64) / 0.48) as u64);
+        let mut tight_handle = ArbiterDaemon::start(tight_cfg).expect("start tight daemon");
+        let tight_sock = tight_handle.client_socket().to_path_buf();
+        let mut tc = UnixRpcClient::connect(&tight_sock).expect("connect tight");
+
+        let tight_blend = tight_env.dir.join("blend_tight.blend");
+        fs::write(&tight_blend, b"mock-blend-tight").expect("write tight blend");
+        let tight_blend_str = tight_blend.display().to_string();
+
+        let t_open1 = tc
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "tight_1", "blend_path": tight_blend_str}),
+            )
+            .expect("open tight_1");
+        let tight_pid0 = t_open1["worker_pid"].as_u64().expect("tight_pid0");
+
+        let tight_rsock = tight_sock.clone();
+        let tight_rthread = thread::spawn(move || {
+            let mut rc = UnixRpcClient::connect(&tight_rsock).expect("connect tight render");
+            rc.set_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            rc.call(
+                METHOD_RENDER,
+                json!({
+                    "session": "tight_1",
+                    "engine": "CYCLES",
+                    "res": [320, 240],
+                    "output_path": "tight.png",
+                    "delay_ms": 200.0
+                }),
+            )
+            .expect("tight render succeeds")
+        });
+
+        let wait_t = Instant::now();
+        while wait_t.elapsed() < Duration::from_secs(2) {
+            let heavy = tight_handle
+                .pool
+                .inner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slots
+                .get(&0)
+                .map(|s| s.heavy_in_flight.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if heavy > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let t_open2 = tc
+            .call(
+                METHOD_SESSION_OPEN,
+                json!({"session": "tight_2", "blend_path": tight_blend_str}),
+            )
+            .expect("tight_2 falls back cleanly onto Worker 0");
+        assert_eq!(
+            t_open2["worker_pid"].as_u64(),
+            Some(tight_pid0),
+            "pool >= 45% RAM must skip spillover spawn and stay on Worker 0"
+        );
+        let st_tight: ArbiterStatus = tc
+            .call_typed("arbiter.status", &json!({"skip_worker_health": true}))
+            .expect("status tight");
+        assert_eq!(st_tight.worker_pool.active_workers, 1);
+
+        let _ = tight_rthread.join().expect("tight render joined");
+        tight_handle.shutdown();
     }
 }

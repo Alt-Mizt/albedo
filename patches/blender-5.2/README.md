@@ -1,7 +1,7 @@
 # Blender 5.2 patch queue
 
-The 35 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
-apply to that revision independently; Wave 5–7 patches `0024`–`0035` layer cleanly
+The 38 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
+apply to that revision independently; Wave 5–8 patches `0024`–`0038` layer cleanly
 on top of `0001`–`0023`. Use numeric order for the full build.
 `E0` preserves computation or scene semantics; `E1` preserves the unbiased
 light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
@@ -44,6 +44,9 @@ light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
 | [0033](0033-cycles-metal-compact-opaque-principled.patch) | `kernel/types.h`, `kernel/data_arrays.h`, `kernel/data_template.h`, `kernel/integrator/surface_shader.h`, `scene/{devicescene.*,shader.cpp,integrator.cpp}` | Opt-in (`ALBEDO_COMPACT_OPAQUE=1`) 64 B `compact_opaque_shaders` fast-path bypassing the SVM bytecode interpreter and stack frame for constant-parameter opaque Principled BSDF materials (optional constant emission). | E0 |
 | [0034](0034-cycles-metal-temporal-restir-di.patch) | `kernel/types.h`, `kernel/data_template.h`, `kernel/integrator/{state.h,shade_surface.h}`, `kernel/light/albedo_restir_di.h`, `scene/integrator.cpp`, `integrator/path_trace_work_gpu.{h,cpp}` | Opt-in (`ALBEDO_RESTIR_TEMPORAL=1`, `ALBEDO_RESTIR_RESET=1`) 48 B/pixel screen-space temporal direct-light reservoir reuse on primary opaque diffuse/rough-glossy hits (`roughness > 0.15`), with `prev_world_to_ndc` reprojection, solid-angle reconnection Jacobian, `frame_gen` ping-pong clearing, unbiased visibility candidate counting, and `M <= 8` RIS. | E0 off, E1 on |
 | [0035](0035-cycles-metal-native-primary-edge-guide.patch) | `kernel/data_template.h`, `kernel/integrator/shade_surface.h`, `scene/film.cpp`, `device/metal/albedo_metalfx_denoiser.{h,mm}`, `integrator/{denoiser_gpu.*,path_trace.*,path_trace_work.h,path_trace_work_gpu.cpp}` | Opt-in (`ALBEDO_NATIVE_PRIMARY_EDGE=1`) 1 spp native-res primary-only G-buffer & direct-emission guide pass during MetalFX upscaling (reusing `PathTraceWorkGPU` via buffer swap), subtracting half-res `PASS_EMISSION` pre-upscale and compositing bilateral silhouettes and crisp native-res emission in `albedo_metalfx_pack`. | E0 off, P0 on |
+| [0036](0036-cycles-metal-private-hot-tables-and-adaptive-paths.patch) | `device/metal/{device_impl.mm,queue.mm}`, `scene/{integrator.cpp,shader.cpp}` | Restrict Metal NoCopy `mmap` wrapping to buffers `>= 4 MiB` (`CYCLES_ALBEDO_METAL_NOCOPY_MIN_BYTES`) so small hot lookup tables stay in Metal's fast native buffer pool, adaptively keep `4,194,304` path states on `<= 10 GiB` Macs when `stats_.mem_used < 256 MiB` and headroom allows (dropping to `2,097,152` at `>= 256 MiB`), and enable `0033` compact opaque Principled BSDF by default (opt-out via `ALBEDO_COMPACT_OPAQUE=0`/`false`/`off`). | E0 / RAM |
+| [0037](0037-cycles-metal-native-edge-guide-subframes-aa.patch) | `integrator/{path_trace.*,denoiser_gpu.*}`, `device/metal/albedo_metalfx_denoiser.{h,mm}` | Wire `0035` native-resolution primary edge & direct-emission guide into the in-session MetalFX temporal subframe loop (`SUBFRAMES >= 2`, final pack and `tile.write` early-completion pack with scoped defer cleanup), upgrade to centered zero-mean anti-aliased `2 spp` diagonal subpixel jitter (configurable `1..4` via `ALBEDO_NATIVE_PRIMARY_EDGE_SPP`), normalize accumulated native passes by `native_sample_scale` with albedo-aware bilateral silhouette refinement, and subtract half-res emission consistently across intermediate `skip_pack=true` subframes. | E0 off, P0 on |
+| [0038](0038-cycles-metal-restir-temporal-offset-and-sample-fix.patch) | `kernel/light/albedo_restir_di.h`, `kernel/integrator/shade_surface.h` | Apply `integrate_surface_ray_offset` before `0034` temporal history opaque visibility traces (eliminating self-intersection darkening bias), gate temporal reservoir reuse in `shade_surface.h` on `rng_state->sample == albedo_restir_write_sample` (100% reuse at `1 spp/frame`, independent remaining samples at multi-spp), and align `albedo_restir_reconstruct_sample` / `albedo_restir_selection_pdf` `LIGHT_TRIANGLE` visibility flags, `LIGHT_BACKGROUND` shader/bounds, and `PATH_RAY_MIS_HAD_TRANSMISSION` parity with `light_sample_from_position`. | E0 off, E1 on |
 
 ## Check the queue
 
@@ -54,7 +57,7 @@ These checks leave the source files untouched.
 set -eu
 test "$(git -C "$BLENDER_SRC" rev-parse HEAD)" = 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f
 set -- "$PWD"/patches/blender-5.2/*.patch
-test "$#" -eq 35
+test "$#" -eq 38
 TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
 trap 'rm -f "$TMP_IDX"' EXIT
 cp "$BLENDER_SRC/.git/index" "$TMP_IDX"

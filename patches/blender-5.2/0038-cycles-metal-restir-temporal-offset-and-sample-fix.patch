@@ -1,0 +1,224 @@
+From 79f55a00181849d5ff47add62152bc767ea87098 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:02:00 +0200
+Subject: [PATCH] cycles: metal: fix temporal ReSTIR-DI ray offset, multi-spp
+ gating, and light-tree PDF
+
+1. Apply integrate_surface_ray_offset before temporal history opaque shadow visibility checks (matching shade_surface.h) to eliminate self-intersection darkening bias.
+2. Gate temporal reservoir reuse in integrate_surface_direct_light on rng_state->sample == kernel_data.integrator.albedo_restir_write_sample so 1 spp/frame (interactive / multi-subframe MetalFX) reuses 100% temporal history while multi-spp frames keep remaining samples independent with zero shared-reservoir correlation variance or redundant visibility rays.
+3. Sync PATH_RAY_MIS_HAD_TRANSMISSION with shader_flags in albedo_restir_reconstruct_sample / albedo_restir_selection_pdf, restore mesh-light visibility_flag and emitter_id from light_tree_emitters for LIGHT_TRIANGLE, and validate/restore klight shader_id for LIGHT_BACKGROUND.
+---
+ .../cycles/kernel/integrator/shade_surface.h  | 12 +++-
+ intern/cycles/kernel/light/albedo_restir_di.h | 65 +++++++++++++------
+ 2 files changed, 56 insertions(+), 21 deletions(-)
+
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index ca049c7..e28b82c 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -11,7 +11,6 @@
+ #include "kernel/film/denoising_passes.h"
+ #include "kernel/film/light_passes.h"
+ 
+-#include "kernel/light/albedo_restir_di.h"
+ #include "kernel/light/sample.h"
+ 
+ #include "kernel/geom/motion_triangle.h"
+@@ -98,6 +97,12 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+   return ray_offset(ray_P, sd->Ng);
+ }
+ 
++CCL_NAMESPACE_END
++
++#include "kernel/light/albedo_restir_di.h"
++
++CCL_NAMESPACE_BEGIN
++
+ ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
+                                                       ConstIntegratorState state,
+                                                       ccl_private ShaderData *sd,
+@@ -399,7 +404,12 @@ ccl_device
+                                       2 :
+                                       restir_candidates_base;
+ 
++    /* Only reuse/update the per-pixel temporal reservoir on the designated frame sample
++     * (albedo_restir_write_sample). At 1 spp/frame (interactive / multi-subframe MetalFX), 100%
++     * of samples reuse history (M <= 8); at multi-spp frames, remaining samples stay independent
++     * with zero shared-reservoir correlation variance and zero redundant visibility rays. */
+     if (kernel_data.integrator.use_albedo_restir_temporal && bounce == 0 &&
++        rng_state->sample == kernel_data.integrator.albedo_restir_write_sample &&
+         !(path_flag & (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_SUBSURFACE)) &&
+         !albedo_restir_is_single_emitter(kg) && integrate_surface_restir_temporal_eligible(sd))
+     {
+diff --git a/intern/cycles/kernel/light/albedo_restir_di.h b/intern/cycles/kernel/light/albedo_restir_di.h
+index 14285e9..80e936d 100644
+--- a/intern/cycles/kernel/light/albedo_restir_di.h
++++ b/intern/cycles/kernel/light/albedo_restir_di.h
+@@ -555,7 +555,7 @@ ccl_device_inline float albedo_restir_selection_pdf(KernelGlobals kg,
+                                                     const float3 P,
+                                                     const float3 N,
+                                                     const int object_receiver,
+-                                                    const uint32_t path_flag,
++                                                    const uint32_t pdf_path_flag,
+                                                     const LightType type,
+                                                     const int object_id,
+                                                     const int prim_id)
+@@ -568,22 +568,21 @@ ccl_device_inline float albedo_restir_selection_pdf(KernelGlobals kg,
+       const uint emitter_id = kernel_data_fetch(triangle_to_tree,
+                                                 uint(prim_id) - prim_offset + lookup_offset);
+       return light_tree_pdf<false>(
+-          kg, P, N, 0.0f, path_flag, object_id, emitter_id, object_receiver);
++          kg, P, N, 0.0f, pdf_path_flag, object_id, emitter_id, object_receiver);
+     }
+     if (type == LIGHT_BACKGROUND) {
+-      const uint emitter_id = kernel_data_fetch(light_to_tree,
+-                                                kernel_data.background.object_index);
+-      return light_tree_pdf<false>(kg, P, N, 0.0f, path_flag, 0, emitter_id, object_receiver);
++      const uint emitter_id = kernel_data_fetch(light_to_tree, object_id);
++      return light_tree_pdf<false>(kg, P, N, 0.0f, pdf_path_flag, 0, emitter_id, object_receiver);
+     }
+     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, prim_id);
+     const uint emitter_id = kernel_data_fetch(light_to_tree, klight->object_id);
+-    return light_tree_pdf<false>(kg, P, N, 0.0f, path_flag, 0, emitter_id, object_receiver);
++    return light_tree_pdf<false>(kg, P, N, 0.0f, pdf_path_flag, 0, emitter_id, object_receiver);
+   }
+ #endif
+   (void)P;
+   (void)N;
+   (void)object_receiver;
+-  (void)path_flag;
++  (void)pdf_path_flag;
+   (void)object_id;
+   (void)prim_id;
+   return (type == LIGHT_TRIANGLE) ? 1.0f : light_distribution_pdf_lamp(kg);
+@@ -596,6 +595,7 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+     const float3 P,
+     const float3 N,
+     const int object_receiver,
++    const int shader_flags,
+     const uint32_t path_flag,
+     ccl_private LightSample *ls)
+ {
+@@ -603,6 +603,11 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+                                    kAlbedoRestirTypeShift);
+   const int prim = res->light_prim;
+   const int object = res->light_object;
++  /* Sync PATH_RAY_MIS_HAD_TRANSMISSION with shader_flags so light_tree_pdf and sphere/spot light
++   * PDFs evaluate with the exact same has_transmission predicate as light_sample_from_position. */
++  const uint32_t pdf_path_flag = (shader_flags & SD_BSDF_HAS_TRANSMISSION) ?
++                                     (path_flag | PATH_RAY_MIS_HAD_TRANSMISSION) :
++                                     (path_flag & ~PATH_RAY_MIS_HAD_TRANSMISSION);
+ 
+   ls->type = type;
+   ls->prim = prim;
+@@ -686,12 +691,22 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+         triangle_world_space_vertices(kg, object, prim, -1.0f, V);
+         dist_area = triangle_area(V[0], V[1], V[2]);
+       }
+-      pdf *= dist_area * kernel_data.integrator.distribution_pdf_triangles;
+-      ls->pdf_selection = 1.0f;
++      ls->pdf_selection = dist_area * kernel_data.integrator.distribution_pdf_triangles;
++      pdf *= ls->pdf_selection;
+     }
+     else {
+-      ls->pdf_selection = albedo_restir_selection_pdf(
+-          kg, P, N, object_receiver, path_flag, type, object, prim);
++#ifdef __LIGHT_TREE__
++      const uint lookup_offset = kernel_data_fetch(object_lookup_offset, object);
++      const uint prim_offset = kernel_data_fetch(object_prim_offset, object);
++      const uint emitter_id = kernel_data_fetch(triangle_to_tree,
++                                                uint(prim) - prim_offset + lookup_offset);
++      ls->emitter_id = int(emitter_id);
++      ls->shader |= kernel_data_fetch(light_tree_emitters, emitter_id).visibility_flag;
++      ls->pdf_selection = light_tree_pdf<false>(
++          kg, P, N, 0.0f, pdf_path_flag, object, emitter_id, object_receiver);
++#else
++      ls->pdf_selection = 1.0f;
++#endif
+       pdf *= ls->pdf_selection;
+     }
+     ls->pdf = pdf;
+@@ -699,22 +714,29 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+   }
+ 
+   if (type == LIGHT_BACKGROUND) {
+-    if (kernel_data.integrator.num_background_lights <= 0) {
++    if (kernel_data.integrator.num_background_lights <= 0 || prim < 0 ||
++        prim >= kernel_data.integrator.num_lights)
++    {
+       return false;
+     }
+-    if (!light_link_object_match(kg, object_receiver, kernel_data.background.object_index)) {
++    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, prim);
++    if (LightType(klight->type) != LIGHT_BACKGROUND) {
++      return false;
++    }
++    if (!light_link_object_match(kg, object_receiver, klight->object_id)) {
+       return false;
+     }
+     const float3 D = albedo_restir_unpack_oct(res->light_uv);
++    ls->object = klight->object_id;
+     ls->P = -D;
+     ls->Ng = -D;
+     ls->D = D;
+     ls->t = FLT_MAX;
+     ls->eval_fac = 1.0f;
+-    ls->shader = kernel_data.background.surface_shader | SHADER_USE_MIS;
+-    ls->group = kernel_data.background.lightgroup;
++    ls->shader = klight->shader_id;
++    ls->group = object_lightgroup(kg, ls->object);
+     ls->pdf_selection = albedo_restir_selection_pdf(
+-        kg, P, N, object_receiver, path_flag, type, kernel_data.background.object_index, prim);
++        kg, P, N, object_receiver, pdf_path_flag, type, ls->object, prim);
+     ls->pdf = background_light_pdf(kg, P, D) * ls->pdf_selection;
+     return (ls->pdf > 0.0f && isfinite_safe(ls->pdf));
+   }
+@@ -777,7 +799,7 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+     }
+     ls->eval_fac = klight->spot.eval_fac;
+     if (klight->spot.is_sphere) {
+-      ls->pdf = sphere_light_pdf(d_sq, r_sq, N, ls->D, path_flag);
++      ls->pdf = sphere_light_pdf(d_sq, r_sq, N, ls->D, pdf_path_flag);
+     }
+     else {
+       const float3 lightN = safe_normalize(P - klight->co);
+@@ -803,7 +825,7 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+       ls->Ng = -ls->D;
+     }
+     const LightEval le = spot_light_eval_from_intersection(
+-        kg, klight, P, ls->D, ls->t, N, path_flag);
++        kg, klight, P, ls->D, ls->t, N, pdf_path_flag);
+     if (!(le.eval_fac > 0.0f) || !(le.pdf > 0.0f)) {
+       return false;
+     }
+@@ -828,7 +850,7 @@ ccl_device_inline bool albedo_restir_reconstruct_sample(
+   }
+ 
+   ls->pdf_selection = albedo_restir_selection_pdf(
+-      kg, P, N, object_receiver, path_flag, type, ls->object, prim);
++      kg, P, N, object_receiver, pdf_path_flag, type, ls->object, prim);
+   ls->pdf *= ls->pdf_selection;
+   return (ls->pdf > 0.0f && isfinite_safe(ls->pdf));
+ }
+@@ -975,7 +997,7 @@ ccl_device_inline bool albedo_restir_temporal_sample_direct_light(
+           const float stored_W = prev->W;
+           if (stored_W > 0.0f && isfinite_safe(stored_W) &&
+               albedo_restir_reconstruct_sample(
+-                  kg, prev, sd->time, sd->P, sd->N, object_receiver, path_flag, &prev_ls))
++                  kg, prev, sd->time, sd->P, sd->N, object_receiver, sd->flag, path_flag, &prev_ls))
+           {
+             /* Exact solid-angle reconnection Jacobian |J| = dst_geom / src_geom for finite
+              * emitters (1.0 for infinite sun/background), with no sample-dependent cutoff. */
+@@ -1034,6 +1056,9 @@ ccl_device_inline bool albedo_restir_temporal_sample_direct_light(
+                   if (kernel_data.bvh.bvh_layout != BVH_LAYOUT_NONE) {
+                     Ray vis_ray ccl_optional_struct_init;
+                     light_sample_to_surface_shadow_ray(kg, sd, &prev_ls, &vis_ray);
++                    if (vis_ray.self.object != OBJECT_NONE) {
++                      vis_ray.P = integrate_surface_ray_offset(kg, sd, vis_ray.P, vis_ray.D);
++                    }
+                     occluded = scene_intersect_shadow(
+                         kg, &vis_ray, PATH_RAY_VISIBILITY_SHADOW_OPAQUE);
+                   }
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1710,6 +1710,7 @@ def render_turbo(
     subframes: int | None = None,
     refine_fraction: float | None = None,
     refine_samples: int | None = None,
+    native_edge: bool | None = None,
 ) -> dict[str, Any]:
     """Render `scene` with low-res Cycles MetalRT + 6 G-buffers + native Apple MetalFX."""
     shm_out = bool(shm_out or shm_direct)
@@ -1917,6 +1918,8 @@ def render_turbo(
             }
             if eff_subframes is not None:
                 inproc_env["CYCLES_ALBEDO_METALFX_SUBFRAMES"] = str(eff_subframes)
+            if native_edge is not None:
+                inproc_env["ALBEDO_NATIVE_PRIMARY_EDGE"] = "1" if bool(native_edge) else "0"
 
             t_c0 = time.perf_counter()
             with _scoped_env(inproc_env):

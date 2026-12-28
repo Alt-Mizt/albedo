@@ -1,0 +1,252 @@
+From a3672330b37dc9132d0ff4f266dde5d419199b8c Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:00:00 +0200
+Subject: [PATCH] cycles: metal: threshold NoCopy hot tables, adaptive 4M
+ paths, default compact opaque
+
+1. Keep Metal NoCopy (mmap newBufferWithBytesNoCopy) for buffers >= 4 MiB (overridable via CYCLES_ALBEDO_METAL_NOCOPY_MIN_BYTES) so small hot lookup tables (light_tree_nodes, shaders, tri_shader, svm_nodes, compact_opaque_shaders) stay in Metal's fast native buffer pool while large buffers keep unified-RAM savings (CYCLES_ALBEDO_METAL_NOCOPY=0 still disables NoCopy completely).
+2. Adaptively allow 4,194,304 path states on <= 10 GiB Macs when stats_.mem_used < 256 MiB and working-set headroom fits 4M states (dropping to 2,097,152 when >= 256 MiB to preserve 8 GB OOM protection).
+3. Enable E0 compact opaque Principled BSDF fast-path (0033) by default in both shader.cpp and integrator.cpp, keeping opt-out via ALBEDO_COMPACT_OPAQUE=0/false/off/no/none.
+---
+ intern/cycles/device/metal/device_impl.mm | 25 +++++++-
+ intern/cycles/device/metal/queue.mm       | 73 +++++++++++++++--------
+ intern/cycles/scene/integrator.cpp        | 22 +++++--
+ intern/cycles/scene/shader.cpp            | 10 +++-
+ 4 files changed, 98 insertions(+), 32 deletions(-)
+
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index dd9379b..d75a120 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -4,6 +4,7 @@
+ 
+ #ifdef WITH_METAL
+ 
++#  include <cerrno>
+ #  include <cstdint>
+ #  include <cstdlib>
+ #  include <cstring>
+@@ -756,6 +757,27 @@ static int bucket_svm_stack_size(const int required)
+   return (stats.mem_used > available);
+ }
+ 
++static size_t metal_nocopy_min_bytes(const size_t page_size)
++{
++  /* Keep small (< 4 MiB) hot GPU lookup tables (light_tree_nodes, shaders, tri_shader,
++   * svm_nodes, compact_opaque_shaders) in Metal's native contiguous buffer pool instead of
++   * per-buffer mmap newBufferWithBytesNoCopy regions, while keeping large >= 4 MiB buffers
++   * zero-copy to save unified RAM. */
++  constexpr size_t kDefaultMinNoCopyBytes = 4ULL * 1024 * 1024;
++  size_t min_bytes = max(kDefaultMinNoCopyBytes, page_size);
++  if (const char *env = std::getenv("CYCLES_ALBEDO_METAL_NOCOPY_MIN_BYTES")) {
++    if (env[0] != '\0' && env[0] != '-') {
++      errno = 0;
++      char *end = nullptr;
++      const unsigned long long parsed = std::strtoull(env, &end, 10);
++      if (errno == 0 && end != env && *end == '\0') {
++        min_bytes = max(size_t(parsed), page_size);
++      }
++    }
++  }
++  return min_bytes;
++}
++
+ void *MetalDevice::host_alloc_read_only(const size_t size)
+ {
+ #  if defined(__aarch64__)
+@@ -764,7 +786,8 @@ static int bucket_svm_stack_size(const int required)
+   {
+     const char *flag = std::getenv("CYCLES_ALBEDO_METAL_NOCOPY");
+     const size_t page_size = size_t(getpagesize());
+-    if (flag && std::strcmp(flag, "1") == 0 && page_size > 0 && size >= page_size &&
++    const size_t min_bytes = (page_size > 0) ? metal_nocopy_min_bytes(page_size) : 0;
++    if (flag && std::strcmp(flag, "1") == 0 && page_size > 0 && size >= min_bytes &&
+         size <= SIZE_MAX - (page_size - 1))
+     {
+       const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
+diff --git a/intern/cycles/device/metal/queue.mm b/intern/cycles/device/metal/queue.mm
+index c899973..e801c9e 100644
+--- a/intern/cycles/device/metal/queue.mm
++++ b/intern/cycles/device/metal/queue.mm
+@@ -275,41 +275,62 @@
+   const bool explicit_working_set_pct = (env_working_set_pct != nullptr &&
+                                          *env_working_set_pct != '\0');
+ 
+-  /* On <= 10 GiB Apple Silicon unified-memory machines, cap default initial path states
+-   * to 2,097,152 (50% of 4,194,304) to save hundreds of MiB across integrator SoA,
+-   * shadow states, NRC anchors, and PRB shadow slots without fragmenting wavefront dispatches. */
+-  size_t state_count = (is_constrained_ram && !explicit_working_set_pct) ? 2097152 : 4194304;
++  /* Compute available working-set headroom first so <= 10 GiB Apple Silicon machines can
++   * adaptively keep full 4,194,304 wavefront throughput on lightweight scenes (< 256 MiB)
++   * when headroom accommodates it, while dropping to 2,097,152 states on heavy scenes
++   * (>= 256 MiB) to preserve OOM safety across integrator SoA, shadow states, NRC, and PRB. */
++  constexpr size_t kFullStateCount = 4194304;
++  constexpr size_t kConstrainedStateCount = 2097152;
++  constexpr size_t kLightweightSceneMemBytes = 256ULL * 1024 * 1024; /* 256 MiB */
++
++  size_t percent = 90;
++  if (explicit_working_set_pct) {
++    const int parsed = atoi(env_working_set_pct);
++    if (parsed > 0) {
++      percent = size_t(min(parsed, 100));
++    }
++  }
++  const size_t max_working_set = (max_recommended_working_set * percent) / 100;
++  const size_t headroom = (stats_.mem_used < max_working_set) ? (max_working_set - stats_.mem_used) :
++                                                                0;
++  const size_t max_safe_state_count = (state_size > 0) ? (headroom / state_size) : 0;
++
++  bool has_valid_explicit_max_paths = false;
++  size_t parsed_max_paths = 0;
+   if (explicit_max_paths) {
+     const long long parsed = atoll(env_max_paths);
+     if (parsed >= 65536) {
+-      state_count = size_t(parsed);
++      has_valid_explicit_max_paths = true;
++      parsed_max_paths = size_t(parsed);
+     }
+   }
++
++  size_t state_count = kFullStateCount;
++  if (has_valid_explicit_max_paths) {
++    state_count = parsed_max_paths;
++  }
+   else if (is_constrained_ram && !explicit_working_set_pct) {
+-    metal_printf("Capping default path state count to %zu for <= 10 GiB unified memory",
+-                 state_count);
++    if (stats_.mem_used < kLightweightSceneMemBytes && max_safe_state_count >= kFullStateCount) {
++      state_count = kFullStateCount;
++      metal_printf(
++          "Keeping full path state count %zu for <= 10 GiB unified memory "
++          "(scene mem %.1f MiB < 256 MiB)",
++          state_count,
++          double(stats_.mem_used) / (1024.0 * 1024.0));
++    }
++    else {
++      state_count = kConstrainedStateCount;
++      metal_printf(
++          "Capping default path state count to %zu for <= 10 GiB unified memory "
++          "(scene mem %.1f MiB)",
++          state_count,
++          double(stats_.mem_used) / (1024.0 * 1024.0));
++    }
+   }
+ 
+   /* Always enforce working-set safety on constrained RAM machines or non-M1 GPUs.
+    * Increasing the state count doesn't notably benefit M1-family or constrained-RAM systems. */
+   if (arch != APPLE_M1 || is_constrained_ram || explicit_max_paths || explicit_working_set_pct) {
+-    /* Only use 90% of available working set for safety. */
+-    size_t percent = 90;
+-    if (explicit_working_set_pct) {
+-      const int parsed = atoi(env_working_set_pct);
+-      if (parsed > 0) {
+-        percent = size_t(min(parsed, 100));
+-      }
+-    }
+-
+-    const size_t max_working_set = (max_recommended_working_set * percent) / 100;
+-    size_t max_safe_state_count = 0;
+-
+-    if (state_size > 0 && stats_.mem_used < max_working_set) {
+-      const size_t headroom = max_working_set - stats_.mem_used;
+-      max_safe_state_count = headroom / state_size;
+-    }
+-
+     /* Require a bare minimum of states to avoid pathological performance. */
+     if (max_safe_state_count >= 65536) {
+       /* If RAM is limited, we can still render with reduced state count. */
+@@ -330,14 +351,14 @@
+           grow_percent = atoi(str);
+         }
+ 
+-        max_safe_state_count = (max_safe_state_count * grow_percent) / 100;
++        const size_t grow_safe_state_count = (max_safe_state_count * grow_percent) / 100;
+ 
+         /* Limit to two "doublings" - we see diminishing returns after that. */
+         for (int i = 0; i < 2; i++) {
+           /* Determine whether we can double the state count, and leave enough GPU-available
+            * memory. Enlarging the state size allows us to keep dispatch sizes high and minimize
+            * work submission overheads. */
+-          if (max_safe_state_count > state_count * 2) {
++          if (grow_safe_state_count > state_count * 2) {
+             state_count *= 2;
+             metal_printf("Doubling state count to exploit available RAM (new size = %zu)",
+                          state_count);
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index 2c2c5f1..33da1ff 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -2,6 +2,7 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cctype>
+ #include <cstdlib>
+ 
+ #include "device/device.h"
+@@ -37,6 +38,21 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++/* Compact opaque Principled BSDF fast-path is ON by default (E0 exact);
++ * opt out via ALBEDO_COMPACT_OPAQUE=0 / false / off / no / none. */
++static bool albedo_compact_opaque_enabled_from_env()
++{
++  const char *env = std::getenv("ALBEDO_COMPACT_OPAQUE");
++  if (env == nullptr || env[0] == '\0') {
++    return true;
++  }
++  string val;
++  for (const char *p = env; *p != '\0'; ++p) {
++    val.push_back(char(std::tolower(static_cast<unsigned char>(*p))));
++  }
++  return !(val == "0" || val == "false" || val == "off" || val == "no" || val == "none");
++}
++
+ /* Parse opt-in direct-light RIS candidate count from CYCLES_ALBEDO_RESTIR_DI.
+  * Unset or <= 0 disables RIS (0); 1 selects the default M = 8; values >= 2 are clamped to [2, 32].
+  */
+@@ -324,10 +340,8 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     }
+     kintegrator->albedo_nrc_base_cell = base_cell;
+     kintegrator->albedo_nrc_distance_scale = 0.015f;
+-    const char *compact_env = getenv("ALBEDO_COMPACT_OPAQUE");
+-    const bool enable_compact = (compact_env != nullptr && compact_env[0] != '\0' &&
+-                                 compact_env[0] != '0' &&
+-                                 dscene->compact_opaque_shaders.size() > 0 && !prb_active);
++    const bool enable_compact = albedo_compact_opaque_enabled_from_env() &&
++                                dscene->compact_opaque_shaders.size() > 0 && !prb_active;
+     kintegrator->use_albedo_compact_opaque = enable_compact ? 1 : 0;
+   }
+ 
+diff --git a/intern/cycles/scene/shader.cpp b/intern/cycles/scene/shader.cpp
+index e098c89..8d47a5c 100644
+--- a/intern/cycles/scene/shader.cpp
++++ b/intern/cycles/scene/shader.cpp
+@@ -2,6 +2,7 @@
+  *
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
++#include <cctype>
+ #include <cstdlib>
+ 
+ #include "device/device.h"
+@@ -602,7 +603,14 @@ void ShaderManager::device_update_pre(Device * /*device*/,
+ static bool albedo_compact_opaque_enabled_from_env()
+ {
+   const char *env = std::getenv("ALBEDO_COMPACT_OPAQUE");
+-  return (env != nullptr && env[0] != '\0' && env[0] != '0');
++  if (env == nullptr || env[0] == '\0') {
++    return true;
++  }
++  string val;
++  for (const char *p = env; *p != '\0'; ++p) {
++    val.push_back(char(std::tolower(static_cast<unsigned char>(*p))));
++  }
++  return !(val == "0" || val == "false" || val == "off" || val == "no" || val == "none");
+ }
+ 
+ static bool shader_extract_compact_opaque_principled(const Shader *shader,
+-- 
+2.50.1 (Apple Git-155)
+
