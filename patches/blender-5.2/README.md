@@ -1,7 +1,7 @@
 # Blender 5.2 patch queue
 
-The 28 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
-apply to that revision independently; Wave 5 patches `0024`–`0028` layer cleanly
+The 32 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
+apply to that revision independently; Wave 5–6 patches `0024`–`0032` layer cleanly
 on top of `0001`–`0023`. Use numeric order for the full build.
 `E0` preserves computation or scene semantics; `E1` preserves the unbiased
 light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
@@ -37,6 +37,10 @@ light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
 | [0026](0026-cycles-metal-unified-ram-direct-blas-bounded-prb.patch) | `device/memory.cpp`, `device/metal/{device_impl.*,bvh.mm,queue.mm}`, `integrator/albedo_prb_host.*` | Extend `0014` NoCopy to `MEM_GLOBAL` + page-roundup, pack MetalRT hair BLAS directly into shared `MTLBuffer`s, cap `<=10 GiB` path states at 2M, bound `0023` PRB replay to `<=128 MiB` sample chunks with atomic `.meta.json` name-index sidecar, and enable persistent-worker on-demand PRB PSO switching. | E0 / RAM / Adjoint |
 | [0027](0027-gpu-metal-single-finish-readback-and-uma-vbo.patch) | `source/blender/gpu/metal/{mtl_texture.mm,mtl_vertex_buffer.mm}` | Replace redundant pre-blit `GPU_finish()` in `MTLTexture::read_internal` with encoder end and enable zero-copy `MTLResourceStorageModeShared` `MTLVertBuf` backing for `GPU_USAGE_STATIC` on Apple Silicon UMA. | E0 / RAM |
 | [0028](0028-cycles-ktx2-sidecar-sha256-fingerprint.patch) | `intern/cycles/scene/albedo_ktx2_loader.cpp` | FIPS 180-4 SHA-256 + KVD/`.meta` content-identity verification in `AlbedoKTX2Loader` rejecting stale or modified ASTC/BC7 sidecars. | E0 |
+| [0029](0029-cycles-fix-MetalFX-hair-sky-guides-add-temporal-subf.patch) | `kernel/types.h`, `kernel/film/denoising_passes.h`, `kernel/data_template.h`, `kernel/camera/camera.h`, `scene/{film,integrator}.cpp`, `integrator/{path_trace,denoiser_gpu}.*`, `device/metal/albedo_metalfx_denoiser.*` | Gated wait-free positive-min silhouette `PASS_DENOISING_DEPTH` (`DENOISING_PASS_ALBEDO_MIN_DEPTH`), Chiang hair R vs TT/TRT albedo/roughness/normal guides, cornea refraction guides, non-specialized `pixel_jitter`, in-session Halton temporal subframes, auto-exposure toggle, and adaptive sampling with MetalFX upscaling. | E0 off, P0 on |
+| [0030](0030-cycles-metal-specialize-scene-bounded-PSO-capacities.patch) | `kernel/types.h`, `kernel/svm/types.h`, `scene/svm.{h,cpp}`, `device/metal/device_impl.{h,mm}`, `bsdf_principled_hair_chiang.h`, `device/metal/bvh.mm`, `kernel/device/metal/{bvh.h,kernel.metal}` | Scene-bounded `MAX_CLOSURE` (`{4,8,16,32,64}`) and `SVM_STACK_SIZE` (`{32,64,128,255}`) specialization inside `PSO_SPECIALIZED_SHADE`, Chiang hair albedo azimuthal roughness inversion fix + unrolled hot path, `MTLCurveEndCapsNone` for ribbons, and validated speculative hardware-opaque primary MetalRT fast-path. | E0 |
+| [0031](0031-cycles-add-pre-SVM-persistent-radiance-cache-early-e.patch) | `kernel/integrator/{albedo_nrc.h,shade_surface.h}`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/light/albedo_restir_di.h` | Shader-ID keyed pre-SVM early-exit `0022` NRC on bounce `>= 2` query-only paths, cross-frame persistent 4 MiB cache hashed over lighting/geometry/materials, and opt-in unbiased fast-hair proposal for `0020` ReSTIR DI. | E0 off, E1/P0 on |
+| [0032](0032-gpu-metal-reuse-UMA-readback-staging-buffer-and-add-.patch) | `source/blender/gpu/metal/mtl_texture.{hh,mm}`, `source/blender/python/gpu/gpu_py_texture.cc` | Persistent UMA `MTLStorageModeShared` staging buffer on `MTLTexture`, deferred read-routine string specialization, `SRGBA_8_8_8_8` view retain leak fix, and zero-allocation `GPUTexture.read_into(buffer, flip_y=...)`. | E0 / RAM |
 
 ## Check the queue
 
@@ -47,7 +51,7 @@ These checks leave the source files untouched.
 set -eu
 test "$(git -C "$BLENDER_SRC" rev-parse HEAD)" = 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f
 set -- "$PWD"/patches/blender-5.2/*.patch
-test "$#" -eq 28
+test "$#" -eq 32
 TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
 trap 'rm -f "$TMP_IDX"' EXIT
 cp "$BLENDER_SRC/.git/index" "$TMP_IDX"

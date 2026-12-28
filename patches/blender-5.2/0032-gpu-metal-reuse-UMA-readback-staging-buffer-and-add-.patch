@@ -1,0 +1,512 @@
+From 7aa8795309ea7a74b8d98b264ffcd69b3593b237 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:14:52 +0200
+Subject: [PATCH 32/32] gpu/metal: reuse UMA readback staging buffer and add
+ GPUTexture.read_into()
+
+Keep a persistent shared Metal staging buffer on MTLTexture for repeated
+readbacks, defer read-routine string specialization off the fast blit path,
+fix temporary SRGBA texture view retain leak, and expose GPUTexture.read_into()
+with primitive numeric buffer validation and in-place Y-flip for zero-allocation
+lookdev frame readback.
+---
+ source/blender/gpu/metal/mtl_texture.hh     |   5 +
+ source/blender/gpu/metal/mtl_texture.mm     | 139 +++++++++-----
+ source/blender/python/gpu/gpu_py_texture.cc | 189 +++++++++++++++++---
+ 3 files changed, 267 insertions(+), 66 deletions(-)
+
+diff --git a/source/blender/gpu/metal/mtl_texture.hh b/source/blender/gpu/metal/mtl_texture.hh
+index 649fb48f..45237556 100644
+--- a/source/blender/gpu/metal/mtl_texture.hh
++++ b/source/blender/gpu/metal/mtl_texture.hh
+@@ -218,6 +218,11 @@ class MTLTexture : public Texture {
+   MTLStorageBuf *storage_buffer_ = nullptr;
+   int tex_buffer_metadata_[4];
+ 
++  /* Reusable host-visible shared readback staging buffer on UMA devices to avoid
++   * per-frame MTLBufferPool/MTLSafeFreeList churn during repeated offscreen readbacks. */
++  id<MTLBuffer> readback_buffer_ = nil;
++  size_t readback_buffer_size_ = 0;
++
+   /* Blit Frame-buffer. */
+   gpu::FrameBuffer *blit_fb_ = nullptr;
+   uint blit_fb_slice_ = 0;
+diff --git a/source/blender/gpu/metal/mtl_texture.mm b/source/blender/gpu/metal/mtl_texture.mm
+index 1b241cba..335c6e99 100644
+--- a/source/blender/gpu/metal/mtl_texture.mm
++++ b/source/blender/gpu/metal/mtl_texture.mm
+@@ -47,6 +47,8 @@
+   /* Metal properties. */
+   texture_ = nil;
+   mip_swizzle_view_ = nil;
++  readback_buffer_ = nil;
++  readback_buffer_size_ = 0;
+ 
+   /* VBO. */
+   vert_buffer_ = nullptr;
+@@ -1596,6 +1598,10 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+   size_t bytes_per_image = bytes_per_row * height;
+   size_t total_bytes = bytes_per_image * max_ii(depth, 1);
+ 
++  if (total_bytes == 0) {
++    return;
++  }
++
+   if (can_use_simple_read) {
+     /* DEBUG check that if direct copy is being used, then both the expected output size matches
+      * the METAL texture size. */
+@@ -1607,42 +1613,78 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+   BLI_assert(total_bytes <= debug_data_size);
+   UNUSED_VARS_NDEBUG(debug_data_size);
+ 
+-  /* Fetch allocation from scratch buffer. */
+-  gpu::MTLBuffer *dest_buf = MTLContext::get_global_memory_manager()->allocate_aligned(
+-      total_bytes, 256, true);
+-  BLI_assert(dest_buf != nullptr);
++  /* Reuse a persistent MTLStorageModeShared staging buffer on Unified Memory devices for
++   * textures up to 64 MiB. Because GPU_finish() completes before read_internal() returns,
++   * reusing this buffer across consecutive frames avoids per-frame MTLBufferPool /
++   * MTLSafeFreeList accumulation and repeated kernel page faults. */
++  constexpr size_t kMaxCachedReadbackBytes = 64u * 1024u * 1024u;
++  gpu::MTLBuffer *dest_buf = nullptr;
++  id<MTLBuffer> destination_buffer = nil;
++  void *destination_buffer_host_ptr = nullptr;
++  bool using_cached_readback_buffer = false;
++
++  if ([ctx->device hasUnifiedMemory] && total_bytes <= kMaxCachedReadbackBytes) {
++    if (readback_buffer_ == nil || readback_buffer_size_ < total_bytes ||
++        readback_buffer_.device != ctx->device)
++    {
++      if (readback_buffer_ != nil) {
++        [readback_buffer_ release];
++        readback_buffer_ = nil;
++        readback_buffer_size_ = 0;
++      }
++      const size_t aligned_bytes = ceil_to_multiple_ul(total_bytes, 256);
++      readback_buffer_ = [ctx->device newBufferWithLength:aligned_bytes
++                                                  options:MTLResourceStorageModeShared];
++      if (readback_buffer_ != nil) {
++        readback_buffer_size_ = aligned_bytes;
++      }
++    }
++    if (readback_buffer_ != nil) {
++      destination_buffer = readback_buffer_;
++      destination_buffer_host_ptr = [readback_buffer_ contents];
++      using_cached_readback_buffer = true;
++    }
++  }
++
++  if (!using_cached_readback_buffer) {
++    /* Fetch allocation from global buffer pool. */
++    dest_buf = MTLContext::get_global_memory_manager()->allocate_aligned(total_bytes, 256, true);
++    BLI_assert(dest_buf != nullptr);
+ 
+-  id<MTLBuffer> destination_buffer = dest_buf->get_metal_buffer();
++    destination_buffer = dest_buf->get_metal_buffer();
++    destination_buffer_host_ptr = dest_buf->get_host_ptr();
++  }
+   BLI_assert(destination_buffer != nil);
+-  void *destination_buffer_host_ptr = dest_buf->get_host_ptr();
+   BLI_assert(destination_buffer_host_ptr != nullptr);
+ 
+-  /* Prepare specialization struct (For non-trivial texture read routine). */
+-  int depth_format_mode = 0;
+-  if (is_depth_format) {
+-    depth_format_mode = 1;
+-    switch (desired_output_format) {
+-      case GPU_DATA_FLOAT:
+-        depth_format_mode = 1;
+-        break;
+-      case GPU_DATA_UINT_24_8_DEPRECATED:
+-        depth_format_mode = 2;
+-        break;
+-      case GPU_DATA_UINT:
+-        depth_format_mode = 4;
+-        break;
+-      default:
+-        BLI_assert_msg(false, "Unhandled depth read format case");
+-        break;
++  /* Lazily prepare specialization struct only when a compute conversion shader is needed,
++   * avoiding std::string heap allocations on the fast blit readback path. */
++  auto build_compute_specialization = [&]() -> TextureReadRoutineSpecialisation {
++    int depth_format_mode = 0;
++    if (is_depth_format) {
++      depth_format_mode = 1;
++      switch (desired_output_format) {
++        case GPU_DATA_FLOAT:
++          depth_format_mode = 1;
++          break;
++        case GPU_DATA_UINT_24_8_DEPRECATED:
++          depth_format_mode = 2;
++          break;
++        case GPU_DATA_UINT:
++          depth_format_mode = 4;
++          break;
++        default:
++          BLI_assert_msg(false, "Unhandled depth read format case");
++          break;
++      }
+     }
+-  }
+-
+-  TextureReadRoutineSpecialisation compute_specialization_kernel = {
+-      tex_data_format_to_msl_texture_template_type(data_format), /* TEXTURE DATA TYPE */
+-      tex_data_format_to_msl_type_str(desired_output_format),    /* OUTPUT DATA TYPE */
+-      num_channels,                                              /* TEXTURE COMPONENT COUNT */
+-      num_output_components,                                     /* OUTPUT DATA COMPONENT COUNT */
+-      depth_format_mode};
++    return TextureReadRoutineSpecialisation{
++        tex_data_format_to_msl_texture_template_type(data_format), /* TEXTURE DATA TYPE */
++        tex_data_format_to_msl_type_str(desired_output_format),    /* OUTPUT DATA TYPE */
++        num_channels,                                              /* TEXTURE COMPONENT COUNT */
++        num_output_components,                                     /* OUTPUT DATA COMPONENT COUNT */
++        depth_format_mode};
++  };
+ 
+   bool copy_successful = false;
+   @autoreleasepool {
+@@ -1660,9 +1702,11 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+       read_texture = this->get_metal_handle();
+     }
+     /* Create Texture View for SRGB special case to bypass internal type conversion. */
++    id<MTLTexture> srgb_view = nil;
+     if (format_ == TextureFormat::SRGBA_8_8_8_8) {
+       BLI_assert(internal_gpu_image_usage_flags_ & GPU_TEXTURE_USAGE_FORMAT_VIEW);
+-      read_texture = [read_texture newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
++      srgb_view = [read_texture newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
++      read_texture = srgb_view;
+     }
+ 
+     /* Perform per-texture type read. */
+@@ -1691,7 +1735,7 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           id<MTLComputeCommandEncoder> compute_encoder =
+               ctx->main_command_buffer.ensure_begin_compute_encoder();
+           id<MTLComputePipelineState> pso = texture_read_1d_get_kernel(
+-              compute_specialization_kernel);
++              build_compute_specialization());
+           TextureReadParams params = {
+               mip,
+               {width, 1, 1},
+@@ -1741,7 +1785,7 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           id<MTLComputeCommandEncoder> compute_encoder =
+               ctx->main_command_buffer.ensure_begin_compute_encoder();
+           id<MTLComputePipelineState> pso = texture_read_1d_array_get_kernel(
+-              compute_specialization_kernel);
++              build_compute_specialization());
+           TextureReadParams params = {
+               mip,
+               {width, height, 1},
+@@ -1784,7 +1828,7 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           id<MTLComputeCommandEncoder> compute_encoder =
+               ctx->main_command_buffer.ensure_begin_compute_encoder();
+           id<MTLComputePipelineState> pso = texture_read_2d_get_kernel(
+-              compute_specialization_kernel);
++              build_compute_specialization());
+           TextureReadParams params = {
+               mip,
+               {width, height, 1},
+@@ -1834,7 +1878,7 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           id<MTLComputeCommandEncoder> compute_encoder =
+               ctx->main_command_buffer.ensure_begin_compute_encoder();
+           id<MTLComputePipelineState> pso = texture_read_2d_array_get_kernel(
+-              compute_specialization_kernel);
++              build_compute_specialization());
+           TextureReadParams params = {
+               mip,
+               {width, height, depth},
+@@ -1878,7 +1922,7 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           id<MTLComputeCommandEncoder> compute_encoder =
+               ctx->main_command_buffer.ensure_begin_compute_encoder();
+           id<MTLComputePipelineState> pso = texture_read_3d_get_kernel(
+-              compute_specialization_kernel);
++              build_compute_specialization());
+           TextureReadParams params = {
+               mip,
+               {width, height, depth},
+@@ -1947,7 +1991,9 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+     if (copy_successful) {
+ 
+       /* Use Blit encoder to synchronize results back to CPU. */
+-      if (dest_buf->get_resource_options() == MTLResourceStorageModeManaged) {
++      if (dest_buf != nullptr &&
++          dest_buf->get_resource_options() == MTLResourceStorageModeManaged)
++      {
+         id<MTLBlitCommandEncoder> enc = ctx->main_command_buffer.ensure_begin_blit_encoder();
+         if (G.debug & G_DEBUG_GPU) {
+           [enc insertDebugSignpost:@"GPUTextureRead-syncResource"];
+@@ -1975,8 +2021,14 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+           num_output_components);
+     }
+ 
+-    /* Release destination buffer. */
+-    dest_buf->free();
++    if (srgb_view != nil) {
++      [srgb_view release];
++    }
++
++    /* Release pooled destination buffer if we did not use the persistent UMA staging buffer. */
++    if (dest_buf != nullptr) {
++      dest_buf->free();
++    }
+   }
+ }
+ 
+@@ -2450,6 +2502,13 @@ static MTLTextureSwizzle swizzle_to_mtl(const char swizzle)
+     is_dirty_ = true;
+   }
+ 
++  /* Release reusable UMA readback staging buffer, if allocated. */
++  if (readback_buffer_ != nil) {
++    [readback_buffer_ release];
++    readback_buffer_ = nil;
++    readback_buffer_size_ = 0;
++  }
++
+   /* Release backing Metal buffer, if used. */
+   if (backing_buffer_ != nullptr) {
+     backing_buffer_->free();
+diff --git a/source/blender/python/gpu/gpu_py_texture.cc b/source/blender/python/gpu/gpu_py_texture.cc
+index 8fcfb16a..11ff2a29 100644
+--- a/source/blender/python/gpu/gpu_py_texture.cc
++++ b/source/blender/python/gpu/gpu_py_texture.cc
+@@ -13,9 +13,13 @@
+ 
+ #include <Python.h>
+ 
++#include <cstring>
++
+ #include "BLI_math_base.h"
+ #include "BLI_string_utf8.h"
+ 
++#include "MEM_guardedalloc.h"
++
+ #include "DNA_image_types.h"
+ 
+ #include "GPU_context.hh"
+@@ -636,53 +640,50 @@ static PyObject *pygpu_texture_clear(BPyGPUTexture *self, PyObject *args, PyObje
+   Py_RETURN_NONE;
+ }
+ 
+-PyDoc_STRVAR(
+-    /* Wrap. */
+-    pygpu_texture_read_doc,
+-    ".. method:: read()\n"
+-    "\n"
+-    "   Creates a buffer with the value of all pixels.\n"
+-    "\n"
+-    "   :return: The Buffer with the read pixels.\n"
+-    "   :rtype: :class:`gpu.types.Buffer`\n");
+-static PyObject *pygpu_texture_read(BPyGPUTexture *self)
++static eGPUDataFormat pygpu_texture_best_data_format(gpu::TextureFormat tex_format)
+ {
+-  BPYGPU_TEXTURE_CHECK_OBJ(self);
+-  gpu::TextureFormat tex_format = GPU_texture_format(self->tex);
+-
+   /* #GPU_texture_read is restricted in combining 'data_format' with 'tex_format'.
+    * So choose data_format here. */
+-  eGPUDataFormat best_data_format;
+   switch (tex_format) {
+     case gpu::TextureFormat::UNORM_16_DEPTH:
+     case gpu::TextureFormat::SFLOAT_32_DEPTH:
+     case gpu::TextureFormat::SFLOAT_32_DEPTH_UINT_8:
+-      best_data_format = GPU_DATA_FLOAT;
+-      break;
++      return GPU_DATA_FLOAT;
+     case gpu::TextureFormat::UINT_8:
+     case gpu::TextureFormat::UINT_16:
+     case gpu::TextureFormat::UINT_16_16:
+     case gpu::TextureFormat::UINT_32:
+-      best_data_format = GPU_DATA_UINT;
+-      break;
++      return GPU_DATA_UINT;
+     case gpu::TextureFormat::SINT_16_16:
+     case gpu::TextureFormat::SINT_16:
+-      best_data_format = GPU_DATA_INT;
+-      break;
++      return GPU_DATA_INT;
+     case gpu::TextureFormat::UNORM_8:
+     case gpu::TextureFormat::UNORM_8_8:
+     case gpu::TextureFormat::UNORM_8_8_8_8:
+     case gpu::TextureFormat::UINT_8_8_8_8:
+     case gpu::TextureFormat::SRGBA_8_8_8_8:
+-      best_data_format = GPU_DATA_UBYTE;
+-      break;
++      return GPU_DATA_UBYTE;
+     case gpu::TextureFormat::UFLOAT_11_11_10:
+-      best_data_format = GPU_DATA_10_11_11_REV;
+-      break;
++      return GPU_DATA_10_11_11_REV;
+     default:
+-      best_data_format = GPU_DATA_FLOAT;
+-      break;
++      return GPU_DATA_FLOAT;
+   }
++}
++
++PyDoc_STRVAR(
++    /* Wrap. */
++    pygpu_texture_read_doc,
++    ".. method:: read()\n"
++    "\n"
++    "   Creates a buffer with the value of all pixels.\n"
++    "\n"
++    "   :return: The Buffer with the read pixels.\n"
++    "   :rtype: :class:`gpu.types.Buffer`\n");
++static PyObject *pygpu_texture_read(BPyGPUTexture *self)
++{
++  BPYGPU_TEXTURE_CHECK_OBJ(self);
++  gpu::TextureFormat tex_format = GPU_texture_format(self->tex);
++  eGPUDataFormat best_data_format = pygpu_texture_best_data_format(tex_format);
+ 
+   void *buf = GPU_texture_read(self->tex, best_data_format, 0);
+   const Py_ssize_t component_len = GPU_texture_component_len(tex_format);
+@@ -705,6 +706,138 @@ static PyObject *pygpu_texture_read(BPyGPUTexture *self)
+       BPyGPU_Buffer_CreatePyObject(best_data_format, shape, shape_len, buf));
+ }
+ 
++PyDoc_STRVAR(
++    /* Wrap. */
++    pygpu_texture_read_into_doc,
++    ".. method:: read_into(buffer, *, flip_y=False)\n"
++    "\n"
++    "   Read mip-0 pixels directly into a pre-allocated writable contiguous buffer.\n"
++    "\n"
++    "   :param buffer: Writable C-contiguous buffer large enough to hold mip-0 pixels.\n"
++    "   :param flip_y: Flip rows vertically in-place for plain 2D textures.\n"
++    "   :type flip_y: bool\n");
++static PyObject *pygpu_texture_read_into(BPyGPUTexture *self, PyObject *args, PyObject *kwds)
++{
++  BPYGPU_TEXTURE_CHECK_OBJ(self);
++
++  PyObject *py_buf = nullptr;
++  bool flip_y = false;
++  static const char *_keywords[] = {"buffer", "flip_y", nullptr};
++  static _PyArg_Parser _parser = {
++      "O"  /* `buffer` */
++      "|$" /* Optional keyword only arguments. */
++      "O&" /* `flip_y` */
++      ":read_into",
++      _keywords,
++      nullptr,
++  };
++  if (!_PyArg_ParseTupleAndKeywordsFast(args, kwds, &_parser, &py_buf, PyC_ParseBool, &flip_y)) {
++    return nullptr;
++  }
++
++  if (flip_y && (GPU_texture_dimensions(self->tex) != 2 || GPU_texture_is_array(self->tex) ||
++                 GPU_texture_is_cube(self->tex)))
++  {
++    PyErr_SetString(PyExc_ValueError,
++                    "GPUTexture.read_into: flip_y is only supported for non-array 2D textures");
++    return nullptr;
++  }
++
++  Py_buffer view;
++  if (PyObject_GetBuffer(py_buf, &view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) == -1)
++  {
++    return nullptr;
++  }
++
++  /* Reject Python object arrays (e.g. NumPy dtype=object / structured object fields) whose raw
++   * storage holds PyObject* pointers that would be corrupted by GPU pixel writes. */
++  const char *fmt = view.format;
++  bool valid_numeric_format = false;
++  if (fmt != nullptr) {
++    if (*fmt == '@' || *fmt == '=' || *fmt == '<' || *fmt == '>' || *fmt == '!') {
++      fmt++;
++    }
++    if (fmt[0] != '\0' && fmt[1] == '\0') {
++      switch (fmt[0]) {
++        case 'B':
++        case 'b':
++        case 'c':
++        case 'H':
++        case 'h':
++        case 'I':
++        case 'i':
++        case 'L':
++        case 'l':
++        case 'Q':
++        case 'q':
++        case 'e':
++        case 'f':
++        case 'd':
++          valid_numeric_format = true;
++          break;
++        default:
++          break;
++      }
++    }
++  }
++  if (!valid_numeric_format) {
++    const char *bad_fmt = view.format ? view.format : "<null>";
++    PyBuffer_Release(&view);
++    PyErr_Format(PyExc_TypeError,
++                 "GPUTexture.read_into: destination buffer must have a primitive numeric/byte "
++                 "format, got '%s'",
++                 bad_fmt);
++    return nullptr;
++  }
++
++  const gpu::TextureFormat tex_format = GPU_texture_format(self->tex);
++  const eGPUDataFormat best_data_format = pygpu_texture_best_data_format(tex_format);
++  const size_t required_bytes = GPU_texture_read_size_get(self->tex, best_data_format, 0);
++
++  if (view.len < 0 || size_t(view.len) < required_bytes) {
++    const Py_ssize_t got_len = view.len;
++    PyBuffer_Release(&view);
++    PyErr_Format(PyExc_BufferError,
++                 "GPUTexture.read_into: destination buffer too small (%zd bytes, need %zu)",
++                 got_len,
++                 required_bytes);
++    return nullptr;
++  }
++
++  GPU_texture_read(self->tex, best_data_format, 0, view.buf);
++
++  if (flip_y && required_bytes > 0) {
++    const int height = GPU_texture_height(self->tex);
++    if (height > 1) {
++      const size_t row_bytes = required_bytes / size_t(height);
++      if (row_bytes > 0 && row_bytes * size_t(height) == required_bytes) {
++        uint8_t *base = static_cast<uint8_t *>(view.buf);
++        const int half_h = height / 2;
++        uint8_t stack_row[16384];
++        uint8_t *heap_row = nullptr;
++        uint8_t *row_tmp = stack_row;
++        if (row_bytes > sizeof(stack_row)) {
++          heap_row = MEM_new_array_uninitialized<uint8_t>(row_bytes, __func__);
++          row_tmp = heap_row;
++        }
++        for (int y = 0; y < half_h; y++) {
++          uint8_t *top = base + size_t(y) * row_bytes;
++          uint8_t *bot = base + size_t(height - 1 - y) * row_bytes;
++          memcpy(row_tmp, top, row_bytes);
++          memcpy(top, bot, row_bytes);
++          memcpy(bot, row_tmp, row_bytes);
++        }
++        if (heap_row != nullptr) {
++          MEM_delete(heap_row);
++        }
++      }
++    }
++  }
++
++  PyBuffer_Release(&view);
++  Py_RETURN_NONE;
++}
++
+ #ifdef BPYGPU_USE_GPUOBJ_FREE_METHOD
+ PyDoc_STRVAR(
+     /* Wrap. */
+@@ -772,6 +905,10 @@ static PyMethodDef pygpu_texture__tp_methods[] = {
+      reinterpret_cast<PyCFunction>(pygpu_texture_read),
+      METH_NOARGS,
+      pygpu_texture_read_doc},
++    {"read_into",
++     reinterpret_cast<PyCFunction>(pygpu_texture_read_into),
++     METH_VARARGS | METH_KEYWORDS,
++     pygpu_texture_read_into_doc},
+ #ifdef BPYGPU_USE_GPUOBJ_FREE_METHOD
+     {"free", (PyCFunction)pygpu_texture_free, METH_NOARGS, pygpu_texture_free_doc},
+ #endif

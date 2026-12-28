@@ -360,6 +360,12 @@ pub struct RenderTurboParams {
     pub inprocess_metalfx: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_direct: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subframes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine_fraction: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine_samples: Option<u32>,
 }
 
 /// Parameters for `render.sequence` (multi-frame temporal MetalFX orbit sequence).
@@ -419,6 +425,14 @@ pub struct RenderLookdevParams {
     pub raytracing: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hair_lod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_quality: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_preview: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_upscale: Option<bool>,
 }
 
 /// Parameters for `scene.memory_audit` (scene datablock memory breakdown).
@@ -718,11 +732,17 @@ mod tests {
         assert!(minimal.color_pipeline.is_none());
         assert!(minimal.session_history.is_none());
         assert!(minimal.reset_history.is_none());
+        assert!(minimal.subframes.is_none());
+        assert!(minimal.refine_fraction.is_none());
+        assert!(minimal.refine_samples.is_none());
 
         let min_json = serde_json::to_value(&minimal).expect("serialize minimal turbo");
         assert!(min_json.get("color_pipeline").is_none());
         assert!(min_json.get("session_history").is_none());
         assert!(min_json.get("reset_history").is_none());
+        assert!(min_json.get("subframes").is_none());
+        assert!(min_json.get("refine_fraction").is_none());
+        assert!(min_json.get("refine_samples").is_none());
 
         let full = RenderTurboParams {
             session: "studio".into(),
@@ -741,6 +761,9 @@ mod tests {
             upscale_factor: Some(2.0),
             inprocess_metalfx: Some(true),
             shm_direct: Some(true),
+            subframes: Some(4),
+            refine_fraction: Some(0.30),
+            refine_samples: Some(32),
         };
         let encoded = serde_json::to_string(&full).expect("serialize render turbo");
         let decoded: RenderTurboParams =
@@ -797,9 +820,17 @@ mod tests {
         assert!(lookdev_min.angles.is_none());
         assert!(lookdev_min.raytracing.is_none());
         assert!(lookdev_min.hair_lod.is_none());
+        assert!(lookdev_min.format.is_none());
+        assert!(lookdev_min.jpeg_quality.is_none());
+        assert!(lookdev_min.persistent_preview.is_none());
+        assert!(lookdev_min.inprocess_upscale.is_none());
 
         let lookdev_min_val = serde_json::to_value(&lookdev_min).expect("serialize min lookdev");
         assert!(lookdev_min_val.get("hair_lod").is_none());
+        assert!(lookdev_min_val.get("format").is_none());
+        assert!(lookdev_min_val.get("jpeg_quality").is_none());
+        assert!(lookdev_min_val.get("persistent_preview").is_none());
+        assert!(lookdev_min_val.get("inprocess_upscale").is_none());
 
         let lookdev_full = RenderLookdevParams {
             session: "look".into(),
@@ -813,6 +844,10 @@ mod tests {
             shm_out: true,
             raytracing: Some(false),
             hair_lod: Some("fast".into()),
+            format: Some("jpeg".into()),
+            jpeg_quality: Some(0.92),
+            persistent_preview: Some(true),
+            inprocess_upscale: Some(true),
         };
         let lookdev_enc = serde_json::to_string(&lookdev_full).expect("serialize lookdev");
         let lookdev_dec: RenderLookdevParams =
@@ -1015,6 +1050,10 @@ mod tests {
                 shm_out: false,
                 raytracing: Some(true),
                 hair_lod: Some(mode.into()),
+                format: None,
+                jpeg_quality: None,
+                persistent_preview: None,
+                inprocess_upscale: None,
             };
             let json_val = serde_json::to_value(&params).expect("serialize lookdev hair_lod");
             assert_eq!(json_val["hair_lod"], serde_json::json!(mode));
@@ -1029,5 +1068,90 @@ mod tests {
         assert!(without_hair_lod.hair_lod.is_none());
         let encoded = serde_json::to_value(&without_hair_lod).expect("serialize without hair_lod");
         assert!(encoded.get("hair_lod").is_none());
+    }
+
+    #[test]
+    fn wave6_proto_extensions_backwards_compatible() {
+        // Legacy RenderTurboParams without Wave 6 fields deserializes cleanly and omits them.
+        let legacy_turbo: RenderTurboParams =
+            serde_json::from_str(r#"{"output_path":"turbo_legacy.png","scale":0.5}"#)
+                .expect("legacy turbo");
+        assert!(legacy_turbo.subframes.is_none());
+        assert!(legacy_turbo.refine_fraction.is_none());
+        assert!(legacy_turbo.refine_samples.is_none());
+        let legacy_turbo_val = serde_json::to_value(&legacy_turbo).expect("ser legacy turbo");
+        assert!(legacy_turbo_val.get("subframes").is_none());
+        assert!(legacy_turbo_val.get("refine_fraction").is_none());
+        assert!(legacy_turbo_val.get("refine_samples").is_none());
+
+        // Wave 6 RenderTurboParams round-trips with subframes and selective tile refinement.
+        let wave6_turbo = RenderTurboParams {
+            session: "tiger".into(),
+            camera: Some("MainCam".into()),
+            res: Some([1920, 1440]),
+            samples: Some(8),
+            scale: Some(0.5),
+            mode: Some("denoised".into()),
+            jitter_frames: Some(1),
+            output_path: "/tmp/tiger_w6.png".into(),
+            shm_out: false,
+            curve_shape: None,
+            color_pipeline: Some("fast_agx".into()),
+            session_history: Some(true),
+            reset_history: Some(false),
+            upscale_factor: Some(2.0),
+            inprocess_metalfx: Some(true),
+            shm_direct: Some(true),
+            subframes: Some(4),
+            refine_fraction: Some(0.30),
+            refine_samples: Some(32),
+        };
+        let turbo_val = serde_json::to_value(&wave6_turbo).expect("ser wave6 turbo");
+        assert_eq!(turbo_val["subframes"], serde_json::json!(4));
+        assert_eq!(turbo_val["refine_samples"], serde_json::json!(32));
+        let turbo_dec: RenderTurboParams =
+            serde_json::from_value(turbo_val).expect("de wave6 turbo");
+        assert_eq!(turbo_dec, wave6_turbo);
+
+        // Legacy RenderLookdevParams without Wave 6 fields deserializes cleanly and omits them.
+        let legacy_lookdev: RenderLookdevParams =
+            serde_json::from_str(r#"{"output_path":"look_legacy.png"}"#).expect("legacy lookdev");
+        assert!(legacy_lookdev.format.is_none());
+        assert!(legacy_lookdev.jpeg_quality.is_none());
+        assert!(legacy_lookdev.persistent_preview.is_none());
+        assert!(legacy_lookdev.inprocess_upscale.is_none());
+        let legacy_lookdev_val = serde_json::to_value(&legacy_lookdev).expect("ser legacy lookdev");
+        assert!(legacy_lookdev_val.get("format").is_none());
+        assert!(legacy_lookdev_val.get("jpeg_quality").is_none());
+        assert!(legacy_lookdev_val.get("persistent_preview").is_none());
+        assert!(legacy_lookdev_val.get("inprocess_upscale").is_none());
+
+        // Wave 6 RenderLookdevParams round-trips across all supported image formats.
+        for fmt in ["png", "jpeg", "png_fast"] {
+            let lookdev = RenderLookdevParams {
+                session: "lookdev_w6".into(),
+                camera: Some("HeroCam".into()),
+                res: Some([1280, 960]),
+                samples: Some(8),
+                angles: None,
+                scale: Some(0.75),
+                output_path: Some("/tmp/look_w6.jpg".into()),
+                output_dir: None,
+                shm_out: false,
+                raytracing: Some(true),
+                hair_lod: Some("auto".into()),
+                format: Some(fmt.into()),
+                jpeg_quality: Some(0.92),
+                persistent_preview: Some(true),
+                inprocess_upscale: Some(false),
+            };
+            let look_val = serde_json::to_value(&lookdev).expect("ser wave6 lookdev");
+            assert_eq!(look_val["format"], serde_json::json!(fmt));
+            assert_eq!(look_val["persistent_preview"], serde_json::json!(true));
+            assert_eq!(look_val["inprocess_upscale"], serde_json::json!(false));
+            let look_dec: RenderLookdevParams =
+                serde_json::from_value(look_val).expect("de wave6 lookdev");
+            assert_eq!(look_dec, lookdev);
+        }
     }
 }

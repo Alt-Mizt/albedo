@@ -570,11 +570,32 @@ fn estimate_turbo_peak_bytes(
             .saturating_add(in_pixels.saturating_mul(in_stage_bpx))
     };
 
+    // 5) Selective native-resolution border refinement pass headroom
+    //    (`out_pixels * refine_fraction * 32 B`), bounded by a clean tile-scratch cap.
+    let refine_fraction = params
+        .get("refine_fraction")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| f.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    let refine_headroom_cap = 128 * mib;
+    let refine_headroom = if refine_fraction > 0.0 {
+        let raw_f64 = (out_pixels as f64) * refine_fraction * 32.0;
+        if !raw_f64.is_finite() || raw_f64 >= refine_headroom_cap as f64 {
+            refine_headroom_cap
+        } else {
+            raw_f64.ceil() as u64
+        }
+    } else {
+        0
+    };
+
     cycles_film
         .saturating_add(path_state)
         .saturating_add(mfx_explicit)
         .saturating_add(mfx_internal)
         .saturating_add(helper_staging)
+        .saturating_add(refine_headroom)
         .max(32 * mib)
 }
 
@@ -1220,6 +1241,77 @@ mod tests {
             sampled.daemon_phys_footprint_bytes
                 + sampled.worker_phys_footprint_bytes
                 + sampled.helper_phys_footprint_bytes
+        );
+    }
+
+    #[test]
+    fn wave6_turbo_refine_fraction_adds_bounded_headroom() {
+        const MIB: u64 = 1024 * 1024;
+        let res_2k = [1920, 1440];
+        let out_pixels_2k: u64 = 1920 * 1440;
+
+        let base_2k = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_2k, "scale": 0.5, "mode": "denoised"}),
+        );
+        // Zero, negative, or omitted refine_fraction leaves the budget unchanged.
+        let refine_zero = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_2k, "scale": 0.5, "mode": "denoised", "refine_fraction": 0.0}),
+        );
+        let refine_neg = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_2k, "scale": 0.5, "mode": "denoised", "refine_fraction": -0.25}),
+        );
+        assert_eq!(refine_zero, base_2k);
+        assert_eq!(refine_neg, base_2k);
+
+        // Positive refine_fraction adds exact `ceil(out_pixels * refine_fraction * 32)` headroom.
+        let refine_30 = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({
+                "res": res_2k,
+                "scale": 0.5,
+                "mode": "denoised",
+                "subframes": 4,
+                "refine_fraction": 0.30,
+                "refine_samples": 32
+            }),
+        );
+        let expected_30 = ((out_pixels_2k as f64) * 0.30 * 32.0).ceil() as u64;
+        assert_eq!(refine_30 - base_2k, expected_30);
+
+        // refine_fraction > 1.0 is clamped to 1.0.
+        let refine_100 = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_2k, "scale": 0.5, "mode": "denoised", "refine_fraction": 1.0}),
+        );
+        let refine_over = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_2k, "scale": 0.5, "mode": "denoised", "refine_fraction": 3.5}),
+        );
+        assert_eq!(refine_over, refine_100);
+        assert_eq!(refine_100 - base_2k, out_pixels_2k * 32);
+
+        // Extreme resolutions clamp the refinement headroom cleanly at 128 MiB.
+        let res_8k = [7680, 4320];
+        let base_8k = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_8k, "scale": 0.5, "mode": "denoised"}),
+        );
+        let refine_8k = estimate_request_extra_bytes(
+            METHOD_RENDER_TURBO,
+            &json!({"res": res_8k, "scale": 0.5, "mode": "denoised", "refine_fraction": 1.0}),
+        );
+        assert_eq!(refine_8k - base_8k, 128 * MIB);
+
+        // Still preserves half-res turbo + 30% refinement staying below native full-res 2K render.
+        let render_2k = estimate_request_extra_bytes(METHOD_RENDER, &json!({"res": res_2k}));
+        assert!(
+            refine_30 < render_2k,
+            "2K half-res turbo with 30% native refine ({} MiB) should stay below full-res 2K render ({} MiB)",
+            refine_30 / MIB,
+            render_2k / MIB
         );
     }
 }

@@ -16,6 +16,7 @@ from typing import Any
 
 import bpy
 
+from . import lookdev_render
 from .branch import BranchStore
 from .diff_solver import solve_differentiable
 from .inverse_gn import solve_constraints
@@ -128,16 +129,54 @@ class AlbedoWorkerServer:
         self._bump_global_data_revision()
         self.active_session = "default"
 
-    def _ensure_session_scene(self, session_id: str | None) -> tuple[_SessionState, bpy.types.Scene]:
+    def _exit_lookdev_mode(self, scene: bpy.types.Scene | None) -> None:
+        """Tear down persistent lookdev mode (EEVEE/proxy curves) before non-lookdev ops."""
+        if scene is None:
+            return
+        exit_fn = getattr(lookdev_render, "exit_lookdev_mode", None)
+        if callable(exit_fn):
+            exit_fn(scene)
+
+    def _exit_all_lookdev_modes(self) -> None:
+        """Tear down persistent lookdev mode across all scenes (reload / GC / shutdown)."""
+        exit_all_fn = getattr(lookdev_render, "exit_all_lookdev_modes", None)
+        if callable(exit_all_fn):
+            exit_all_fn()
+            return
+        exit_fn = getattr(lookdev_render, "exit_lookdev_mode", None)
+        if callable(exit_fn):
+            for sc in list(bpy.data.scenes):
+                try:
+                    exit_fn(sc)
+                except Exception:
+                    pass
+
+    def _ensure_session_scene(
+        self,
+        session_id: str | None,
+        *,
+        exit_lookdev: bool = True,
+    ) -> tuple[_SessionState, bpy.types.Scene]:
         """Resolve an existing session or auto-create a clean isolated scene for it."""
         sid = str(session_id or "default")
         sess = self._sessions.get(sid)
         if sess is not None:
             sc = bpy.data.scenes.get(sess.scene_name)
             if sc is not None:
+                if exit_lookdev:
+                    self._exit_all_lookdev_modes()
+                else:
+                    # Keep target scene hot for consecutive lookdev frames, but exit persistent
+                    # lookdev on any other scene so shared hair objects cannot stay hidden.
+                    for other_sc in list(bpy.data.scenes):
+                        if other_sc != sc:
+                            self._exit_lookdev_mode(other_sc)
                 self.active_session = sid
                 activate_scene(sc)
                 return sess, sc
+
+        if exit_lookdev:
+            self._exit_all_lookdev_modes()
 
         # Auto-create isolated blank session scene on first access.
         sc = self._create_clean_scene(f"albedo_sess_{sid}")
@@ -222,6 +261,7 @@ class AlbedoWorkerServer:
             if existing is not None and not reset:
                 sc = bpy.data.scenes.get(existing.scene_name)
                 if sc is not None:
+                    self._exit_lookdev_mode(sc)
                     self.active_session = sid
                     activate_scene(sc)
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -234,6 +274,7 @@ class AlbedoWorkerServer:
                     }
 
             if existing is not None:
+                self._exit_lookdev_mode(bpy.data.scenes.get(existing.scene_name))
                 existing.branch_store.clear()
             clear_session_temporal_state(sid)
             clear_sequence_checkpoint_state(sid)
@@ -265,6 +306,7 @@ class AlbedoWorkerServer:
             existing = self._sessions.get(sid)
             if existing is not None and bpy.data.scenes.get(existing.scene_name) is not None:
                 sc = bpy.data.scenes[existing.scene_name]
+                self._exit_lookdev_mode(sc)
                 configure_cycles_metalrt(sc)
                 self.active_session = sid
                 activate_scene(sc)
@@ -281,6 +323,7 @@ class AlbedoWorkerServer:
             # Create a lightweight shallow scene copy for a new session on the same loaded .blend.
             base_scene = bpy.context.scene or (bpy.data.scenes[0] if len(bpy.data.scenes) > 0 else None)
             if base_scene is not None:
+                self._exit_lookdev_mode(base_scene)
                 sc = base_scene.copy()
                 sc.name = f"albedo_sess_{sid}"
                 configure_cycles_metalrt(sc)
@@ -305,6 +348,7 @@ class AlbedoWorkerServer:
                 }
 
         # Freshly load .blend file via wm.open_mainfile and configure MetalRT.
+        self._exit_all_lookdev_modes()
         for s in self._sessions.values():
             s.branch_store.clear()
             clear_session_temporal_state(s.session_id)
@@ -348,6 +392,7 @@ class AlbedoWorkerServer:
             sess.branch_store.clear()
             sc = bpy.data.scenes.get(sess.scene_name)
             if sc is not None:
+                self._exit_lookdev_mode(sc)
                 # Blender requires at least one scene to remain in bpy.data.scenes.
                 if len(bpy.data.scenes) <= 1:
                     idle = bpy.data.scenes.new("_albedo_idle")
@@ -539,6 +584,14 @@ class AlbedoWorkerServer:
         raw_reset = params.get("reset_history")
         raw_inproc = params.get("inprocess_metalfx")
         raw_upscale = params.get("upscale_factor")
+        extra: dict[str, Any] = {}
+        if params.get("subframes") is not None:
+            extra["subframes"] = int(params["subframes"])
+        if params.get("refine_fraction") is not None:
+            extra["refine_fraction"] = float(params["refine_fraction"])
+        if params.get("refine_samples") is not None:
+            extra["refine_samples"] = int(params["refine_samples"])
+        supported_extra = _filter_supported_kwargs(render_turbo, extra)
         res = render_turbo(
             sc,
             camera=params.get("camera"),
@@ -558,6 +611,7 @@ class AlbedoWorkerServer:
             inprocess_metalfx=bool(raw_inproc) if raw_inproc is not None else None,
             upscale_factor=float(raw_upscale) if raw_upscale is not None else None,
             shm_direct=bool(params.get("shm_direct", False)),
+            **supported_extra,
         )
         res["scene_revision"] = sess.scene_revision
         return res
@@ -631,14 +685,25 @@ class AlbedoWorkerServer:
         return res
 
     def _handle_render_lookdev(self, params: dict[str, Any]) -> dict[str, Any]:
-        sess, sc = self._ensure_session_scene(params.get("session"))
+        sess, sc = self._ensure_session_scene(params.get("session"), exit_lookdev=False)
         raw_angles = params.get("angles")
         angles = [float(a) for a in raw_angles] if raw_angles is not None else None
         samples = 8 if params.get("samples") is None else int(params["samples"])
         scale = 1.0 if params.get("scale") is None else float(params["scale"])
         raytracing = True if params.get("raytracing") is None else bool(params["raytracing"])
         hair_lod = "auto" if params.get("hair_lod") is None else str(params["hair_lod"])
-        res = render_lookdev(
+        extra: dict[str, Any] = {}
+        if params.get("format") is not None:
+            extra["format"] = str(params["format"])
+        if params.get("jpeg_quality") is not None:
+            extra["jpeg_quality"] = float(params["jpeg_quality"])
+        if params.get("persistent_preview") is not None:
+            extra["persistent_preview"] = bool(params["persistent_preview"])
+        if params.get("inprocess_upscale") is not None:
+            extra["inprocess_upscale"] = bool(params["inprocess_upscale"])
+        lookdev_fn = getattr(lookdev_render, "render_lookdev", render_lookdev)
+        supported_extra = _filter_supported_kwargs(lookdev_fn, extra)
+        res = lookdev_fn(
             sc,
             camera=params.get("camera"),
             res=params.get("res") or (1280, 960),
@@ -651,6 +716,7 @@ class AlbedoWorkerServer:
             raytracing=raytracing,
             hair_lod=hair_lod,
             scene_revision=self._global_data_revision,
+            **supported_extra,
         )
         res["scene_revision"] = sess.scene_revision
         return res
@@ -796,6 +862,7 @@ class AlbedoWorkerServer:
 
     def _handle_gc(self, _params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.perf_counter()
+        self._exit_all_lookdev_modes()
         stats = purge_orphans()
         self._bump_global_data_revision()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1019,6 +1086,7 @@ class AlbedoWorkerServer:
                     else:
                         self._read_client(key.fileobj)  # type: ignore[arg-type]
         finally:
+            self._exit_all_lookdev_modes()
             if prev_sigterm is not None:
                 try:
                     signal.signal(signal.SIGTERM, prev_sigterm)

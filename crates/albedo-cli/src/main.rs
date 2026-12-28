@@ -260,6 +260,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 upscale_factor: args.upscale_factor,
                 inprocess_metalfx: args.inprocess_metalfx,
                 shm_direct: args.shm_direct,
+                subframes: args.subframes,
+                refine_fraction: args.refine_fraction,
+                refine_samples: args.refine_samples,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_TURBO, &params)?;
             print_json(&result, compact)
@@ -297,6 +300,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 shm_out: args.shm_out,
                 raytracing: Some(!args.no_raytracing),
                 hair_lod: args.hair_lod.map(|h| h.as_protocol_str().to_owned()),
+                format: args.format.map(|f| f.as_protocol_str().to_owned()),
+                jpeg_quality: args.jpeg_quality,
+                persistent_preview: args.persistent_preview,
+                inprocess_upscale: args.inprocess_upscale,
             };
             let result = call_daemon_typed(&socket, METHOD_RENDER_LOOKDEV, &params)?;
             print_json(&result, compact)

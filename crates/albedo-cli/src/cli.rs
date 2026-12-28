@@ -486,6 +486,26 @@ impl HairLod {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LookdevFormat {
+    #[value(name = "png")]
+    Png,
+    #[value(name = "jpeg", alias = "jpg")]
+    Jpeg,
+    #[value(name = "png_fast", alias = "png-fast")]
+    PngFast,
+}
+
+impl LookdevFormat {
+    pub fn as_protocol_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::PngFast => "png_fast",
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RenderArgs {
     #[arg(long, default_value = DEFAULT_SESSION)]
@@ -591,6 +611,18 @@ pub struct RenderTurboArgs {
     /// Transfer Cycles Combined output directly via `ALBEDO01` shared memory without EXR disk I/O.
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub shm_direct: Option<bool>,
+
+    /// Number of in-session Halton temporal microframes (`1..8`, e.g. `4`).
+    #[arg(long)]
+    pub subframes: Option<u32>,
+
+    /// Selective native-resolution detail tile fraction (`0.0..1.0`, e.g. `0.30`).
+    #[arg(long, value_parser = parse_finite_f32)]
+    pub refine_fraction: Option<f32>,
+
+    /// Path tracing samples per selectively refined native-resolution tile (e.g. `32`).
+    #[arg(long)]
+    pub refine_samples: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -708,6 +740,22 @@ pub struct RenderLookdevArgs {
     /// EEVEE Next hair/curves LOD acceleration mode (`auto`, `fast`, or `off`).
     #[arg(long, value_enum)]
     pub hair_lod: Option<HairLod>,
+
+    /// Output image encoding format (`png`, `jpeg`, or `png_fast`).
+    #[arg(long, value_enum)]
+    pub format: Option<LookdevFormat>,
+
+    /// JPEG encoding quality (`0.0..1.0`, default `0.92`).
+    #[arg(long, value_parser = parse_finite_f32)]
+    pub jpeg_quality: Option<f32>,
+
+    /// Reuse persistent EEVEE preview state across consecutive lookdev frames (`true` or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub persistent_preview: Option<bool>,
+
+    /// Upscale scaled lookdev previews in-process via MetalFX (`true` or `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub inprocess_upscale: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -974,6 +1022,18 @@ pub fn parse_resolution(raw: &str) -> Result<[u32; 2], String> {
 pub fn parse_finite_f64(raw: &str) -> Result<f64, String> {
     let trimmed = raw.trim();
     let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid floating-point number '{trimmed}'"))?;
+    if !val.is_finite() {
+        return Err(format!("non-finite number '{trimmed}'"));
+    }
+    Ok(val)
+}
+
+/// Parse a single finite `f32` value for quality/fraction CLI flags.
+pub fn parse_finite_f32(raw: &str) -> Result<f32, String> {
+    let trimmed = raw.trim();
+    let val: f32 = trimmed
         .parse()
         .map_err(|_| format!("invalid floating-point number '{trimmed}'"))?;
     if !val.is_finite() {
@@ -1929,5 +1989,139 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_wave6_turbo_and_lookdev_flags() {
+        // Default values keep Wave 6 optional flags unset.
+        let turbo_def = Cli::try_parse_from(["albedo", "turbo", "--out", "turbo.png"])
+            .expect("parse turbo wave6 defaults");
+        match turbo_def.command {
+            Commands::Turbo(args) => {
+                assert!(args.subframes.is_none());
+                assert!(args.refine_fraction.is_none());
+                assert!(args.refine_samples.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Full Wave 6 turbo flags.
+        let turbo_w6 = Cli::try_parse_from([
+            "albedo",
+            "turbo",
+            "--out",
+            "turbo_w6.png",
+            "--subframes",
+            "4",
+            "--refine-fraction",
+            "0.30",
+            "--refine-samples",
+            "32",
+        ])
+        .expect("parse turbo wave6 flags");
+        match turbo_w6.command {
+            Commands::Turbo(args) => {
+                assert_eq!(args.subframes, Some(4));
+                assert_eq!(args.refine_fraction, Some(0.30));
+                assert_eq!(args.refine_samples, Some(32));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Reject non-finite refine-fraction.
+        assert!(
+            Cli::try_parse_from([
+                "albedo",
+                "turbo",
+                "--out",
+                "turbo.png",
+                "--refine-fraction",
+                "NaN",
+            ])
+            .is_err()
+        );
+
+        // Default values keep Wave 6 lookdev optional flags unset.
+        let look_def = Cli::try_parse_from(["albedo", "lookdev", "--out", "look.png"])
+            .expect("parse lookdev wave6 defaults");
+        match look_def.command {
+            Commands::Lookdev(args) => {
+                assert!(args.format.is_none());
+                assert!(args.jpeg_quality.is_none());
+                assert!(args.persistent_preview.is_none());
+                assert!(args.inprocess_upscale.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // All Wave 6 lookdev formats plus space-separated and equals-separated booleans.
+        for (raw, expected) in [
+            ("png", LookdevFormat::Png),
+            ("jpeg", LookdevFormat::Jpeg),
+            ("png_fast", LookdevFormat::PngFast),
+        ] {
+            let look = Cli::try_parse_from([
+                "albedo",
+                "lookdev",
+                "--out",
+                "look.img",
+                "--format",
+                raw,
+                "--jpeg-quality",
+                "0.92",
+                "--persistent-preview",
+                "false",
+                "--inprocess-upscale",
+                "true",
+            ])
+            .expect("parse lookdev wave6 flags");
+            match look.command {
+                Commands::Lookdev(args) => {
+                    assert_eq!(args.format, Some(expected));
+                    assert_eq!(expected.as_protocol_str(), raw);
+                    assert_eq!(args.jpeg_quality, Some(0.92));
+                    assert_eq!(args.persistent_preview, Some(false));
+                    assert_eq!(args.inprocess_upscale, Some(true));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let look_eq = Cli::try_parse_from([
+            "albedo",
+            "lookdev",
+            "--out",
+            "look.jpg",
+            "--format",
+            "jpeg",
+            "--persistent-preview=true",
+            "--inprocess-upscale=false",
+        ])
+        .expect("parse lookdev wave6 equals-style flags");
+        match look_eq.command {
+            Commands::Lookdev(args) => {
+                assert_eq!(args.format, Some(LookdevFormat::Jpeg));
+                assert_eq!(args.persistent_preview, Some(true));
+                assert_eq!(args.inprocess_upscale, Some(false));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Reject invalid lookdev format and non-finite jpeg-quality.
+        assert!(
+            Cli::try_parse_from(["albedo", "lookdev", "--out", "look.png", "--format", "webp"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "albedo",
+                "lookdev",
+                "--out",
+                "look.jpg",
+                "--jpeg-quality",
+                "inf",
+            ])
+            .is_err()
+        );
     }
 }

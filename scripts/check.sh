@@ -37,16 +37,16 @@ fi
 if [[ -n "$BLENDER_SRC" && -d "$BLENDER_SRC/.git" ]]; then
   PATCHES=(patches/blender-5.2/*.patch)
   if [[ -e "${PATCHES[0]}" ]]; then
-    if [[ "${#PATCHES[@]}" -ne 28 ]]; then
-      echo "ERROR: expected 28 patches, found ${#PATCHES[@]}" >&2
+    if [[ "${#PATCHES[@]}" -ne 32 ]]; then
+      echo "ERROR: expected 32 patches, found ${#PATCHES[@]}" >&2
       exit 1
     fi
-    # Patches 0001-0023 apply independently on upstream 7ff2de0b; 0024-0028 layer on top of 0001-0023.
+    # Patches 0001-0023 apply independently on upstream 7ff2de0b; 0024-0032 layer on top of 0001-0023.
     for p in "${PATCHES[@]:0:23}"; do
       git -C "$BLENDER_SRC" apply --check "$ROOT/$p"
       echo "  OK: $p"
     done
-    # Verify full 28-patch sequential stack without mutating $BLENDER_SRC via a temporary git index.
+    # Verify full 32-patch sequential stack without mutating $BLENDER_SRC via a temporary git index.
     TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
     trap 'rm -f "$TMP_IDX"' EXIT
     cp "$BLENDER_SRC/.git/index" "$TMP_IDX"
@@ -55,7 +55,7 @@ if [[ -n "$BLENDER_SRC" && -d "$BLENDER_SRC/.git" ]]; then
     done
     rm -f "$TMP_IDX"
     trap - EXIT
-    echo "  OK: full 28-patch series applies cleanly in sequence"
+    echo "  OK: full 32-patch series applies cleanly in sequence"
   fi
 else
   echo "  SKIP: set BLENDER_SRC=/path/to/blender-5.2-git to dry-run patch series"

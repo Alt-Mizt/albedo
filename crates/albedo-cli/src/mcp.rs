@@ -546,7 +546,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "reset_history": { "type": "boolean", "description": "Reset persistent MetalFX temporal denoiser history before rendering this frame." },
                     "upscale_factor": { "type": ["number", "null"], "minimum": 1.0, "maximum": 4.0, "description": "Native Cycles MetalFX upscale factor (alternative to scale; e.g. 2.0 corresponds to scale 0.5)." },
                     "inprocess_metalfx": { "type": "boolean", "description": "Use in-process Cycles MetalFX denoiser/upscaler directly on GPU buffers instead of external helper subprocess." },
-                    "shm_direct": { "type": "boolean", "description": "Transfer Cycles Combined output directly via ALBEDO01 shared memory without EXR round-trips." }
+                    "shm_direct": { "type": "boolean", "description": "Transfer Cycles Combined output directly via ALBEDO01 shared memory without EXR round-trips." },
+                    "subframes": { "type": ["integer", "null"], "minimum": 1, "maximum": 8, "description": "Number of in-session Halton temporal microframes (1..8, e.g. 4) accumulated before final output." },
+                    "refine_fraction": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0, "description": "Fraction of output area selectively refined at native resolution via detail tiles (e.g. 0.30)." },
+                    "refine_samples": { "type": ["integer", "null"], "minimum": 1, "description": "Cycles path tracing samples per selectively refined native-resolution tile (e.g. 32)." }
                 }
             }
         }),
@@ -590,7 +593,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "output_dir": { "type": ["string", "null"], "description": "Destination directory for multi-angle lookdev turntable renders." },
                     "shm_out": { "type": "boolean", "default": false, "description": "Write ALBEDO01 zero-copy binary shared-memory frames alongside output images." },
                     "raytracing": { "type": "boolean", "default": true, "description": "Enable EEVEE Next screen-space raytracing." },
-                    "hair_lod": { "type": "string", "enum": ["auto", "fast", "off"], "description": "EEVEE Next hair/curves LOD acceleration mode (auto, fast, or off)." }
+                    "hair_lod": { "type": "string", "enum": ["auto", "fast", "off"], "description": "EEVEE Next hair/curves LOD acceleration mode (auto, fast, or off)." },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "png_fast"], "default": "png", "description": "Output image encoding format (png, jpeg, or png_fast)." },
+                    "jpeg_quality": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0, "default": 0.92, "description": "JPEG encoding quality when format is jpeg (0.0..1.0, default 0.92)." },
+                    "persistent_preview": { "type": "boolean", "default": true, "description": "Reuse persistent EEVEE preview state across consecutive lookdev frames (default true)." },
+                    "inprocess_upscale": { "type": "boolean", "description": "Upscale scaled lookdev previews in-process via MetalFX." }
                 }
             }
         }),
@@ -861,7 +868,10 @@ mod tests {
                         "color_pipeline": "fast_agx",
                         "session_history": true,
                         "reset_history": false,
-                        "shm_out": true
+                        "shm_out": true,
+                        "subframes": 4,
+                        "refine_fraction": 0.30,
+                        "refine_samples": 32
                     }
                 }),
             ),
@@ -897,7 +907,11 @@ mod tests {
                         "output_dir": "/tmp/look",
                         "angles": [0.0, 120.0, 240.0],
                         "raytracing": false,
-                        "hair_lod": "fast"
+                        "hair_lod": "fast",
+                        "format": "jpeg",
+                        "jpeg_quality": 0.92,
+                        "persistent_preview": true,
+                        "inprocess_upscale": true
                     }
                 }),
             ),
@@ -1038,6 +1052,11 @@ mod tests {
                 assert!(props.contains_key("upscale_factor"));
                 assert!(props.contains_key("inprocess_metalfx"));
                 assert!(props.contains_key("shm_direct"));
+                let subframes = props.get("subframes").expect("turbo subframes property");
+                assert_eq!(subframes["minimum"], json!(1));
+                assert_eq!(subframes["maximum"], json!(8));
+                assert!(props.contains_key("refine_fraction"));
+                assert!(props.contains_key("refine_samples"));
             }
             if name == "albedo_render_sequence" {
                 let props = tool["inputSchema"]["properties"]
@@ -1068,6 +1087,18 @@ mod tests {
                 let hair_lod = props.get("hair_lod").expect("lookdev hair_lod property");
                 assert_eq!(hair_lod["type"], json!("string"));
                 assert_eq!(hair_lod["enum"], json!(["auto", "fast", "off"]));
+                let format = props.get("format").expect("lookdev format property");
+                assert_eq!(format["type"], json!("string"));
+                assert_eq!(format["enum"], json!(["png", "jpeg", "png_fast"]));
+                let jpeg_quality = props
+                    .get("jpeg_quality")
+                    .expect("lookdev jpeg_quality property");
+                assert_eq!(jpeg_quality["default"], json!(0.92));
+                let persistent_preview = props
+                    .get("persistent_preview")
+                    .expect("lookdev persistent_preview property");
+                assert_eq!(persistent_preview["default"], json!(true));
+                assert!(props.contains_key("inprocess_upscale"));
             }
         }
         for required_new in [
@@ -1115,6 +1146,9 @@ mod tests {
         assert_eq!(exec.calls[3].1["session_history"], json!(true));
         assert_eq!(exec.calls[3].1["reset_history"], json!(false));
         assert_eq!(exec.calls[3].1["shm_out"], json!(true));
+        assert_eq!(exec.calls[3].1["subframes"], json!(4));
+        assert_eq!(exec.calls[3].1["refine_fraction"], json!(0.30));
+        assert_eq!(exec.calls[3].1["refine_samples"], json!(32));
         assert_eq!(exec.calls[4].0, METHOD_RENDER_SEQUENCE);
         assert_eq!(exec.calls[4].1["output_dir"], json!("/tmp/seq"));
         assert_eq!(exec.calls[4].1["frames"], json!(8));
@@ -1122,6 +1156,10 @@ mod tests {
         assert_eq!(exec.calls[5].1["angles"], json!([0.0, 120.0, 240.0]));
         assert_eq!(exec.calls[5].1["raytracing"], json!(false));
         assert_eq!(exec.calls[5].1["hair_lod"], json!("fast"));
+        assert_eq!(exec.calls[5].1["format"], json!("jpeg"));
+        assert_eq!(exec.calls[5].1["jpeg_quality"], json!(0.92));
+        assert_eq!(exec.calls[5].1["persistent_preview"], json!(true));
+        assert_eq!(exec.calls[5].1["inprocess_upscale"], json!(true));
         assert_eq!(exec.calls[6].0, METHOD_SCENE_MEMORY_AUDIT);
         assert_eq!(exec.calls[6].1["session"], json!("s1"));
         assert_eq!(exec.calls[7].0, METHOD_SCENE_COMPRESS);

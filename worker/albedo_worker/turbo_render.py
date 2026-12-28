@@ -24,6 +24,7 @@ try:
 except Exception:
     _OIIO = None
 
+from . import selective_refine
 from .shm import DTYPE_F32, HEADER_FMT, HEADER_SIZE, SHM_MAGIC, get_shm_dir, read_shm_frame, write_shm_frame
 from .utils import (
     activate_scene,
@@ -1706,6 +1707,9 @@ def render_turbo(
     inprocess_metalfx: bool | None = None,
     upscale_factor: float | None = None,
     shm_direct: bool = False,
+    subframes: int | None = None,
+    refine_fraction: float | None = None,
+    refine_samples: int | None = None,
 ) -> dict[str, Any]:
     """Render `scene` with low-res Cycles MetalRT + 6 G-buffers + native Apple MetalFX."""
     shm_out = bool(shm_out or shm_direct)
@@ -1726,6 +1730,19 @@ def render_turbo(
 
     color_pipeline_req = _resolve_color_pipeline(color_pipeline)
     req_samples = max(1, int(samples))
+    eff_subframes: int | None = None
+    if subframes is not None:
+        eff_subframes = max(1, min(8, int(subframes)))
+    eff_refine_fraction: float | None = None
+    if refine_fraction is not None:
+        rf_val = float(refine_fraction)
+        if rf_val > 0.0:
+            eff_refine_fraction = max(0.05, min(0.60, rf_val))
+    eff_refine_samples: int = (
+        max(1, int(refine_samples))
+        if refine_samples is not None
+        else max(32, req_samples)
+    )
     if upscale_factor is not None:
         ext_upscale = max(1.0, min(_NATIVE_METALFX_MAX_UPSCALE, float(upscale_factor)))
         ext_scale = max(_MIN_EXTERNAL_SCALE, min(1.0, 1.0 / ext_upscale))
@@ -1845,6 +1862,7 @@ def render_turbo(
     shm_direct_used = False
     inprocess_completed = False
     inprocess_requested = bool(selected_backend == "inprocess_metalfx")
+    selective_refine_telemetry: dict[str, Any] | None = None
 
     try:
         metalrt = configure_cycles_metalrt(scene)
@@ -1866,6 +1884,7 @@ def render_turbo(
             scene.render.resolution_x = out_w
             scene.render.resolution_y = out_h
             scene.cycles.samples = req_samples
+            scene.update_tag()
             _enable_cycles_oidn(scene, metalrt)
             if hasattr(scene.cycles, "denoising_input_passes"):
                 try:
@@ -1886,13 +1905,18 @@ def render_turbo(
                 if mode_req == "spatial"
                 else ("denoised" if mode_req == "denoised" else "1")
             )
+            use_inproc_subframes = eff_subframes is not None and eff_subframes >= 2
             inproc_env: dict[str, str | None] = {
                 "CYCLES_ALBEDO_METALFX": mfx_env_mode,
                 "CYCLES_ALBEDO_METALFX_UPSCALE": f"{eff_upscale:.4g}",
-                "CYCLES_ALBEDO_METALFX_TEMPORAL": "1" if use_session_hist else "0",
+                "CYCLES_ALBEDO_METALFX_TEMPORAL": (
+                    "1" if (use_session_hist or use_inproc_subframes) else "0"
+                ),
                 "CYCLES_ALBEDO_METALFX_RESET": "1" if bool(reset_history) else None,
                 "CYCLES_ALBEDO_SHM_OUT": direct_inproc_shm,
             }
+            if eff_subframes is not None:
+                inproc_env["CYCLES_ALBEDO_METALFX_SUBFRAMES"] = str(eff_subframes)
 
             t_c0 = time.perf_counter()
             with _scoped_env(inproc_env):
@@ -1913,30 +1937,63 @@ def render_turbo(
                 )
                 inprocess_completed = True
 
-                if abs_out:
-                    t_e0 = time.perf_counter()
-                    file_fmt, depth, color_mode = _infer_image_format(abs_out)
-                    saved_ims = _snapshot_image_settings(scene)
+                if eff_refine_fraction is not None:
+                    _m, base_mmap = read_shm_frame(direct_inproc_shm)
                     try:
-                        _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
-                        saved_direct = _try_save_render_result(scene, abs_out)
+                        base_rgba = np.array(base_mmap, dtype=np.float32, copy=True)
                     finally:
-                        _restore_image_settings(scene, saved_ims)
-                    if not saved_direct:
-                        _m, out_arr = read_shm_frame(direct_inproc_shm)
-                        try:
-                            _save_linear_rgba_via_blender(scene, out_arr, abs_out)
-                        finally:
-                            _close_mmap_view(out_arr)
-                            del out_arr
-                    encode_ms = (time.perf_counter() - t_e0) * 1000.0
-                    effective_color_pipeline = "blender_exact"
-                else:
-                    effective_color_pipeline = color_pipeline_req
+                        _close_mmap_view(base_mmap)
+                        del base_mmap
 
-                if shm_out:
-                    out_shm_path = meta["shm_path"]
-                    shm_bytes = int(meta["shm_bytes"])
+                    refined_rgba, selective_refine_telemetry = (
+                        selective_refine.run_selective_native_refinement(
+                            scene=scene,
+                            base_rgba=base_rgba,
+                            output_w=out_w,
+                            output_h=out_h,
+                            refine_fraction=eff_refine_fraction,
+                            refine_samples=eff_refine_samples,
+                            denoiser="metalfx_1x",
+                        )
+                    )
+                    if abs_out:
+                        t_e0 = time.perf_counter()
+                        _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)
+                        encode_ms = (time.perf_counter() - t_e0) * 1000.0
+                        effective_color_pipeline = "blender_exact"
+                    else:
+                        effective_color_pipeline = color_pipeline_req
+
+                    if shm_out:
+                        ref_shm_info = write_shm_frame(refined_rgba, prefix="turbo_inproc_refined")
+                        out_shm_path = str(ref_shm_info["shm_path"])
+                        owned_shm_paths.append(out_shm_path)
+                        shm_bytes = int(ref_shm_info["shm_bytes"])
+                else:
+                    if abs_out:
+                        t_e0 = time.perf_counter()
+                        file_fmt, depth, color_mode = _infer_image_format(abs_out)
+                        saved_ims = _snapshot_image_settings(scene)
+                        try:
+                            _set_image_settings(scene, file_fmt, depth, color_mode, media_type="IMAGE")
+                            saved_direct = _try_save_render_result(scene, abs_out)
+                        finally:
+                            _restore_image_settings(scene, saved_ims)
+                        if not saved_direct:
+                            _m, out_arr = read_shm_frame(direct_inproc_shm)
+                            try:
+                                _save_linear_rgba_via_blender(scene, out_arr, abs_out)
+                            finally:
+                                _close_mmap_view(out_arr)
+                                del out_arr
+                        encode_ms = (time.perf_counter() - t_e0) * 1000.0
+                        effective_color_pipeline = "blender_exact"
+                    else:
+                        effective_color_pipeline = color_pipeline_req
+
+                    if shm_out:
+                        out_shm_path = meta["shm_path"]
+                        shm_bytes = int(meta["shm_bytes"])
             else:
                 # Patched 0016/0019 did not publish SHM (e.g. stock Blender); unlink partial file,
                 # restore denoising overrides, and fall back cleanly to external albedo-metalfx.
@@ -2059,13 +2116,48 @@ def render_turbo(
                     in_shm_path=in_shm_path,
                     out_w=out_w,
                     out_h=out_h,
-                    abs_out=abs_out,
-                    shm_out=shm_out,
-                    color_pipeline_req=color_pipeline_req,
+                    abs_out="" if eff_refine_fraction is not None else abs_out,
+                    shm_out=True if eff_refine_fraction is not None else shm_out,
+                    color_pipeline_req=(
+                        "blender_exact" if eff_refine_fraction is not None else color_pipeline_req
+                    ),
                 )
             )
             if out_shm_path is not None:
                 owned_shm_paths.append(out_shm_path)
+
+            if eff_refine_fraction is not None and out_shm_path is not None:
+                _m, base_mmap = read_shm_frame(out_shm_path)
+                try:
+                    base_rgba = np.array(base_mmap, dtype=np.float32, copy=True)
+                finally:
+                    _close_mmap_view(base_mmap)
+                    del base_mmap
+
+                refined_rgba, selective_refine_telemetry = (
+                    selective_refine.run_selective_native_refinement(
+                        scene=scene,
+                        base_rgba=base_rgba,
+                        output_w=out_w,
+                        output_h=out_h,
+                        refine_fraction=eff_refine_fraction,
+                        refine_samples=eff_refine_samples,
+                        denoiser="metalfx_1x" if metalrt else "oidn",
+                    )
+                )
+                if abs_out:
+                    t_e0 = time.perf_counter()
+                    _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)
+                    encode_ms += (time.perf_counter() - t_e0) * 1000.0
+                    effective_color_pipeline = "blender_exact"
+                if shm_out:
+                    ref_shm_info = write_shm_frame(refined_rgba, prefix="turbo_sp_refined")
+                    out_shm_path = str(ref_shm_info["shm_path"])
+                    owned_shm_paths.append(out_shm_path)
+                    shm_bytes = int(ref_shm_info["shm_bytes"])
+                else:
+                    out_shm_path = None
+                    shm_bytes = 0
 
         else:
             # Mode: metalfx_denoised (Apple MTLFXTemporalDenoisedScaler + 6 Cycles G-buffers)
@@ -2212,14 +2304,49 @@ def render_turbo(
                     mfx_info=mfx_info,
                     manifest_path=manifest_path,
                     manifest_payload=manifest_payload,
-                    abs_out=abs_out,
-                    shm_out=shm_out,
-                    color_pipeline_req=color_pipeline_req,
+                    abs_out="" if eff_refine_fraction is not None else abs_out,
+                    shm_out=True if eff_refine_fraction is not None else shm_out,
+                    color_pipeline_req=(
+                        "blender_exact" if eff_refine_fraction is not None else color_pipeline_req
+                    ),
                     session_id=native_session_id,
                 )
             )
             if out_shm_path is not None:
                 owned_shm_paths.append(out_shm_path)
+
+            if eff_refine_fraction is not None and out_shm_path is not None:
+                _m, base_mmap = read_shm_frame(out_shm_path)
+                try:
+                    base_rgba = np.array(base_mmap, dtype=np.float32, copy=True)
+                finally:
+                    _close_mmap_view(base_mmap)
+                    del base_mmap
+
+                refined_rgba, selective_refine_telemetry = (
+                    selective_refine.run_selective_native_refinement(
+                        scene=scene,
+                        base_rgba=base_rgba,
+                        output_w=out_w,
+                        output_h=out_h,
+                        refine_fraction=eff_refine_fraction,
+                        refine_samples=eff_refine_samples,
+                        denoiser="metalfx_1x" if metalrt else "oidn",
+                    )
+                )
+                if abs_out:
+                    t_e0 = time.perf_counter()
+                    _save_linear_rgba_via_blender(scene, refined_rgba, abs_out)
+                    encode_ms += (time.perf_counter() - t_e0) * 1000.0
+                    effective_color_pipeline = "blender_exact"
+                if shm_out:
+                    ref_shm_info = write_shm_frame(refined_rgba, prefix="turbo_dn_refined")
+                    out_shm_path = str(ref_shm_info["shm_path"])
+                    owned_shm_paths.append(out_shm_path)
+                    shm_bytes = int(ref_shm_info["shm_bytes"])
+                else:
+                    out_shm_path = None
+                    shm_bytes = 0
 
             if use_session_hist:
                 # Prune stale resolution entries for this session_id and save latest view_proj.
@@ -2254,6 +2381,10 @@ def render_turbo(
             "effective_ray_reduction": round(pixel_reduction, 4),
             "metalrt": is_metalrt_active(),
         }
+        if eff_subframes is not None:
+            result["subframes"] = int(eff_subframes)
+        if selective_refine_telemetry is not None:
+            result["selective_refine"] = selective_refine_telemetry
         if shm_out and out_shm_path is not None:
             result["shm_path"] = out_shm_path
             result["shm_bytes"] = shm_bytes

@@ -1,0 +1,1127 @@
+From 3866ec70917ea0cfb859a7bdc3da856da9ea5a38 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:14:51 +0200
+Subject: [PATCH 30/32] cycles/metal: specialize scene-bounded PSO capacities,
+ tighten Chiang hair, and add speculative opaque primary MetalRT
+
+Specialize MAX_CLOSURE ({4,8,16,32,64}) and SVM_STACK_SIZE ({32,64,128,255})
+per scene inside PSO_SPECIALIZED_SHADE only, fix upstream Chiang hair albedo
+azimuthal roughness inversion while guarding denormal/zero total energy against
+NaN and tightening hot-path math, disable curve end caps for hair ribbons, and
+add a validated hardware-opaque primary ray traversal fast-path in MetalRT.
+---
+ intern/cycles/device/metal/bvh.mm             |   9 +-
+ intern/cycles/device/metal/device_impl.h      |   6 +
+ intern/cycles/device/metal/device_impl.mm     |  79 ++++
+ .../closure/bsdf_principled_hair_chiang.h     | 427 +++++++++++++-----
+ intern/cycles/kernel/device/metal/bvh.h       | 107 ++++-
+ .../cycles/kernel/device/metal/kernel.metal   |   4 +
+ intern/cycles/kernel/svm/types.h              |  14 +-
+ intern/cycles/kernel/types.h                  |  10 +-
+ intern/cycles/scene/svm.cpp                   |  21 +-
+ intern/cycles/scene/svm.h                     |  10 +-
+ 10 files changed, 552 insertions(+), 135 deletions(-)
+
+diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
+index b4b34f8a..a38eec2d 100644
+--- a/intern/cycles/device/metal/bvh.mm
++++ b/intern/cycles/device/metal/bvh.mm
+@@ -414,8 +414,12 @@ static bool support_refit_blas()
+     const MTLCurveType curve_type = hair->curve_shape == CURVE_RIBBON ? MTLCurveTypeFlat :
+                                                                        MTLCurveTypeRound;
+     const MTLCurveBasis basis = linear ? MTLCurveBasisLinear : MTLCurveBasisCatmullRom;
+-    /* Keep the original intersection policy for both flat and round Catmull-Rom curves. */
+-    const MTLCurveEndCaps end_caps = linear ? MTLCurveEndCapsSphere : MTLCurveEndCapsDisk;
++    /* Flat ribbons reject end-cap hits (u == 0 || u == 1) in software anyway, so disable
++     * synthetic hardware disk end-caps for CURVE_RIBBON while preserving MTLCurveEndCapsDisk
++     * for CURVE_THICK and MTLCurveEndCapsSphere for CURVE_THICK_LINEAR. */
++    const MTLCurveEndCaps end_caps = linear ? MTLCurveEndCapsSphere :
++                                     (hair->curve_shape == CURVE_RIBBON) ? MTLCurveEndCapsNone :
++                                                                           MTLCurveEndCapsDisk;
+ 
+     /* Catmull-Rom duplicates both endpoints per strand and step. Indices are shared. */
+     const size_t numCurves = hair->num_curves();
+@@ -1193,6 +1197,7 @@ static MTLComponentTransform component_transform_make_unit()
+         desc.accelerationStructureIndex = accel_struct_index;
+         desc.userID = primitive_offset;
+         desc.mask = mask;
++        desc.options = MTLAccelerationStructureInstanceOptionOpaque;
+         desc.motionStartTime = 0.0f;
+         desc.motionEndTime = 1.0f;
+         desc.motionTransformsStartIndex = motion_transform_index;
+diff --git a/intern/cycles/device/metal/device_impl.h b/intern/cycles/device/metal/device_impl.h
+index 7372f79e..0faaa124 100644
+--- a/intern/cycles/device/metal/device_impl.h
++++ b/intern/cycles/device/metal/device_impl.h
+@@ -13,6 +13,7 @@
+ #  include "device/metal/kernel.h"
+ #  include "device/metal/queue.h"
+ #  include "device/metal/util.h"
++#  include "kernel/svm/types.h"
+ 
+ #  include <Metal/Metal.h>
+ #  include <memory>
+@@ -103,6 +104,11 @@ class MetalDevice : public Device {
+ 
+   MetalPipelineType kernel_specialization_level = PSO_GENERIC;
+ 
++  /* Scene-bounded capacities specialized into PSO_SPECIALIZED_SHADE only
++   * (protected by existing_devices_mutex). */
++  int specialized_max_closure = MAX_CLOSURE;
++  int specialized_svm_stack_size = SVM_STACK_SIZE;
++
+   int device_id = 0;
+ 
+   static thread_mutex existing_devices_mutex;
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 3be13084..dd9379bf 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -26,6 +26,7 @@
+ #  endif
+ 
+ #  include "scene/scene.h"
++#  include "scene/svm.h"
+ 
+ #  include "session/display_driver.h"
+ 
+@@ -41,6 +42,30 @@
+ 
+ class MetalDevice;
+ 
++static int bucket_max_closure(const int required)
++{
++  /* Must be >= CAUSTICS_MAX_CLOSURE (4) and <= MAX_CLOSURE (64). */
++  static constexpr int kBuckets[] = {4, 8, 16, 32, 64};
++  for (const int bucket : kBuckets) {
++    if (required <= bucket) {
++      return bucket;
++    }
++  }
++  return MAX_CLOSURE;
++}
++
++static int bucket_svm_stack_size(const int required)
++{
++  /* Must be <= SVM_STACK_SIZE (255). SVM_STACK_INVALID always stays 255. */
++  static constexpr int kBuckets[] = {32, 64, 128, 255};
++  for (const int bucket : kBuckets) {
++    if (required <= bucket) {
++      return bucket;
++    }
++  }
++  return SVM_STACK_SIZE;
++}
++
+ thread_mutex MetalDevice::existing_devices_mutex;
+ std::map<int, MetalDevice *> MetalDevice::active_device_ids;
+ 
+@@ -415,6 +440,15 @@
+   global_defines += "#define __KERNEL_METAL_TARGET_CPU_ARM64__\n";
+ #  endif
+ 
++  if (pso_type == PSO_SPECIALIZED_SHADE) {
++    const int clamped_max_closure = max(CAUSTICS_MAX_CLOSURE,
++                                        min(specialized_max_closure, MAX_CLOSURE));
++    const int clamped_svm_stack_size = max(32, min(specialized_svm_stack_size, SVM_STACK_SIZE));
++    global_defines += "#define __ALBEDO_MAX_CLOSURE__ " + to_string(clamped_max_closure) + "\n";
++    global_defines += "#define __ALBEDO_SVM_STACK_SIZE__ " + to_string(clamped_svm_stack_size) +
++                      "\n";
++  }
++
+   /* Replace specific KernelData "dot" dereferences with a Metal function_constant identifier of
+    * the same character length. Build a string of all active constant values which is then hashed
+    * in order to identify the PSO.
+@@ -1174,6 +1208,47 @@
+     specialization_level = (MetalPipelineType)min(specialization_level, PSO_SPECIALIZED_INTERSECT);
+   }
+ 
++  /* Compute scene-bounded closure & SVM stack capacities for PSO_SPECIALIZED_SHADE.
++   * Scene::update_kernel_features() populates scene->dscene.data.max_closures from
++   * Scene::get_max_closure_count() (or MAX_CLOSURE for viewport / OSL). Add +2 margin
++   * for bump/misc closures and never go below kernel_data.max_closures so
++   * closure_alloc_extra() never indexes past ShaderData::closure[MAX_CLOSURE]. */
++  int new_max_closure = MAX_CLOSURE;
++  int new_svm_stack_size = SVM_STACK_SIZE;
++  if (scene) {
++    const int data_closures = int(scene->dscene.data.max_closures);
++    new_max_closure = bucket_max_closure(data_closures + 2);
++
++    if (scene->shader_manager && !scene->shader_manager->use_osl()) {
++      if (const auto *svm_manager = dynamic_cast<const SVMShaderManager *>(
++              scene->shader_manager.get()))
++      {
++        const int peak_stack = svm_manager->get_max_svm_stack_use();
++        if (peak_stack >= 0 && peak_stack < SVM_STACK_SIZE) {
++          new_svm_stack_size = bucket_svm_stack_size(peak_stack + 4);
++        }
++      }
++    }
++  }
++
++  {
++    thread_scoped_lock lock(existing_devices_mutex);
++    new_max_closure = max(new_max_closure,
++                          bucket_max_closure(int(launch_params->data.max_closures)));
++    if (specialized_max_closure != new_max_closure ||
++        specialized_svm_stack_size != new_svm_stack_size)
++    {
++      specialized_max_closure = new_max_closure;
++      specialized_svm_stack_size = new_svm_stack_size;
++      metal_printf("Scene-bounded PSO_SPECIALIZED_SHADE: MAX_CLOSURE=%d, SVM_STACK_SIZE=%d",
++                   specialized_max_closure,
++                   specialized_svm_stack_size);
++      if (kernel_specialization_level >= PSO_SPECIALIZED_SHADE) {
++        refresh_source_and_kernels_md5(PSO_SPECIALIZED_SHADE);
++      }
++    }
++  }
++
+   /* For responsive rendering, specialize the kernels in the background, and only if there isn't an
+    * existing "optimize_for_scene" request in flight. */
+   int this_device_id = this->device_id;
+@@ -1240,6 +1315,10 @@
+       thread_scoped_lock lock(existing_devices_mutex);
+       memcpy((uint8_t *)&launch_params->data, host, sizeof(KernelData));
+ 
++      if (int(launch_params->data.max_closures) > specialized_max_closure) {
++        specialized_max_closure = bucket_max_closure(int(launch_params->data.max_closures));
++      }
++
+ #  ifdef WITH_ALBEDO_PRB
+       const string generic_defines_md5 = preprocess_source(PSO_GENERIC, kernel_features);
+       if (!global_defines_md5[PSO_GENERIC].empty() &&
+diff --git a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+index 06c8310a..586d9b5f 100644
+--- a/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
++++ b/intern/cycles/kernel/closure/bsdf_principled_hair_chiang.h
+@@ -95,6 +95,21 @@ ccl_device_inline float bessel_I0_poly_hi(const float t)
+                                   t * (0.02635537f + t * (-0.01647633f + t * 0.00392377f)))))));
+ }
+ 
++/* Portable scalar sincos using native fast::sincos on Metal. */
++ccl_device_inline void chiang_sincos(const float x,
++                                     ccl_private float *sine,
++                                     ccl_private float *cosine)
++{
++#if defined(__KERNEL_METAL__)
++  float c;
++  *sine = trigmode::sincos(x, c);
++  *cosine = c;
++#else
++  *sine = sinf(x);
++  *cosine = cosf(x);
++#endif
++}
++
+ /* Numerical approximation to the Bessel function of the first kind. */
+ ccl_device_inline float bessel_I0(float x)
+ {
+@@ -103,7 +118,7 @@ ccl_device_inline float bessel_I0(float x)
+     return bessel_I0_poly_lo(ax);
+   }
+   const float t = 3.75f / ax;
+-  return (expf(ax) / sqrtf(ax)) * bessel_I0_poly_hi(t);
++  return (expf(ax) * inversesqrtf(ax)) * bessel_I0_poly_hi(t);
+ }
+ 
+ /* Logarithm of the Bessel function of the first kind. */
+@@ -122,14 +137,25 @@ ccl_device_inline float log_bessel_I0(const float x)
+   return ax - 0.5f * logf(ax) + logf(bessel_I0_poly_hi(t));
+ }
+ 
++/* Logistic CDF at -pi using precomputed inv_s = 1 / s. */
++ccl_device_inline float logistic_cdf_minuspi_inv_s(const float inv_s)
++{
++  const float arg = M_PI_F * inv_s;
++  /* expf() overflows if arg >= 89.0. */
++  if (arg > 88.0f) {
++    return 0.0f;
++  }
++  return 1.0f / (1.0f + expf(arg));
++}
++
+ /* Logistic distribution limited to the interval [-pi, pi], using precomputed
+- * inv_s = 1 / s and inv_scaling_fac = safe_divide(1, 1 - 2 * logistic_cdf(-pi, s)). */
++ * inv_s = 1 / s and az_norm = safe_divide(inv_s, 1 - 2 * logistic_cdf(-pi, s)). */
+ ccl_device_inline float trimmed_logistic_precomputed(const float x,
+                                                      const float inv_s,
+-                                                     const float inv_scaling_fac)
++                                                     const float az_norm)
+ {
+   const float v = expf(-fabsf(x) * inv_s);
+-  return (v * inv_s * inv_scaling_fac) / sqr(1.0f + v);
++  return (v * az_norm) / sqr(1.0f + v);
+ }
+ 
+ /* Logistic distribution limited to the interval [-pi, pi]. */
+@@ -179,28 +205,53 @@ ccl_device_inline float azimuthal_scattering(
+   return val;
+ }
+ 
+-/* Longitudinal scattering function Mp. */
+-ccl_device_inline float longitudinal_scattering(float sin_theta_i,
+-                                                const float cos_theta_i,
+-                                                const float sin_theta_o,
+-                                                const float cos_theta_o,
+-                                                const float v)
++/* Precompute v-only normalization term for Mp so inv_v is reused and lobes 2 & 3 share norm.
++ * For v <= 0.1f, keep -inv_v separate from 0.6931f + logf(0.5f * inv_v) so (i0 - sin_arg - inv_v)
++ * cancels large O(1/v) terms before adding the O(1) log term (preserving full float32 precision). */
++ccl_device_inline float longitudinal_scattering_norm(const float v, const float inv_v)
++{
++  if (v <= 0.1f) {
++    return 0.6931f + logf(0.5f * inv_v);
++  }
++  return 1.0f / (sinhf(inv_v) * 2.0f * v);
++}
++
++/* Longitudinal scattering function Mp using precomputed inv_v = 1 / v and v-only norm. */
++ccl_device_inline float longitudinal_scattering_precomputed(const float sin_theta_i,
++                                                            const float cos_theta_i,
++                                                            const float sin_theta_o,
++                                                            const float cos_theta_o,
++                                                            const float v,
++                                                            const float inv_v,
++                                                            const float norm)
+ {
+-  const float inv_v = 1.0f / v;
+   const float cos_arg = cos_theta_i * cos_theta_o * inv_v;
+   const float sin_arg = sin_theta_i * sin_theta_o * inv_v;
+   if (v <= 0.1f) {
+     const float i0 = log_bessel_I0(cos_arg);
+-    const float val = expf(i0 - sin_arg - inv_v + 0.6931f + logf(0.5f * inv_v));
++    const float val = expf((i0 - sin_arg - inv_v) + norm);
+     kernel_assert(isfinite_safe(val));
+     return val;
+   }
+   const float i0 = bessel_I0(cos_arg);
+-  const float val = (expf(-sin_arg) * i0) / (sinhf(inv_v) * 2.0f * v);
++  const float val = (expf(-sin_arg) * i0) * norm;
+   kernel_assert(isfinite_safe(val));
+   return val;
+ }
+ 
++/* Longitudinal scattering function Mp. */
++ccl_device_inline float longitudinal_scattering(float sin_theta_i,
++                                                const float cos_theta_i,
++                                                const float sin_theta_o,
++                                                const float cos_theta_o,
++                                                const float v)
++{
++  const float inv_v = 1.0f / v;
++  const float norm = longitudinal_scattering_norm(v, inv_v);
++  return longitudinal_scattering_precomputed(
++      sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v, inv_v, norm);
++}
++
+ #ifdef __HAIR__
+ /* Set up the hair closure. */
+ ccl_device int bsdf_hair_chiang_setup(ccl_private ShaderData *sd, ccl_private ChiangHairBSDF *bsdf)
+@@ -220,16 +271,19 @@ ccl_device int bsdf_hair_chiang_setup(ccl_private ShaderData *sd, ccl_private Ch
+   /* Compute local frame, aligned to curve tangent and ray direction. */
+   const float3 X = safe_normalize(sd->dPdu);
+   const float3 Y = safe_normalize(cross(X, sd->wi));
+-  const float3 Z = safe_normalize(cross(X, Y));
+ 
+   /* h -1..0..1 means the rays goes from grazing the hair, to hitting it at
+    * the center, to grazing the other edge. This is the sine of the angle
+-   * between sd->Ng and Z, as seen from the tangent X. */
+-
+-  /* TODO: we convert this value to a cosine later and discard the sign, so
+-   * we could probably save some operations. */
+-  bsdf->h = ((sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) ? -sd->v :
+-                                                                       dot(cross(sd->Ng, X), Z);
++   * between sd->Ng and Z, as seen from the tangent X.
++   * X and Y are orthonormal (or zero), so cross(X, Y) is already unit-length (or zero)
++   * and is only needed for non-ribbon curves. */
++  if ((sd->type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON) {
++    bsdf->h = -sd->v;
++  }
++  else {
++    const float3 Z = cross(X, Y);
++    bsdf->h = dot(cross(sd->Ng, X), Z);
++  }
+ 
+   kernel_assert(fabsf(bsdf->h) < 1.0f + 1e-4f);
+   kernel_assert(isfinite_safe(Y));
+@@ -268,9 +322,10 @@ ccl_device_inline void hair_attenuation(KernelGlobals kg,
+   Ap[3] = col;
+   Ap_energy[3] = spectrum_to_gray(kg, col);
+ 
+-  /* Normalize sampling weights. */
++  /* Normalize sampling weights; guard denormal/zero total energy so 1/totweight never overflows
++   * to Inf and propagates NaN into lobe selection. */
+   const float totweight = Ap_energy[0] + Ap_energy[1] + Ap_energy[2] + Ap_energy[3];
+-  const float fac = safe_divide(1.0f, totweight);
++  const float fac = (totweight > 1e-30f && isfinite(totweight)) ? (1.0f / totweight) : 0.0f;
+ 
+   Ap_energy[0] *= fac;
+   Ap_energy[1] *= fac;
+@@ -284,12 +339,14 @@ ccl_device_inline void hair_alpha_angles(const float sin_theta_o,
+                                          const float alpha,
+                                          ccl_private float *angles)
+ {
+-  const float sin_1alpha = sinf(alpha);
+-  const float cos_1alpha = cos_from_sin(sin_1alpha);
++  float sin_1alpha, cos_1alpha;
++  chiang_sincos(alpha, &sin_1alpha, &cos_1alpha);
++  /* Match cos_from_sin(sin_1alpha) >= 0 even if |alpha| > pi/2. */
++  cos_1alpha = fabsf(cos_1alpha);
+   const float sin_2alpha = 2.0f * sin_1alpha * cos_1alpha;
+-  const float cos_2alpha = sqr(cos_1alpha) - sqr(sin_1alpha);
++  const float cos_2alpha = 1.0f - 2.0f * sqr(sin_1alpha);
+   const float sin_4alpha = 2.0f * sin_2alpha * cos_2alpha;
+-  const float cos_4alpha = sqr(cos_2alpha) - sqr(sin_2alpha);
++  const float cos_4alpha = 2.0f * sqr(cos_2alpha) - 1.0f;
+ 
+   angles[0] = sin_theta_o * cos_2alpha - cos_theta_o * sin_2alpha;
+   angles[1] = fabsf(cos_theta_o * cos_2alpha + sin_theta_o * sin_2alpha);
+@@ -299,6 +356,71 @@ ccl_device_inline void hair_alpha_angles(const float sin_theta_o,
+   angles[5] = fabsf(cos_theta_o * cos_4alpha - sin_theta_o * sin_4alpha);
+ }
+ 
++/* Fully unrolled evaluation of R, TT, TRT, and TRRT+ lobes with shared v-normalization
++ * and compile-time-constant array indices so all temporaries stay in registers. */
++ccl_device_inline Spectrum chiang_eval_lobes(const float sin_theta_i,
++                                             const float cos_theta_i,
++                                             const float sin_theta_o,
++                                             const float cos_theta_o,
++                                             const ccl_private float *angles,
++                                             const float phi,
++                                             const float gamma_o,
++                                             const float gamma_t,
++                                             const float inv_s,
++                                             const float az_norm,
++                                             const float v0,
++                                             const float v1,
++                                             const float v2,
++                                             const float inv_v0,
++                                             const float inv_v1,
++                                             const float inv_v2,
++                                             const ccl_private Spectrum *Ap,
++                                             const ccl_private float *Ap_energy,
++                                             ccl_private float *pdf)
++{
++  const float step_phi = 2.0f * gamma_t + M_PI_F;
++  const float phi0 = phi + 2.0f * gamma_o;
++  const float phi1 = phi0 - step_phi;
++  const float phi2 = phi1 - step_phi;
++
++  /* Primary specular (R). */
++  const float norm0 = longitudinal_scattering_norm(v0, inv_v0);
++  const float w0 = longitudinal_scattering_precomputed(
++                       sin_theta_i, cos_theta_i, angles[0], angles[1], v0, inv_v0, norm0) *
++                   trimmed_logistic_precomputed(wrap_angle(phi0), inv_s, az_norm);
++  Spectrum F = Ap[0] * w0;
++  float F_energy = Ap_energy[0] * w0;
++  kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
++
++  /* Transmission (TT). */
++  const float norm1 = longitudinal_scattering_norm(v1, inv_v1);
++  const float w1 = longitudinal_scattering_precomputed(
++                       sin_theta_i, cos_theta_i, angles[2], angles[3], v1, inv_v1, norm1) *
++                   trimmed_logistic_precomputed(wrap_angle(phi1), inv_s, az_norm);
++  F += Ap[1] * w1;
++  F_energy += Ap_energy[1] * w1;
++  kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
++
++  /* Secondary specular (TRT) and residual (TRRT+) share v2, inv_v2, and norm2. */
++  const float norm2 = longitudinal_scattering_norm(v2, inv_v2);
++  const float w2 = longitudinal_scattering_precomputed(
++                       sin_theta_i, cos_theta_i, angles[4], angles[5], v2, inv_v2, norm2) *
++                   trimmed_logistic_precomputed(wrap_angle(phi2), inv_s, az_norm);
++  F += Ap[2] * w2;
++  F_energy += Ap_energy[2] * w2;
++  kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
++
++  const float w3 = longitudinal_scattering_precomputed(
++                       sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v2, inv_v2, norm2) *
++                   M_1_2PI_F;
++  F += Ap[3] * w3;
++  F_energy += Ap_energy[3] * w3;
++  kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
++
++  *pdf = F_energy;
++  return F;
++}
++
+ /* Evaluation function for our shader. */
+ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+                                           const ccl_private ShaderData *sd,
+@@ -313,7 +435,7 @@ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+ 
+   const float3 X = safe_normalize(sd->dPdu);
+   kernel_assert(fabsf(dot(X, Y)) < 1e-3f);
+-  const float3 Z = safe_normalize(cross(X, Y));
++  const float3 Z = cross(X, Y);
+ 
+   /* local_I is the illumination direction. */
+   const float3 local_O = to_local(sd->wi, X, Y, Z);
+@@ -321,7 +443,6 @@ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+ 
+   const float sin_theta_o = local_O.x;
+   const float cos_theta_o = cos_from_sin(sin_theta_o);
+-  const float phi_o = atan2f(local_O.z, local_O.y);
+ 
+   const float sin_theta_t = sin_theta_o / bsdf->eta;
+   const float cos_theta_t = cos_from_sin(sin_theta_t);
+@@ -330,7 +451,8 @@ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+   const float cos_gamma_o = cos_from_sin(sin_gamma_o);
+   const float gamma_o = safe_asinf(sin_gamma_o);
+ 
+-  const float sin_gamma_t = sin_gamma_o * cos_theta_o / sqrtf(sqr(bsdf->eta) - sqr(sin_theta_o));
++  const float sin_gamma_t = sin_gamma_o * cos_theta_o *
++                            inversesqrtf(sqr(bsdf->eta) - sqr(sin_theta_o));
+   const float cos_gamma_t = cos_from_sin(sin_gamma_t);
+   const float gamma_t = safe_asinf(sin_gamma_t);
+ 
+@@ -340,46 +462,53 @@ ccl_device Spectrum bsdf_hair_chiang_eval(KernelGlobals kg,
+   hair_attenuation(
+       kg, fresnel_dielectric_cos(cos_theta_o * cos_gamma_o, bsdf->eta), T, Ap, Ap_energy);
+ 
++  const float normalized_sum = Ap_energy[0] + Ap_energy[1] + Ap_energy[2] + Ap_energy[3];
++  if (!(normalized_sum > 0.0f) || !isfinite(normalized_sum)) {
++    *pdf = 0.0f;
++    return zero_spectrum();
++  }
++
+   const float sin_theta_i = local_I.x;
+   const float cos_theta_i = cos_from_sin(sin_theta_i);
+-  const float phi_i = atan2f(local_I.z, local_I.y);
+ 
+-  const float phi = phi_i - phi_o;
++  /* Single atan2 for phi = wrap_angle(phi_i - phi_o). */
++  const float phi = atan2f(local_O.y * local_I.z - local_O.z * local_I.y,
++                           local_O.y * local_I.y + local_O.z * local_I.z);
+ 
+   float angles[6];
+   hair_alpha_angles(sin_theta_o, cos_theta_o, bsdf->alpha, angles);
+ 
+   const float inv_s = 1.0f / bsdf->s;
+-  const float inv_scaling_fac = safe_divide(1.0f, 1.0f - 2.0f * logistic_cdf(-M_PI_F, bsdf->s));
+-  const float v_lobes[3] = {bsdf->m0_roughness, 0.25f * bsdf->v, 4.0f * bsdf->v};
+-
+-  Spectrum F = zero_spectrum();
+-  float F_energy = 0.0f;
+-
+-  /* Primary specular (R), Transmission (TT) and Secondary Specular (TRT). */
+-  for (int i = 0; i < 3; i++) {
+-    const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, angles[2 * i], angles[2 * i + 1], v_lobes[i]);
+-    const float Np = azimuthal_scattering_precomputed(
+-        phi, i, inv_s, inv_scaling_fac, gamma_o, gamma_t);
+-    const float w = Mp * Np;
+-    F += Ap[i] * w;
+-    F_energy += Ap_energy[i] * w;
+-    kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+-  }
+-
+-  /* Residual component (TRRT+). */
+-  {
+-    const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v_lobes[2]);
+-    const float w = Mp * M_1_2PI_F;
+-    F += Ap[3] * w;
+-    F_energy += Ap_energy[3] * w;
+-    kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+-  }
+-
+-  *pdf = F_energy;
+-  return F;
++  const float cdf_minuspi = logistic_cdf_minuspi_inv_s(inv_s);
++  const float az_norm = safe_divide(inv_s, 1.0f - 2.0f * cdf_minuspi);
++
++  const float v0 = bsdf->m0_roughness;
++  const float v1 = 0.25f * bsdf->v;
++  const float v2 = 4.0f * bsdf->v;
++  const float inv_v = 1.0f / bsdf->v;
++  const float inv_v0 = 1.0f / v0;
++  const float inv_v1 = 4.0f * inv_v;
++  const float inv_v2 = 0.25f * inv_v;
++
++  return chiang_eval_lobes(sin_theta_i,
++                           cos_theta_i,
++                           sin_theta_o,
++                           cos_theta_o,
++                           angles,
++                           phi,
++                           gamma_o,
++                           gamma_t,
++                           inv_s,
++                           az_norm,
++                           v0,
++                           v1,
++                           v2,
++                           inv_v0,
++                           inv_v1,
++                           inv_v2,
++                           Ap,
++                           Ap_energy,
++                           pdf);
+ }
+ 
+ /* Sampling function for the hair shader. */
+@@ -400,14 +529,19 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
+ 
+   const float3 X = safe_normalize(sd->dPdu);
+   kernel_assert(fabsf(dot(X, Y)) < 1e-3f);
+-  const float3 Z = safe_normalize(cross(X, Y));
++  const float3 Z = cross(X, Y);
+ 
+   /* `wo` in PBRT. */
+   const float3 local_O = to_local(sd->wi, X, Y, Z);
+ 
+   const float sin_theta_o = local_O.x;
+   const float cos_theta_o = cos_from_sin(sin_theta_o);
+-  const float phi_o = atan2f(local_O.z, local_O.y);
++
++  /* Compute (cos(phi_o), sin(phi_o)) directly from local_O.(y, z) to avoid atan2f. */
++  const float r_yz_sq = sqr(local_O.y) + sqr(local_O.z);
++  const float inv_r_yz = inversesqrtf(r_yz_sq);
++  const float cos_phi_o = (r_yz_sq > 0.0f) ? (local_O.y * inv_r_yz) : 1.0f;
++  const float sin_phi_o = local_O.z * inv_r_yz;
+ 
+   const float sin_theta_t = sin_theta_o / bsdf->eta;
+   const float cos_theta_t = cos_from_sin(sin_theta_t);
+@@ -416,7 +550,8 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
+   const float cos_gamma_o = cos_from_sin(sin_gamma_o);
+   const float gamma_o = safe_asinf(sin_gamma_o);
+ 
+-  const float sin_gamma_t = sin_gamma_o * cos_theta_o / sqrtf(sqr(bsdf->eta) - sqr(sin_theta_o));
++  const float sin_gamma_t = sin_gamma_o * cos_theta_o *
++                            inversesqrtf(sqr(bsdf->eta) - sqr(sin_theta_o));
+   const float cos_gamma_t = cos_from_sin(sin_gamma_t);
+   const float gamma_t = safe_asinf(sin_gamma_t);
+ 
+@@ -426,36 +561,74 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
+   hair_attenuation(
+       kg, fresnel_dielectric_cos(cos_theta_o * cos_gamma_o, bsdf->eta), T, Ap, Ap_energy);
+ 
+-  int p = 0;
+-  for (; p < 3; p++) {
+-    if (rand.z < Ap_energy[p]) {
+-      break;
+-    }
+-    rand.z -= Ap_energy[p];
++  const float normalized_sum = Ap_energy[0] + Ap_energy[1] + Ap_energy[2] + Ap_energy[3];
++  if (!(normalized_sum > 0.0f) || !isfinite(normalized_sum)) {
++    *pdf = 0.0f;
++    return LABEL_NONE;
+   }
+-  rand.z /= Ap_energy[p];
+ 
+-  const float v = (p == 0) ? bsdf->m0_roughness :
+-                  (p == 1) ? 0.25f * bsdf->v :
+-                             4.0f * bsdf->v;
++  const float v0 = bsdf->m0_roughness;
++  const float v1 = 0.25f * bsdf->v;
++  const float v2 = 4.0f * bsdf->v;
++  const float inv_v = 1.0f / bsdf->v;
++  const float inv_v0 = 1.0f / v0;
++  const float inv_v1 = 4.0f * inv_v;
++  const float inv_v2 = 0.25f * inv_v;
+ 
+   float angles[6];
+   hair_alpha_angles(sin_theta_o, cos_theta_o, bsdf->alpha, angles);
+-  float sin_theta_o_tilted = sin_theta_o;
+-  float cos_theta_o_tilted = cos_theta_o;
+-  if (p < 3) {
+-    sin_theta_o_tilted = angles[2 * p];
+-    cos_theta_o_tilted = angles[2 * p + 1];
++
++  int p;
++  float v_p;
++  float inv_v_p;
++  float sin_theta_o_tilted;
++  float cos_theta_o_tilted;
++  if (rand.z < Ap_energy[0]) {
++    p = 0;
++    rand.z /= Ap_energy[0];
++    v_p = v0;
++    inv_v_p = inv_v0;
++    sin_theta_o_tilted = angles[0];
++    cos_theta_o_tilted = angles[1];
++  }
++  else if ((rand.z -= Ap_energy[0]) < Ap_energy[1]) {
++    p = 1;
++    rand.z /= Ap_energy[1];
++    v_p = v1;
++    inv_v_p = inv_v1;
++    sin_theta_o_tilted = angles[2];
++    cos_theta_o_tilted = angles[3];
++  }
++  else if ((rand.z -= Ap_energy[1]) < Ap_energy[2]) {
++    p = 2;
++    rand.z /= Ap_energy[2];
++    v_p = v2;
++    inv_v_p = inv_v2;
++    sin_theta_o_tilted = angles[4];
++    cos_theta_o_tilted = angles[5];
++  }
++  else {
++    p = 3;
++    if (!(Ap_energy[3] > 0.0f)) {
++      *pdf = 0.0f;
++      return LABEL_NONE;
++    }
++    rand.z = clamp((rand.z - Ap_energy[2]) / Ap_energy[3], 0.0f, 1.0f);
++    v_p = v2;
++    inv_v_p = inv_v2;
++    sin_theta_o_tilted = sin_theta_o;
++    cos_theta_o_tilted = cos_theta_o;
+   }
++
+   rand.z = max(rand.z, 1e-5f);
+-  const float fac = 1.0f + v * logf(rand.z + (1.0f - rand.z) * expf(-2.0f / v));
++  const float fac = 1.0f + v_p * logf(rand.z + (1.0f - rand.z) * expf(-2.0f * inv_v_p));
+   const float sin_theta_i = -fac * sin_theta_o_tilted +
+                             sin_from_cos(fac) * cosf(M_2PI_F * rand.y) * cos_theta_o_tilted;
+   const float cos_theta_i = cos_from_sin(sin_theta_i);
+ 
+-  const float cdf_minuspi = logistic_cdf(-M_PI_F, bsdf->s);
+   const float inv_s = 1.0f / bsdf->s;
+-  const float inv_scaling_fac = safe_divide(1.0f, 1.0f - 2.0f * cdf_minuspi);
++  const float cdf_minuspi = logistic_cdf_minuspi_inv_s(inv_s);
++  const float az_norm = safe_divide(inv_s, 1.0f - 2.0f * cdf_minuspi);
+ 
+   float phi;
+   if (p < 3) {
+@@ -465,38 +638,33 @@ ccl_device int bsdf_hair_chiang_sample(KernelGlobals kg,
+   else {
+     phi = M_2PI_F * rand.x;
+   }
+-  const float phi_i = phi_o + phi;
+-
+-  const float v_lobes[3] = {bsdf->m0_roughness, 0.25f * bsdf->v, 4.0f * bsdf->v};
+-
+-  Spectrum F = zero_spectrum();
+-  float F_energy = 0.0f;
+-
+-  /* Primary specular (R), Transmission (TT) and Secondary Specular (TRT). */
+-  for (int i = 0; i < 3; i++) {
+-    const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, angles[2 * i], angles[2 * i + 1], v_lobes[i]);
+-    const float Np = azimuthal_scattering_precomputed(
+-        phi, i, inv_s, inv_scaling_fac, gamma_o, gamma_t);
+-    const float w = Mp * Np;
+-    F += Ap[i] * w;
+-    F_energy += Ap_energy[i] * w;
+-    kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+-  }
+ 
+-  /* Residual component (TRRT+). */
+-  {
+-    const float Mp = longitudinal_scattering(
+-        sin_theta_i, cos_theta_i, sin_theta_o, cos_theta_o, v_lobes[2]);
+-    const float w = Mp * M_1_2PI_F;
+-    F += Ap[3] * w;
+-    F_energy += Ap_energy[3] * w;
+-    kernel_assert(isfinite_safe(F) && isfinite_safe(F_energy));
+-  }
+-
+-  *eval = F;
+-  *pdf = F_energy;
+-  *wo = to_global(spherical_cos_to_direction(sin_theta_i, phi_i), Y, Z, X);
++  *eval = chiang_eval_lobes(sin_theta_i,
++                            cos_theta_i,
++                            sin_theta_o,
++                            cos_theta_o,
++                            angles,
++                            phi,
++                            gamma_o,
++                            gamma_t,
++                            inv_s,
++                            az_norm,
++                            v0,
++                            v1,
++                            v2,
++                            inv_v0,
++                            inv_v1,
++                            inv_v2,
++                            Ap,
++                            Ap_energy,
++                            pdf);
++
++  float sin_phi, cos_phi;
++  chiang_sincos(phi, &sin_phi, &cos_phi);
++  const float cos_phi_i = cos_phi_o * cos_phi - sin_phi_o * sin_phi;
++  const float sin_phi_i = sin_phi_o * cos_phi + cos_phi_o * sin_phi;
++  *wo = to_global(
++      make_float3(cos_theta_i * cos_phi_i, cos_theta_i * sin_phi_i, sin_theta_i), Y, Z, X);
+ 
+   return LABEL_GLOSSY | ((p == 0) ? LABEL_REFLECT : LABEL_TRANSMIT);
+ }
+@@ -511,6 +679,36 @@ ccl_device void bsdf_hair_chiang_blur(ccl_private ShaderClosure *sc, const float
+   bsdf->m0_roughness = fmaxf(roughness, bsdf->m0_roughness);
+ }
+ 
++/* Invert bsdf->s = (0.265*r + 1.194*r^2 + 5.372*r^22) * M_SQRT_PI_8_F back to azimuthal
++ * roughness r in [0.001, 1.0] without altering ChiangHairBSDF layout or size. */
++ccl_device_inline float chiang_azimuthal_roughness_from_s(const float s)
++{
++  const float y = s * (1.0f / M_SQRT_PI_8_F);
++  if (y >= 6.831f) {
++    return 1.0f;
++  }
++  if (y <= 0.0f) {
++    return 0.001f;
++  }
++  /* Exact inverse of the quadratic terms provides a tight upper bound (since 5.372*r^22 >= 0),
++   * and f(r) is strictly increasing and convex on [0.001, 1.0]. */
++  float r = (-0.265f + sqrtf(0.070225f + 4.776f * y)) * (1.0f / 2.388f);
++  const int iters = (r > 0.72f) ? 6 : 1;
++  r = min(r, 1.0f);
++  for (int i = 0; i < iters; i++) {
++    const float r2 = r * r;
++    const float r4 = r2 * r2;
++    const float r8 = r4 * r4;
++    const float r16 = r8 * r8;
++    const float r21 = r16 * r4 * r;
++    const float r22 = r21 * r;
++    const float f = (0.265f + 1.194f * r) * r + 5.372f * r22 - y;
++    const float df = 0.265f + 2.388f * r + 118.184f * r21;
++    r = clamp(r - f / df, 0.001f, 1.0f);
++  }
++  return r;
++}
++
+ /* Hair Albedo. */
+ ccl_device Spectrum bsdf_hair_chiang_albedo(const ccl_private ShaderData *sd,
+                                             const ccl_private ShaderClosure *sc)
+@@ -521,7 +719,8 @@ ccl_device Spectrum bsdf_hair_chiang_albedo(const ccl_private ShaderData *sd,
+   const float cos_gamma_o = cos_from_sin(bsdf->h);
+   const float f = fresnel_dielectric_cos(cos_theta_o * cos_gamma_o, bsdf->eta);
+ 
+-  const float roughness_scale = bsdf_principled_hair_albedo_roughness_scale(bsdf->v);
++  const float azimuthal_roughness = chiang_azimuthal_roughness_from_s(bsdf->s);
++  const float roughness_scale = bsdf_principled_hair_albedo_roughness_scale(azimuthal_roughness);
+   /* TODO(lukas): Adding the Fresnel term here as a workaround until the proper refactor. */
+   return exp(-sqrt(bsdf->sigma) * roughness_scale) + make_spectrum(f);
+ }
+diff --git a/intern/cycles/kernel/device/metal/bvh.h b/intern/cycles/kernel/device/metal/bvh.h
+index dfac3120..5ca3ebfc 100644
+--- a/intern/cycles/kernel/device/metal/bvh.h
++++ b/intern/cycles/kernel/device/metal/bvh.h
+@@ -58,7 +58,19 @@ struct MetalRTIntersectionShadowPayload {
+ };
+ 
+ #ifdef __HAIR__
+-ccl_device_forceinline bool curve_ribbon_accept(KernelGlobals kg,
++ccl_device_forceinline bool bvh_metalrt_curve_skip_end_cap(const int type, const float u) const
++{
++  return ((u == 0.0f || u == 1.0f) && (type & PRIMITIVE_CURVE) != PRIMITIVE_CURVE_THICK_LINEAR);
++}
++
++ccl_device_forceinline bool bvh_metalrt_curve_ribbon_distance_safe(const float t,
++                                                                   const float3 ray_D) const
++{
++  const float skip_dist_sq = kernel_data.curve_ribbon_skip_dist_sq;
++  return (skip_dist_sq >= 0.0f) && (t * t * dot(ray_D, ray_D) > skip_dist_sq);
++}
++
++ccl_device_forceinline bool curve_ribbon_accept(KernelGlobals /*kg*/,
+                                                 const float u,
+                                                 float t,
+                                                 const ccl_private Ray *ray,
+@@ -110,6 +122,86 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
+                                           ccl_private Intersection *isect)
+ {
+   metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
++  typename metalrt_intersector_type::result_type intersection;
++
++  uint ray_mask = visibility & 0xFF;
++  if (0 == ray_mask && (visibility & ~0xFF) != 0) {
++    ray_mask = 0xFF;
++  }
++
++  /* Speculative hardware-opaque closest-hit fast-path for rays without self-primitive
++   * exclusion (primarily camera rays), no pointclouds, and 8-bit visibility enforced by
++   * the TLAS ray_mask. Avoids all hardware->IFT exits during BVH traversal; if the single
++   * closest hit fails Cycles' exact acceptance predicates (invisible object, curve end-cap,
++   * or ribbon self-proximity within 2r), seamlessly falls back to the IFT non_opaque query. */
++  const bool try_speculative_opaque = (ray->self.object == OBJECT_NONE) &&
++                                      (ray->self.prim == PRIM_NONE) &&
++                                      !kernel_data.bvh.have_points &&
++                                      ((visibility & ~0xFFu) == 0u);
++  if (try_speculative_opaque) {
++    metalrt_intersector_type opaque_intersect;
++    opaque_intersect.force_opacity(metal::raytracing::forced_opacity::opaque);
++    opaque_intersect.assume_geometry_type(
++        metal::raytracing::geometry_type::triangle |
++        (kernel_data.bvh.have_curves ? metal::raytracing::geometry_type::curve :
++                                       metal::raytracing::geometry_type::none));
++
++#if defined(__METALRT_MOTION__)
++    intersection = opaque_intersect.intersect(
++        r, metal_ancillaries->accel_struct, ray_mask, ray->time);
++#else
++    intersection = opaque_intersect.intersect(r, metal_ancillaries->accel_struct, ray_mask);
++#endif
++
++    if (intersection.type == intersection_type::none) {
++      isect->t = ray->tmax;
++      isect->type = PRIMITIVE_NONE;
++      return false;
++    }
++
++    const uint object = intersection.instance_id;
++    const KernelObject kobject = kernel_data_fetch(objects, object);
++    if ((kobject.visibility & visibility) != 0) {
++      if (intersection.type == intersection_type::triangle) {
++        isect->object = object;
++        isect->t = intersection.distance;
++        isect->prim = intersection.primitive_id + intersection.user_instance_id;
++        isect->type = kobject.primitive_type;
++        isect->u = intersection.triangle_barycentric_coord.x;
++        isect->v = intersection.triangle_barycentric_coord.y;
++        return true;
++      }
++#ifdef __HAIR__
++      else if (kernel_data.bvh.have_curves && intersection.type == intersection_type::curve) {
++        const float u = intersection.curve_parameter;
++        const float t = intersection.distance;
++        const int seg_prim = intersection.primitive_id + intersection.user_instance_id;
++        const KernelCurveSegment segment = kernel_data_fetch(curve_segments, seg_prim);
++        const int seg_type = segment.type;
++        const int curve_prim = segment.prim;
++
++        if (!bvh_metalrt_curve_skip_end_cap(seg_type, u)) {
++          bool curve_accepted = true;
++          if ((seg_type & PRIMITIVE_CURVE) == PRIMITIVE_CURVE_RIBBON &&
++              !bvh_metalrt_curve_ribbon_distance_safe(t, ray->D))
++          {
++            curve_accepted = curve_ribbon_accept(kg, u, t, ray, object, curve_prim, seg_type);
++          }
++          if (curve_accepted) {
++            isect->object = object;
++            isect->t = t;
++            isect->prim = curve_prim;
++            isect->type = seg_type;
++            isect->u = u;
++            isect->v = 0.0f;
++            return true;
++          }
++        }
++      }
++#endif /* __HAIR__ */
++    }
++  }
++
+   metalrt_intersector_type metalrt_intersect;
+   metalrt_intersect.force_opacity(metal::raytracing::forced_opacity::non_opaque);
+   metalrt_intersect.assume_geometry_type(
+@@ -119,18 +211,11 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
+       (kernel_data.bvh.have_points ? metal::raytracing::geometry_type::bounding_box :
+                                      metal::raytracing::geometry_type::none));
+ 
+-  typename metalrt_intersector_type::result_type intersection;
+-
+   MetalRTIntersectionPayload payload;
+   payload.self_prim = ray->self.prim;
+   payload.self_object = ray->self.object;
+   payload.visibility = visibility;
+ 
+-  uint ray_mask = visibility & 0xFF;
+-  if (0 == ray_mask && (visibility & ~0xFF) != 0) {
+-    ray_mask = 0xFF;
+-  }
+-
+ #if defined(__METALRT_MOTION__)
+   intersection = metalrt_intersect.intersect(r,
+                                              metal_ancillaries->accel_struct,
+@@ -211,7 +296,7 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
+   return true;
+ }
+ 
+-ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
++ccl_device_intersect bool scene_intersect_shadow(KernelGlobals /*kg*/,
+                                                  const ccl_private Ray *ray,
+                                                  const uint visibility)
+ {
+@@ -254,7 +339,7 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
+ 
+ #ifdef __BVH_LOCAL__
+ template<bool single_hit = false>
+-ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
++ccl_device_intersect bool scene_intersect_local(KernelGlobals /*kg*/,
+                                                 const ccl_private Ray *ray,
+                                                 ccl_private LocalIntersection *local_isect,
+                                                 const int local_object,
+@@ -446,7 +531,7 @@ ccl_device_intersect void scene_intersect_shadow_all_metalrt(
+ #endif
+ 
+ #ifdef __VOLUME__
+-ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
++ccl_device_intersect bool scene_intersect_volume(KernelGlobals /*kg*/,
+                                                  const ccl_private Ray *ray,
+                                                  ccl_private Intersection *isect,
+                                                  const uint visibility)
+diff --git a/intern/cycles/kernel/device/metal/kernel.metal b/intern/cycles/kernel/device/metal/kernel.metal
+index 42e27a88..3225e41b 100644
+--- a/intern/cycles/kernel/device/metal/kernel.metal
++++ b/intern/cycles/kernel/device/metal/kernel.metal
+@@ -565,6 +565,8 @@ __intersection__curve(constant KernelParamsMetal &launch_params_metal [[buffer(1
+ #  endif
+ )
+ {
++  (void)ray_tmin;
++  (void)ray_tmax;
+   uint prim = primitive_id + primitive_id_offset;
+ 
+   Ray ray;
+@@ -601,6 +603,8 @@ __intersection__curve_shadow(constant KernelParamsMetal &launch_params_metal [[b
+ #  endif
+ )
+ {
++  (void)ray_tmin;
++  (void)ray_tmax;
+   uint prim = primitive_id + primitive_id_offset;
+ 
+   Ray ray;
+diff --git a/intern/cycles/kernel/svm/types.h b/intern/cycles/kernel/svm/types.h
+index b7d77da2..efa87c5a 100644
+--- a/intern/cycles/kernel/svm/types.h
++++ b/intern/cycles/kernel/svm/types.h
+@@ -37,9 +37,17 @@ struct SVMInputFloat3 {
+ #define SVM_INPUT_STACK_OFFSET_MASK 0x7FC00000u
+ 
+ // NOLINTBEGIN
+-/* SVM stack has a fixed size */
+-#define SVM_STACK_SIZE 255
+-/* SVM stack offsets with this value indicate that it's not on the stack */
++/* SVM stack has a fixed size (may be specialized per-scene on Metal PSO_SPECIALIZED_SHADE). */
++#ifdef __ALBEDO_SVM_STACK_SIZE__
++#  define SVM_STACK_SIZE __ALBEDO_SVM_STACK_SIZE__
++#  if SVM_STACK_SIZE < 1 || SVM_STACK_SIZE > 255
++#    error "__ALBEDO_SVM_STACK_SIZE__ must be in [1, 255]"
++#  endif
++#else
++#  define SVM_STACK_SIZE 255
++#endif
++/* SVM stack offsets with this value indicate that it's not on the stack.
++ * Must always remain 255 because host-compiled SVM bytecode encodes 255 as invalid. */
+ #define SVM_STACK_INVALID SVMStackOffset(255)
+ 
+ #define SVM_BUMP_EVAL_STATE_SIZE 10
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index d7c3b18b..226e99fb 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -832,7 +832,9 @@ struct AttributeMap {
+ 
+ /* Closure data */
+ 
+-#ifndef __MAX_CLOSURE__
++#ifdef __ALBEDO_MAX_CLOSURE__
++#  define MAX_CLOSURE __ALBEDO_MAX_CLOSURE__
++#elif !defined(__MAX_CLOSURE__)
+ #  define MAX_CLOSURE 64
+ #else
+ #  define MAX_CLOSURE __MAX_CLOSURE__
+@@ -849,6 +851,12 @@ struct AttributeMap {
+ #  define CAUSTICS_MAX_CLOSURE __CAUSTICS_MAX_CLOSURE__
+ #endif
+ 
++#ifdef __ALBEDO_MAX_CLOSURE__
++#  if MAX_CLOSURE < CAUSTICS_MAX_CLOSURE
++#    error "__ALBEDO_MAX_CLOSURE__ must be >= CAUSTICS_MAX_CLOSURE"
++#  endif
++#endif
++
+ #ifndef __MAX_VOLUME_STACK_SIZE__
+ #  define MAX_VOLUME_STACK_SIZE 32
+ #else
+diff --git a/intern/cycles/scene/svm.cpp b/intern/cycles/scene/svm.cpp
+index b668d47d..4f5d5236 100644
+--- a/intern/cycles/scene/svm.cpp
++++ b/intern/cycles/scene/svm.cpp
+@@ -37,7 +37,8 @@ SVMShaderManager::~SVMShaderManager() = default;
+ void SVMShaderManager::device_update_shader(Scene *scene,
+                                             Shader *shader,
+                                             Progress &progress,
+-                                            array<int> *svm_nodes)
++                                            array<int> *svm_nodes,
++                                            int *peak_stack_usage)
+ {
+   if (progress.get_cancel()) {
+     return;
+@@ -49,6 +50,10 @@ void SVMShaderManager::device_update_shader(Scene *scene,
+   compiler.background = (shader == scene->background->get_shader(scene));
+   compiler.compile(shader, *svm_nodes, 0, &summary);
+ 
++  if (peak_stack_usage != nullptr) {
++    *peak_stack_usage = summary.peak_stack_usage;
++  }
++
+   LOG_DEBUG << "Compilation summary:\n"
+             << "Shader name: " << shader->name << "\n"
+             << summary.full_report();
+@@ -81,9 +86,11 @@ void SVMShaderManager::device_update_specific(Device *device,
+   /* Build all shaders. */
+   TaskPool task_pool;
+   vector<array<int>> shader_svm_nodes(num_shaders);
++  vector<int> shader_peak_stack_usage(num_shaders, 0);
+   for (int i = 0; i < num_shaders; i++) {
+-    task_pool.push([this, scene, &progress, &shader_svm_nodes, i] {
+-      device_update_shader(scene, scene->shaders[i], progress, &shader_svm_nodes[i]);
++    task_pool.push([this, scene, &progress, &shader_svm_nodes, &shader_peak_stack_usage, i] {
++      device_update_shader(
++          scene, scene->shaders[i], progress, &shader_svm_nodes[i], &shader_peak_stack_usage[i]);
+     });
+   }
+   task_pool.wait_work();
+@@ -92,6 +99,12 @@ void SVMShaderManager::device_update_specific(Device *device,
+     return;
+   }
+ 
++  int peak_stack_use = 0;
++  for (int i = 0; i < num_shaders; i++) {
++    peak_stack_use = max(peak_stack_use, shader_peak_stack_usage[i]);
++  }
++  max_svm_stack_use = min(peak_stack_use, SVM_STACK_SIZE);
++
+   /* The global node list contains a jump table (one jump node per shader)
+    * followed by the nodes of all shaders. */
+   const int jump_node_size = 1 + sizeof(SVMNodeShaderJump) / sizeof(int);
+@@ -150,6 +163,7 @@ void SVMShaderManager::device_free(Device *device, DeviceScene *dscene, Scene *s
+   device_free_common(device, dscene, scene);
+ 
+   dscene->svm_nodes.free();
++  max_svm_stack_use = SVM_STACK_SIZE;
+ }
+ 
+ /* Graph Compiler */
+@@ -230,6 +244,7 @@ SVMStackOffset SVMCompiler::stack_find_offset(const int size)
+ 
+   if (!compile_failed) {
+     compile_failed = true;
++    max_stack_use = SVM_STACK_SIZE;
+     LOG_ERROR << "Shader graph: out of SVM stack space, shader \"" << current_shader->name
+               << "\" too big.";
+   }
+diff --git a/intern/cycles/scene/svm.h b/intern/cycles/scene/svm.h
+index 35d67682..d4d8d5b7 100644
+--- a/intern/cycles/scene/svm.h
++++ b/intern/cycles/scene/svm.h
+@@ -37,11 +37,19 @@ class SVMShaderManager : public ShaderManager {
+                               Progress &progress) override;
+   void device_free(Device *device, DeviceScene *dscene, Scene *scene) override;
+ 
++  int get_max_svm_stack_use() const
++  {
++    return max_svm_stack_use;
++  }
++
+  protected:
+   void device_update_shader(Scene *scene,
+                             Shader *shader,
+                             Progress &progress,
+-                            array<int> *svm_nodes);
++                            array<int> *svm_nodes,
++                            int *peak_stack_usage = nullptr);
++
++  int max_svm_stack_use = SVM_STACK_SIZE;
+ };
+ 
+ /* Graph Compiler */

@@ -172,6 +172,34 @@ All numbers below were measured live on the same 8 GB Apple M3 MacBook (`Blender
   - Lookdev revision fast-path + zero-copy `memoryview` digest: 489k-hair lookup dropped to **`0.026–0.053 ms` (26–53 µs!)** with honest timing.
   - Inverse-light linear transport basis cache (`<= 192 MiB` LRU): 489k tiger `solve-light` dropped from **`4,344.9 ms` → `48.25 ms` (`90.0×` faster iterative relighting, `basis_render_ms = 0.0 ms`, `solve_ms = 25.2 ms`)**!
 
+## Wave 6 — Physics-Ceiling Finishing Wave (32 Patches `0001`–`0032` + Sub-Second 2K + 126 FPS Lookdev)
+All numbers below were measured live on the same 8 GB Apple M3 MacBook (`Blender 5.2.6 LTS` @ `7ff2de0b` + `0001`–`0032`, installed at `~/Applications/Albedo-Blender.app`) with matched controls and warm Metal PSO caches:
+
+- **Sub-Second 2K Photorealistic MetalFX + Hair/Sky Guide Fixes (`0029`):**
+  - Fixed mixed hair/sky silhouette `PASS_DENOISING_DEPTH` poisoning (`FLT_MAX` overwrite replaced by wait-free positive-min atomic CAS), split Chiang hair R vs TT/TRT albedo lobes with view-facing cylinder normals and `sqrt(m0_roughness)` guides, passed cornea refraction guides, marked `pixel_jitter` non-specialized, added in-session Halton temporal microframes (`CYCLES_ALBEDO_METALFX_SUBFRAMES`), and enabled Cycles Adaptive Sampling with `0024` upscaling.
+  - **2K (`1920×1440`) 489,531-hair Tiger (`panthera_tigris.blend`):**
+    - Native `0.5× → 1.0×` `16 spp` (`0024`+`0029`+`0030`): **`884.0 ms` min / `916.2 ms` steady median** (down from Wave 5 `1,368.5 ms` = **`1.49×` faster**, **`41.1×` vs Stock warm `37.65 s` / `111.1×` vs Stock steady `101.81 s`**), **`31.15 dB`** display PSNR (`+0.55 dB` over Wave 5 `30.60 dB`), `nan_count = 0`.
+    - Native `0.5× → 1.0×` `64 spp`: **`3.248 s`** steady non-adaptive (**`1.48×` faster** than Wave 5 `4.795 s`, **`32.68 dB`** / `30.23 dB` eye — `+0.55 dB` over Wave 5); **`3.000 s`** with `use_adaptive_sampling=True, adaptive_threshold=0.05` (`1.083×` over non-adaptive, `32.61 dB`, `fg_ratio = 0.9667`, `nan_count = 0`).
+    - Native `1.5×` (`1280×960 → 1920×1440`) `16 spp`: **`31.98 dB`** full / **`29.26 dB`** eye / **`26.10 dB`** silhouette (`+1.38 dB` over Wave 5 `2.0×`).
+  - **`960×720` `16 spp` `0.5× → 1.0×`:** **`349.7 ms` (`2.86 FPS`, `1.54×` faster than Wave 5 `537.6 ms`, `11.6×` faster than Stock `4,068 ms`)**, **`30.77 dB`** (`+0.49 dB` over Wave 5) / `28.77 dB` eye.
+- **Selective Native-Resolution Detail Tile Refinement (`selective_refine.py` + `turbo_render.py` + CLI/MCP `--refine-fraction` / `--refine-samples`):**
+  - `16×16` perceptual gradient saliency (`2.65 ms` at 2K) + tight 1–3 bounding boxes rendered via persistent-data `0016` direct SHM (`3/3` boxes zero EXR I/O) + C1 feathered linear HDR blend.
+  - **2K `16 spp` Tiger live Pareto curve:** base `1.992 s` (`31.15 dB` / `28.59 dB` eye) → `refine_fraction=0.15, refine_samples=24`: **`5.662 s`** (`2.53×` faster than full native 2K `14.35 s`, **`32.63 dB` (`+1.48 dB`)**, `eye = 29.54 dB`) → `refine_fraction=0.30, refine_samples=32`: **`34.19 dB` (`+3.04 dB`)**, **`eye = 31.50 dB` (`+2.91 dB`)**, `nan_count = 0`.
+- **126 FPS 1280×960 / 65 FPS 2K EEVEE Lookdev Overhaul (`0032` + `lookdev_render.py` + `server.py`):**
+  - Persistent private EEVEE lookdev mode (automatically exited before any non-lookdev RPC via `exit_lookdev_mode(scene)`), zero-subprocess macOS ImageIO `ctypes` JPEG (`public.jpeg`, Q=0.92), lossless `png_fast` (`zlib level 0`), Accelerate `vImage` Lanczos in-process upscaling, reusable UMA `MTLStorageModeShared` staging buffer in `MTLTexture`, and zero-allocation `GPUTexture.read_into()`.
+  - **Live 489,531-hair Tiger lookdev (incl. atomic disk write, visually verified):**
+    - `1280×960` JPEG (`s=8 rt=True` / `s=2 rt=False`): **`7.90–8.58 ms` (`116.5–126.5 FPS`, `~12×` faster than Wave 5!)**; `0.5×` vImage JPEG **`7.16 ms` (`139.6 FPS`)**; lossless `png_fast` **`13.39–14.29 ms` (`70.0–74.7 FPS`)**; standard `png` **`30.33 ms` (`33.0 FPS`)**.
+    - `2K` (`1920×1440`) JPEG (`s=8 rt=True` / `s=4 rt=False`): **`15.35–17.09 ms` (`58.5–65.2 FPS`)**; lossless `png_fast` **`32.71 ms` (`30.6 FPS`)**.
+    - `exit_lookdev_mode(scene)`: idempotent (`True → False`), cleanly restores `CYCLES` and removes all proxy objects (`0` remaining).
+- **Strict `E0` Kernel Squeeze (`0030`) — Scene-Bounded PSO (`MAX_CLOSURE=16`, `SVM_STACK_SIZE=32`) + Chiang Hair Fix/Tighten + Speculative Opaque MetalRT:**
+  - Synced-PSO `bench-ab-blender.py --strict` (`640×480`, 320 shaders + 32k Chiang hairs, `32 spp`): **`1.083×–1.116×`** warm render (`482–504 ms` vs Stock `536–559 ms`; `integrator_shade_surface` `-15.7%`, `integrator_intersect_closest` `-6.3%`), **`1.085×`** hair re-render, **`1.179×`** cold boot, **`7.20×`** `foreach_get()` (`0 B` vs `50.5 MiB` CoW saved), **`55.12–55.14 dB`** PSNR (6/6 frames PASS).
+  - Matched head-to-head `960×720 16 spp` raw 489k tiger: **`837.0 ms` min / `849.7 ms` steady median** (`1,523.4 ms` warm) vs Stock `878.1 ms` min / `901.9 ms` steady median (`2,141.1 ms` warm) (**`1.405×` warm / `1.061×` steady**).
+- **Pre-SVM Early-Exit Persistent `0022` NRC + Fast-Hair `0020` ReSTIR DI (`0031`):**
+  - `960×720 32 spp` 489k tiger with `CYCLES_ALBEDO_NRC=1`: flips from `0.98×` (Wave 5) to **`1.054×` on cold Frame 1 (`1,511.9 ms`)** and **`1.214×` on persistent warm frames (`1,313.2 ms` vs `1,593.8 ms` baseline, `1.75%` energy parity)**!
+  - Fast-hair ReSTIR DI proxy verified strictly unbiased (`0.0363%` 250k-trial Monte Carlo error, `1.0273` energy ratio on 32-light 489k-hair tiger, `0` NaNs).
+- **Rust Proto / CLI / MCP / Arbiter (`77/77` workspace tests passing, `0` clippy `-D warnings`):**
+  - Exposed `--subframes`, `--refine-fraction`, `--refine-samples` on `render.turbo` and `--format`, `--jpeg-quality`, `--persistent-preview`, `--inprocess-upscale` on `render.lookdev` across CLI + 22-tool MCP server + bounded arbiter RAM headroom (`<= 128 MiB`).
+
 ## Next Steps
-1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`) to `projects.blender.org`.
+1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`, `0030`, `0032`) to `projects.blender.org`.
 2. Build optional unpatched `7ff2de0b` control binary when preparing public benchmark publication for exact same-revision patch attribution.

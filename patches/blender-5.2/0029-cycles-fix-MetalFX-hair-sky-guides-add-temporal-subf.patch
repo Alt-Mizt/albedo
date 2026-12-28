@@ -1,0 +1,1134 @@
+From 17982dc18a859c5c9dd61e580966a3e166686154 Mon Sep 17 00:00:00 2001
+From: AltMizt <68872430+Alt-Mizt@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:14:51 +0200
+Subject: [PATCH 29/32] cycles: fix MetalFX hair/sky guides, add temporal
+ subframes and adaptive upscaling
+
+Gate wait-free positive-min PASS_DENOISING_DEPTH on DENOISING_PASS_ALBEDO_MIN_DEPTH
+so MetalFX eliminates mixed hair/sky FLT_MAX depth poisoning while non-MetalFX
+OIDN and EXR passes keep exact upstream accumulated depth. Split Chiang hair R vs
+TT/TRT albedo lobes with view-facing cylinder normals and roughness guides, pass
+cornea refraction guides, mark pixel_jitter non-specialized for zero-recompile
+subframes, add in-session Halton temporal microframes and auto-exposure toggle,
+and support Cycles adaptive sampling alongside MetalFX upscaling.
+---
+ .../device/metal/albedo_metalfx_denoiser.h    |  37 +++
+ .../device/metal/albedo_metalfx_denoiser.mm   |  85 ++++++-
+ intern/cycles/integrator/denoiser_gpu.cpp     |  73 +++++-
+ intern/cycles/integrator/denoiser_gpu.h       |  20 ++
+ intern/cycles/integrator/path_trace.cpp       | 219 +++++++++++++++++-
+ intern/cycles/kernel/camera/camera.h          |   2 +-
+ intern/cycles/kernel/data_template.h          |   1 +
+ intern/cycles/kernel/film/denoising_passes.h  | 200 ++++++++++++----
+ intern/cycles/kernel/types.h                  |   3 +
+ intern/cycles/scene/film.cpp                  |  14 ++
+ intern/cycles/scene/integrator.cpp            |  23 +-
+ 11 files changed, 609 insertions(+), 68 deletions(-)
+
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.h b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+index 8e8d6490..51d3c18e 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.h
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+@@ -49,12 +49,22 @@ struct AlbedoMetalFXDenoiseParams {
+ 
+   /* Sample scaling and active pass offsets (PASS_UNUSED == -1). */
+   int num_samples = 1;
++  /* Output sample count used by Stage 3 pack when > 0; falls back to num_samples when <= 0.
++   * Allows multi-subframe temporal renders to unpack each microframe by sub_spp while packing
++   * the final frame scaled by total_samples for PassAccessor normalization. */
++  int out_num_samples = 0;
+   int pass_sample_count = -1;
+   int pass_noisy_color = -1;
+   int pass_denoised_color = -1;
+   int num_components = 4;
+   bool use_compositing = false;
+   bool use_albedo = true;
++  /* Skip Stage 3 pack to RenderBuffers (used by intermediate temporal microframes to update
++   * MetalFX internal history textures directly on GPU). */
++  bool skip_pack = false;
++  /* True when invoked by an in-session temporal subframe loop (prevents CYCLES_ALBEDO_METALFX_RESET
++   * from resetting history on subframes k > 0 while still honoring params.reset_history on k == 0). */
++  bool in_session_subframe = false;
+ 
+   /* Optional Cycles auxiliary denoising passes (PASS_UNUSED == -1 when absent). */
+   int pass_denoising_albedo = -1;
+@@ -114,6 +124,8 @@ struct AlbedoMetalFXResult {
+   bool used_temporal_denoised = false;
+   bool used_spatial = false;
+   bool cache_hit = false;
++  bool effective_reset_history = false;
++  uint32_t history_length = 0;
+   std::string error_message;
+ };
+ 
+@@ -136,6 +148,9 @@ class AlbedoMetalFXDenoiser {
+   /* Check if MetalFX upscaling can execute on the current OS/SDK build. */
+   static bool is_upscaling_supported();
+ 
++  /* Check if MTLFXTemporalDenoisedScaler is available on the current OS/SDK build. */
++  static bool is_temporal_denoised_supported();
++
+   /* True when MetalFX runs in temporal denoised mode (Auto or Denoised) and consumes G-buffers. */
+   static bool uses_guide_passes();
+ 
+@@ -143,6 +158,13 @@ class AlbedoMetalFXDenoiser {
+    * MetalFX is disabled). */
+   static float configured_upscale_factor();
+ 
++  /* Parse CYCLES_ALBEDO_METALFX_SUBFRAMES (clamped to [1, 8]; defaults to 1 when unset or
++   * temporal denoised mode is inactive). */
++  static int configured_subframes();
++
++  /* Parse CYCLES_ALBEDO_METALFX_AUTO_EXPOSURE (defaults to false). */
++  static bool configured_auto_exposure();
++
+   /* Parse CYCLES_ALBEDO_METALFX_TEMPORAL (defaults to false). */
+   static bool configured_temporal();
+ 
+@@ -187,6 +209,11 @@ class AlbedoMetalFXDenoiser {
+     return false;
+   }
+ 
++  static bool is_temporal_denoised_supported()
++  {
++    return false;
++  }
++
+   static bool uses_guide_passes()
+   {
+     return false;
+@@ -197,6 +224,16 @@ class AlbedoMetalFXDenoiser {
+     return 1.0f;
+   }
+ 
++  static int configured_subframes()
++  {
++    return 1;
++  }
++
++  static bool configured_auto_exposure()
++  {
++    return false;
++  }
++
+   static bool configured_temporal()
+   {
+     return false;
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+index 1c1cbfcc..858662d5 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+@@ -514,8 +514,12 @@ kernel void albedo_metalfx_pack(
+     pixel_scale = sample_scale_tex.read(gid).x;
+   }
+ 
+-  const bool scale_out = (params.pass_sample_count < 0) || !is_upscaled;
+-  const float out_scale = scale_out ? pixel_scale : 1.0f;
++  /* When upscaling with adaptive sampling enabled, Cycles' PassAccessor disables
++   * sample-count filtering without dividing by num_samples (scale = 1.0), so write
++   * unit-scaled radiance directly; otherwise scale by num_samples to match 1/num_samples. */
++  const float out_scale = is_upscaled ?
++      ((params.pass_sample_count >= 0) ? 1.0f : float(max(params.num_samples, 1))) :
++      pixel_scale;
+   const float3 out_rgb = rgb * out_scale;
+   denoised_pixel[0] = out_rgb.x;
+   denoised_pixel[1] = out_rgb.y;
+@@ -855,11 +859,13 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   uint32_t out_h = 0;
+   AlbedoMetalFXMode mode = AlbedoMetalFXMode::Disabled;
+   uint64_t session_tag = 0;
++  bool auto_exposure = false;
+ 
+   bool operator==(const CacheKey &other) const
+   {
+     return in_w == other.in_w && in_h == other.in_h && out_w == other.out_w &&
+-           out_h == other.out_h && mode == other.mode && session_tag == other.session_tag;
++           out_h == other.out_h && mode == other.mode && session_tag == other.session_tag &&
++           auto_exposure == other.auto_exposure;
+   }
+ };
+ 
+@@ -877,6 +883,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   id<MTLTexture> sample_scale_tex = nil;
+   id<MTLTexture> out_tex = nil;
+   bool has_run = false;
++  uint32_t history_length = 0;
+   bool has_prev_camera = false;
+   bool prev_is_orthographic = false;
+   bool prev_depth_reversed = false;
+@@ -910,6 +917,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       sample_scale_tex = other.sample_scale_tex;
+       out_tex = other.out_tex;
+       has_run = other.has_run;
++      history_length = other.history_length;
+       has_prev_camera = other.has_prev_camera;
+       prev_is_orthographic = other.prev_is_orthographic;
+       prev_depth_reversed = other.prev_depth_reversed;
+@@ -929,6 +937,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       other.sample_scale_tex = nil;
+       other.out_tex = nil;
+       other.has_run = false;
++      other.history_length = 0;
+       other.has_prev_camera = false;
+       other.prev_is_orthographic = false;
+       other.prev_depth_reversed = false;
+@@ -958,6 +967,7 @@ void release()
+     ALBEDO_RELEASE(sample_scale_tex);
+     ALBEDO_RELEASE(out_tex);
+     has_run = false;
++    history_length = 0;
+     has_prev_camera = false;
+     prev_is_orthographic = false;
+     prev_depth_reversed = false;
+@@ -1109,7 +1119,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     desc.inputHeight = key.in_h;
+     desc.outputWidth = key.out_w;
+     desc.outputHeight = key.out_h;
+-    desc.autoExposureEnabled = NO;
++    desc.autoExposureEnabled = key.auto_exposure ? YES : NO;
+     desc.requiresSynchronousInitialization = YES;
+ 
+     id<MTLFXTemporalDenoisedScaler> scaler = [desc newTemporalDenoisedScalerWithDevice:device];
+@@ -1337,6 +1347,19 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ #  endif
+ }
+ 
++bool AlbedoMetalFXDenoiser::is_temporal_denoised_supported()
++{
++  if (!is_enabled() || !uses_guide_passes()) {
++    return false;
++  }
++#  if ALBEDO_HAS_METALFX_SDK && defined(MAC_OS_VERSION_26_0)
++  if (@available(macOS 26.0, *)) {
++    return NSClassFromString(@"MTLFXTemporalDenoisedScalerDescriptor") != Nil;
++  }
++#  endif
++  return false;
++}
++
+ bool AlbedoMetalFXDenoiser::uses_guide_passes()
+ {
+   const AlbedoMetalFXMode mode = configured_mode();
+@@ -1360,6 +1383,31 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+   return std::clamp(parsed, 1.0f, 2.0f);
+ }
+ 
++int AlbedoMetalFXDenoiser::configured_subframes()
++{
++  if (!is_enabled() || !uses_guide_passes()) {
++    return 1;
++  }
++  const char *env = std::getenv("CYCLES_ALBEDO_METALFX_SUBFRAMES");
++  if (!env || env[0] == '\0') {
++    return 1;
++  }
++  char *end = nullptr;
++  const long parsed = std::strtol(env, &end, 10);
++  if (end == env || *end != '\0' || parsed <= 1) {
++    return 1;
++  }
++  return static_cast<int>(std::clamp<long>(parsed, 1, 8));
++}
++
++bool AlbedoMetalFXDenoiser::configured_auto_exposure()
++{
++  if (!is_enabled()) {
++    return false;
++  }
++  return parse_bool_env("CYCLES_ALBEDO_METALFX_AUTO_EXPOSURE");
++}
++
+ bool AlbedoMetalFXDenoiser::configured_temporal()
+ {
+   if (!is_enabled()) {
+@@ -1450,11 +1498,17 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     bool use_spatial = false;
+     CacheEntry *entry = nullptr;
+ 
++    const bool auto_exposure = configured_auto_exposure();
+     if (requested_mode == AlbedoMetalFXMode::Denoised || requested_mode == AlbedoMetalFXMode::Auto) {
+ #    if defined(MAC_OS_VERSION_26_0)
+       if (@available(macOS 26.0, *)) {
+-        const CacheKey key{
+-            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Denoised, params.session_tag};
++        const CacheKey key{in_w,
++                           in_h,
++                           out_w,
++                           out_h,
++                           AlbedoMetalFXMode::Denoised,
++                           params.session_tag,
++                           auto_exposure};
+         std::string denoised_err;
+         entry = impl_->get_or_create_denoised(key, local_result.cache_hit, denoised_err);
+         if (entry) {
+@@ -1483,7 +1537,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ #    if defined(MAC_OS_VERSION_13_0)
+       if (@available(macOS 13.0, *)) {
+         const CacheKey key{
+-            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial, params.session_tag};
++            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial, params.session_tag, false};
+         std::string spatial_err;
+         entry = impl_->get_or_create_spatial(key, local_result.cache_hit, spatial_err);
+         if (entry) {
+@@ -1511,7 +1565,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+ 
+     const bool is_upscaled = (out_w != in_w) || (out_h != in_h);
+-    const bool need_sample_scale_tex = (params.pass_sample_count >= 0) && !is_upscaled;
++    const bool need_sample_scale_tex = !params.skip_pack && (params.pass_sample_count >= 0) &&
++                                       !is_upscaled;
+     if (need_sample_scale_tex && !entry->sample_scale_tex) {
+       entry->sample_scale_tex = make_private_texture_2d(
+           dev,
+@@ -1527,7 +1582,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     id<MTLTexture> active_sample_scale_tex =
+         need_sample_scale_tex ? entry->sample_scale_tex : impl_->dummy_r32f_tex;
+ 
+-    const bool explicit_reset = configured_reset_history();
++    const bool explicit_reset = !params.in_session_subframe && configured_reset_history();
+     const simd_double4x4 curr_w2v_d =
+         params.has_camera_matrices ? mat4d_from_col_major(params.world_to_view) : mat4d_identity();
+     const simd_double4x4 curr_v2c_d =
+@@ -1682,7 +1737,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     pack_params.out_offset = params.out_offset;
+     pack_params.out_stride = params.out_stride;
+     pack_params.out_pass_stride = params.out_pass_stride;
+-    pack_params.num_samples = params.num_samples;
++    pack_params.num_samples = (params.out_num_samples > 0) ? params.out_num_samples :
++                                                             params.num_samples;
+     pack_params.pass_sample_count = params.pass_sample_count;
+     pack_params.pass_denoised_color = params.pass_denoised_color;
+     pack_params.num_components = params.num_components;
+@@ -1777,8 +1833,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+ 
+     /* Stage 3: Pack denoised linear float32 RGBA directly back into Cycles RenderBuffers.
+-     * Strictly write-only on render_buf (reads only out_tex, trans_tex, and sample_scale_tex). */
+-    {
++     * Strictly write-only on render_buf (reads only out_tex, trans_tex, and sample_scale_tex).
++     * Skipped on intermediate temporal microframes so MetalFX updates private history directly on
++     * GPU without extra RenderBuffers traffic. */
++    if (!params.skip_pack) {
+       id<MTLComputeCommandEncoder> pe = [cb computeCommandEncoder];
+       if (!pe) {
+         local_result.error_message = "Failed to create pack MTLComputeCommandEncoder";
+@@ -1808,6 +1866,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+ 
+     entry->has_run = true;
++    entry->history_length = should_reset ? 1u : (entry->history_length + 1u);
+     if (use_denoised && params.has_camera_matrices) {
+       entry->has_prev_camera = true;
+       entry->prev_is_orthographic = params.is_orthographic;
+@@ -1820,6 +1879,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+     local_result.used_temporal_denoised = use_denoised;
+     local_result.used_spatial = use_spatial;
++    local_result.effective_reset_history = should_reset;
++    local_result.history_length = entry->history_length;
+     const double gpu_start = cb.GPUStartTime;
+     const double gpu_end = cb.GPUEndTime;
+     if (gpu_end > gpu_start) {
+diff --git a/intern/cycles/integrator/denoiser_gpu.cpp b/intern/cycles/integrator/denoiser_gpu.cpp
+index 96b92463..752bb07d 100644
+--- a/intern/cycles/integrator/denoiser_gpu.cpp
++++ b/intern/cycles/integrator/denoiser_gpu.cpp
+@@ -337,6 +337,47 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+                                          RenderBuffers *render_buffers,
+                                          const int num_samples,
+                                          const float2 pixel_jitter)
++{
++  return denoise_buffer_metalfx_impl(buffer_params,
++                                     denoised_buffer_params,
++                                     render_buffers,
++                                     num_samples,
++                                     num_samples,
++                                     pixel_jitter,
++                                     false,
++                                     false,
++                                     false);
++}
++
++bool DenoiserGPU::denoise_buffer_metalfx_subframe(const BufferParams &buffer_params,
++                                                  const BufferParams &denoised_buffer_params,
++                                                  RenderBuffers *render_buffers,
++                                                  const int num_samples,
++                                                  const int out_num_samples,
++                                                  const float2 pixel_jitter,
++                                                  const bool reset_history,
++                                                  const bool skip_pack)
++{
++  return denoise_buffer_metalfx_impl(buffer_params,
++                                     denoised_buffer_params,
++                                     render_buffers,
++                                     num_samples,
++                                     out_num_samples,
++                                     pixel_jitter,
++                                     reset_history,
++                                     skip_pack,
++                                     true);
++}
++
++bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
++                                              const BufferParams &denoised_buffer_params,
++                                              RenderBuffers *render_buffers,
++                                              const int num_samples,
++                                              const int out_num_samples,
++                                              const float2 pixel_jitter,
++                                              const bool reset_history_override,
++                                              const bool skip_pack,
++                                              const bool in_session_subframe)
+ {
+   const AlbedoMetalFXMode mode = AlbedoMetalFXDenoiser::configured_mode();
+   if (mode == AlbedoMetalFXMode::Disabled) {
+@@ -384,15 +425,13 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+                               PASS_UNUSED;
+   const int pass_roughness = buffer_params.get_pass_offset(PASS_DENOISING_ROUGHNESS);
+   int pass_depth = buffer_params.get_pass_offset(PASS_DENOISING_DEPTH);
+-  bool depth_is_accumulated = true;
+-  bool depth_is_ray_length = metalfx_scene_ctx_.valid &&
+-                             metalfx_scene_ctx_.denoising_follow_reflections;
+-  bool depth_subtracts_nearclip = true;
++  /* PASS_DENOISING_DEPTH stores wait-free minimum positive camera-Z depth across samples
++   * (0.0f strictly iff all samples hit background), matching PASS_DEPTH without sample summing. */
++  bool depth_is_accumulated = false;
++  bool depth_is_ray_length = false;
++  bool depth_subtracts_nearclip = false;
+   if (pass_depth == PASS_UNUSED) {
+     pass_depth = buffer_params.get_pass_offset(PASS_DEPTH);
+-    depth_is_accumulated = false;
+-    depth_is_ray_length = false;
+-    depth_subtracts_nearclip = false;
+   }
+ 
+   /* Prefer Cycles' per-sample accumulated PASS_DENOISING_BACKWARD_MOTION.
+@@ -459,12 +498,15 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+     fx_params.out_pass_stride = denoised_buffer_params.pass_stride;
+ 
+     fx_params.num_samples = num_samples;
++    fx_params.out_num_samples = (out_num_samples > 0) ? out_num_samples : num_samples;
+     fx_params.pass_sample_count = pass_sample_count;
+     fx_params.pass_noisy_color = pass.noisy_offset;
+     fx_params.pass_denoised_color = denoised_offset;
+     fx_params.num_components = pass.num_components;
+     fx_params.use_compositing = pass.use_compositing != 0;
+     fx_params.use_albedo = pass.use_denoising_albedo;
++    fx_params.skip_pack = skip_pack;
++    fx_params.in_session_subframe = in_session_subframe;
+ 
+     fx_params.pass_denoising_albedo = pass_albedo;
+     fx_params.pass_denoising_specular_albedo = pass_specular_albedo;
+@@ -484,11 +526,13 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+     fx_params.jitter_x = has_valid_jitter ? pixel_jitter.x : 0.0f;
+     fx_params.jitter_y = has_valid_jitter ? pixel_jitter.y : 0.0f;
+     fx_params.depth_reversed = false;
+-    fx_params.reset_history = !temporal_requested || explicit_reset ||
+-                              (pass_type != PASS_COMBINED);
++    fx_params.reset_history = in_session_subframe ?
++                                  (reset_history_override || (pass_type != PASS_COMBINED)) :
++                                  (!temporal_requested || explicit_reset ||
++                                   (pass_type != PASS_COMBINED));
+     fx_params.session_tag = base_session_tag ^
+                             (static_cast<uint64_t>(pass_type) * 0x94D049BB133111EBULL);
+-    fx_params.mode = mode;
++    fx_params.mode = in_session_subframe ? AlbedoMetalFXMode::Denoised : mode;
+ 
+     if (metalfx_scene_ctx_.valid) {
+       populate_metalfx_camera_matrices(buffer_params,
+@@ -503,7 +547,7 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+ 
+     AlbedoMetalFXResult result;
+     bool ok = metalfx_denoiser_->denoise(mtl_queue, mtl_buffer, fx_params, &result);
+-    if (!ok && is_upscaled && fx_params.mode != AlbedoMetalFXMode::Spatial) {
++    if (!ok && is_upscaled && !skip_pack && fx_params.mode != AlbedoMetalFXMode::Spatial) {
+       LOG_WARNING << "Albedo MetalFX denoiser failed while upscaling (" << result.error_message
+                   << "), retrying with MetalFX Spatial scaler.";
+       AlbedoMetalFXDenoiseParams spatial_params = fx_params;
+@@ -535,7 +579,12 @@ bool DenoiserGPU::denoise_buffer_metalfx(const BufferParams &buffer_params,
+               << fx_params.out_width << "x" << fx_params.out_height << ", "
+               << (result.used_temporal_denoised ? "temporal-denoised" : "spatial-hdr")
+               << ", cam=" << fx_params.has_camera_matrices
+-              << ", reset=" << fx_params.reset_history
++              << ", req_reset=" << fx_params.reset_history
++              << ", eff_reset=" << result.effective_reset_history
++              << ", hist_len=" << result.history_length
++              << ", skip_pack=" << fx_params.skip_pack
++              << ", jitter=(" << fx_params.jitter_x << "," << fx_params.jitter_y << ")"
++              << ", auto_exp=" << AlbedoMetalFXDenoiser::configured_auto_exposure()
+               << ", cache_hit=" << result.cache_hit << ") in " << result.gpu_time_ms << " ms.";
+   }
+ 
+diff --git a/intern/cycles/integrator/denoiser_gpu.h b/intern/cycles/integrator/denoiser_gpu.h
+index 3487272a..722554f6 100644
+--- a/intern/cycles/integrator/denoiser_gpu.h
++++ b/intern/cycles/integrator/denoiser_gpu.h
+@@ -39,6 +39,16 @@ class DenoiserGPU : public Denoiser {
+                                  bool denoising_follow_reflections,
+                                  uint64_t scene_session_tag);
+   void clear_metalfx_scene_context();
++
++  /* Run one microframe of in-session Halton temporal MetalFX denoising directly on GPU. */
++  bool denoise_buffer_metalfx_subframe(const BufferParams &buffer_params,
++                                       const BufferParams &denoised_buffer_params,
++                                       RenderBuffers *render_buffers,
++                                       int num_samples,
++                                       int out_num_samples,
++                                       float2 pixel_jitter,
++                                       bool reset_history,
++                                       bool skip_pack);
+ #endif
+ 
+  protected:
+@@ -104,6 +114,16 @@ class DenoiserGPU : public Denoiser {
+                               int num_samples,
+                               float2 pixel_jitter);
+ 
++  bool denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
++                                   const BufferParams &denoised_buffer_params,
++                                   RenderBuffers *render_buffers,
++                                   int num_samples,
++                                   int out_num_samples,
++                                   float2 pixel_jitter,
++                                   bool reset_history_override,
++                                   bool skip_pack,
++                                   bool in_session_subframe);
++
+   unique_ptr<AlbedoMetalFXDenoiser> metalfx_denoiser_;
+   MetalFXSceneContext metalfx_scene_ctx_;
+ #endif
+diff --git a/intern/cycles/integrator/path_trace.cpp b/intern/cycles/integrator/path_trace.cpp
+index e4ced742..0d77c88c 100644
+--- a/intern/cycles/integrator/path_trace.cpp
++++ b/intern/cycles/integrator/path_trace.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include "device/cpu/device.h"
+ #include "device/device.h"
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "device/metal/albedo_metalfx_denoiser.h"
++#endif
+ 
+ #include "integrator/denoiser_gpu.h"
+ #include "integrator/pass_accessor.h"
+@@ -27,6 +30,47 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++static float albedo_radical_inverse(int index, const int base)
++{
++  float inv_base = 1.0f / float(base);
++  float f = inv_base;
++  float result = 0.0f;
++  while (index > 0) {
++    result += f * float(index % base);
++    index /= base;
++    f *= inv_base;
++  }
++  return result;
++}
++
++/* Deterministic centered subpixel offsets in [-0.5, +0.5)^2 for in-session MetalFX temporal
++ * microframes. Uses zero-mean 2x2 exact subpixel quadrants for K=4 (and diagonal pair for K=2)
++ * so 2.0x super-resolution hits all four output pixel centers with zero centroid drift, and
++ * Halton(2, 3) indices 1..K for all other subframe counts. */
++static float2 albedo_metalfx_subframe_jitter(const int subframe_idx, const int total_subframes)
++{
++  if (total_subframes == 2) {
++    static const float2 kOffsets2[2] = {
++        make_float2(-0.25f, -0.25f),
++        make_float2(+0.25f, +0.25f),
++    };
++    return kOffsets2[subframe_idx & 1];
++  }
++  if (total_subframes == 4) {
++    static const float2 kOffsets4[4] = {
++        make_float2(-0.25f, -0.25f),
++        make_float2(+0.25f, +0.25f),
++        make_float2(-0.25f, +0.25f),
++        make_float2(+0.25f, -0.25f),
++    };
++    return kOffsets4[subframe_idx & 3];
++  }
++  return make_float2(albedo_radical_inverse(subframe_idx + 1, 2) - 0.5f,
++                     albedo_radical_inverse(subframe_idx + 1, 3) - 0.5f);
++}
++#endif
++
+ PathTrace::PathTrace(Device *device,
+                      Device *denoise_device,
+                      Film *film,
+@@ -216,7 +260,180 @@ void PathTrace::render_pipeline(RenderWork render_work)
+     render_scheduler_.set_limit_samples_per_update(limit);
+   }
+ 
+-  path_trace(render_work);
++  bool handled_metalfx_subframes = false;
++#if defined(WITH_METAL) && defined(__APPLE__)
++  const int metalfx_subframes = AlbedoMetalFXDenoiser::configured_subframes();
++  DenoiserGPU *metalfx_denoiser_gpu = dynamic_cast<DenoiserGPU *>(denoiser_.get());
++  const int total_samples = render_scheduler_.get_num_samples();
++  const bool use_metalfx_subframes =
++      (metalfx_subframes > 1) && AlbedoMetalFXDenoiser::is_temporal_denoised_supported() &&
++      (metalfx_denoiser_gpu != nullptr) && (path_trace_works_.size() == 1) &&
++      (device_scene_ != nullptr) &&
++      (path_trace_works_.front()->get_device()->info.type == DEVICE_METAL) &&
++      (metalfx_denoiser_gpu->get_denoiser_device() == path_trace_works_.front()->get_device()) &&
++      !tile_manager_.has_multiple_tiles() && !device_scene_->data.integrator.has_shadow_catcher &&
++      !device_scene_->data.bake.use && !has_volume && !use_guiding &&
++      !render_scheduler_.is_adaptive_sampling_used() &&
++      (device_scene_->data.film.cryptomatte_passes == 0) &&
++      (render_work.denoised_resolution_divider == 1.0f) &&
++      (render_work.path_trace.num_samples > 0) && (total_samples >= metalfx_subframes);
++
++  if (use_metalfx_subframes) {
++    handled_metalfx_subframes = true;
++    PathTraceWork *path_trace_work = path_trace_works_.front().get();
++
++    const bool follow_reflections = (device_scene_->data.film.denoising_pass_options_flag &
++                                     DENOISING_PASS_FOLLOW_REFLECTIONS) != 0;
++    const uint64_t session_tag =
++        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this)) ^
++        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_scene_)) *
++         0x9E3779B97F4A7C15ULL);
++    metalfx_denoiser_gpu->set_metalfx_scene_context(
++        device_scene_->data.cam, follow_reflections, session_tag);
++
++    const float2 saved_pixel_jitter = device_scene_->data.integrator.pixel_jitter;
++    const auto restore_pixel_jitter = make_scoped_defer([&]() {
++      device_scene_->data.integrator.pixel_jitter = saved_pixel_jitter;
++      device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++    });
++
++    thread_capture_fp_settings();
++
++    const int base_spp = total_samples / metalfx_subframes;
++    const int sample_offset = render_work.path_trace.sample_offset;
++    const int rel_start = render_work.path_trace.start_sample - sample_offset;
++    const int rel_end = rel_start + render_work.path_trace.num_samples;
++
++    double total_trace_time = 0.0;
++    double total_denoise_time = 0.0;
++    double weighted_occupancy = 0.0;
++    int traced_samples = 0;
++    bool did_denoise_any = false;
++    bool subframe_failed = false;
++    int last_k = -1;
++    int last_sub_spp_in_buf = 0;
++    float2 last_sub_jitter = zero_float2();
++
++    for (int k = 0; k < metalfx_subframes; ++k) {
++      const int sub_start = k * base_spp;
++      const int sub_end = (k == metalfx_subframes - 1) ? total_samples : (k + 1) * base_spp;
++      const int sub_spp = sub_end - sub_start;
++
++      const int chunk_start = max(rel_start, sub_start);
++      const int chunk_end = min(rel_end, sub_end);
++      if (chunk_start >= chunk_end) {
++        continue;
++      }
++
++      if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
++        break;
++      }
++
++      if (chunk_start == sub_start && !(k == 0 && render_work.init_render_buffers)) {
++        path_trace_work->zero_render_buffers();
++      }
++
++      const float2 sub_jitter = albedo_metalfx_subframe_jitter(k, metalfx_subframes);
++      device_scene_->data.integrator.pixel_jitter = sub_jitter;
++      device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++
++      const double trace_start = time_dt();
++      const int chunk_samples = chunk_end - chunk_start;
++      PathTraceWork::RenderStatistics statistics;
++      path_trace_work->render_samples(
++          statistics, sample_offset + chunk_start, chunk_samples, sample_offset + sub_start);
++      const double trace_elapsed = time_dt() - trace_start;
++
++      DCHECK(isfinite(statistics.occupancy));
++      total_trace_time += trace_elapsed;
++      work_balance_infos_[0].time_spent += trace_elapsed;
++      weighted_occupancy += double(statistics.occupancy) * double(chunk_samples);
++      traced_samples += chunk_samples;
++      last_k = k;
++      last_sub_spp_in_buf = chunk_end - sub_start;
++      last_sub_jitter = sub_jitter;
++
++      if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
++        break;
++      }
++
++      if (chunk_end == sub_end) {
++        const bool is_last_subframe = (k == metalfx_subframes - 1);
++        const int out_num_samples = is_last_subframe ? get_num_samples_in_buffer() : sub_spp;
++        const double denoise_start = time_dt();
++        const bool ok = metalfx_denoiser_gpu->denoise_buffer_metalfx_subframe(
++            render_state_.effective_big_tile_params,
++            render_state_.effective_denoised_big_tile_params,
++            path_trace_work->get_render_buffers(),
++            sub_spp,
++            out_num_samples,
++            sub_jitter,
++            /*reset_history=*/(k == 0),
++            /*skip_pack=*/!is_last_subframe);
++        total_denoise_time += time_dt() - denoise_start;
++        did_denoise_any = true;
++
++        if (!ok) {
++          LOG_WARNING << "Albedo MetalFX temporal subframe " << k << "/" << metalfx_subframes
++                      << " failed.";
++          subframe_failed = true;
++          break;
++        }
++
++        if (is_last_subframe) {
++          render_state_.has_denoised_result = true;
++          render_work.tile.denoise = false;
++        }
++      }
++    }
++
++    if (!subframe_failed && !render_cancel_.is_requested &&
++        !path_trace_work->get_device()->have_error() && render_work.tile.denoise &&
++        !render_state_.has_denoised_result && last_k >= 0 && last_sub_spp_in_buf > 0)
++    {
++      if (render_work.tile.write) {
++        /* Early render completion (e.g. time limit): pack current temporal accumulation cleanly
++         * using the exact number of samples in the active microframe buffer. */
++        const double denoise_start = time_dt();
++        const bool ok = metalfx_denoiser_gpu->denoise_buffer_metalfx_subframe(
++            render_state_.effective_big_tile_params,
++            render_state_.effective_denoised_big_tile_params,
++            path_trace_work->get_render_buffers(),
++            last_sub_spp_in_buf,
++            get_num_samples_in_buffer(),
++            last_sub_jitter,
++            /*reset_history=*/(last_k == 0),
++            /*skip_pack=*/false);
++        total_denoise_time += time_dt() - denoise_start;
++        did_denoise_any = true;
++        if (ok) {
++          render_state_.has_denoised_result = true;
++          render_work.tile.denoise = false;
++        }
++      }
++      else {
++        /* Do not allow intermediate non-final denoise() calls to reset MetalFX temporal history
++         * mid-microframe. */
++        render_work.tile.denoise = false;
++      }
++    }
++
++    const float avg_occupancy = (traced_samples > 0) ?
++                                    static_cast<float>(weighted_occupancy / double(traced_samples)) :
++                                    1.0f;
++    work_balance_infos_[0].occupancy = avg_occupancy;
++    render_scheduler_.report_path_trace_occupancy(render_work, avg_occupancy);
++    render_scheduler_.report_path_trace_time(
++        render_work, total_trace_time, is_cancel_requested());
++    if (did_denoise_any) {
++      render_scheduler_.report_denoise_time(render_work, total_denoise_time);
++    }
++  }
++#endif
++
++  if (!handled_metalfx_subframes) {
++    path_trace(render_work);
++  }
+   if (render_cancel_.is_requested) {
+     return;
+   }
+diff --git a/intern/cycles/kernel/camera/camera.h b/intern/cycles/kernel/camera/camera.h
+index b907a9a1..6901ff81 100644
+--- a/intern/cycles/kernel/camera/camera.h
++++ b/intern/cycles/kernel/camera/camera.h
+@@ -464,7 +464,7 @@ ccl_device_inline Spectrum camera_sample(KernelGlobals kg,
+     raster.y += lookup_table_read(kg, filter_uv.y, filter_table_offset, FILTER_TABLE_SIZE);
+   }
+   else {
+-    raster += -kernel_data.integrator.pixel_jitter;
++    raster += make_float2(0.5f, 0.5f) - kernel_data.integrator.pixel_jitter;
+   }
+ 
+   /* motion blur */
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index b96ce132..487505da 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -255,6 +255,7 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
+ /* Direct-light RIS candidate count (0 or 1 = disabled). */
+ KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_candidates)
+ 
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
+ KERNEL_STRUCT_END(KernelIntegrator)
+ 
+diff --git a/intern/cycles/kernel/film/denoising_passes.h b/intern/cycles/kernel/film/denoising_passes.h
+index 7ce5a982..07837671 100644
+--- a/intern/cycles/kernel/film/denoising_passes.h
++++ b/intern/cycles/kernel/film/denoising_passes.h
+@@ -11,11 +11,48 @@
+ CCL_NAMESPACE_BEGIN
+ 
+ #ifdef __DENOISING_FEATURES__
+-ccl_device_forceinline float denoising_depth_compute(KernelGlobals kg,
+-                                                     IntegratorState state,
+-                                                     const ccl_private ShaderData *sd,
+-                                                     const Spectrum denoising_feature_throughput,
+-                                                     const bool follow_reflections)
++ccl_device_inline void film_write_pass_float_min_positive(
++    ccl_global float *ccl_restrict buffer, const float value)
++{
++  if (!(value > 0.0f) || !isfinite_safe(value)) {
++    return;
++  }
++#  ifdef __ATOMIC_PASS_WRITE__
++#    ifdef __KERNEL_METAL__
++  const uint32_t new_bits = __float_as_uint(value);
++  ccl_global atomic_uint *addr = (ccl_global atomic_uint *)buffer;
++  uint32_t old_bits = atomic_load_explicit(addr, memory_order_relaxed);
++  while (old_bits == 0u || new_bits < old_bits) {
++    if (atomic_compare_exchange_weak_explicit(
++            addr, &old_bits, new_bits, memory_order_relaxed, memory_order_relaxed))
++    {
++      break;
++    }
++  }
++#    else
++  float old_val = *buffer;
++  while (old_val <= 0.0f || value < old_val) {
++    const float prev = atomic_compare_and_swap_float(buffer, old_val, value);
++    if (prev == old_val) {
++      break;
++    }
++    old_val = prev;
++  }
++#    endif
++#  else
++  const float old_val = *buffer;
++  if (old_val <= 0.0f || value < old_val) {
++    *buffer = value;
++  }
++#  endif
++}
++
++ccl_device_forceinline float denoising_depth_compute_accumulated(
++    KernelGlobals kg,
++    IntegratorState state,
++    const ccl_private ShaderData *sd,
++    const Spectrum denoising_feature_throughput,
++    const bool follow_reflections)
+ {
+   float depth;
+   const float d = sd->ray_length - INTEGRATOR_STATE(state, ray, tmin);
+@@ -34,6 +71,12 @@ ccl_device_forceinline float denoising_depth_compute(KernelGlobals kg,
+   return ensure_finite(depth * average(denoising_feature_throughput));
+ }
+ 
++ccl_device_forceinline float denoising_depth_compute(KernelGlobals kg,
++                                                     const ccl_private ShaderData *sd)
++{
++  return ensure_finite(camera_z_depth(kg, sd->P));
++}
++
+ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals kg,
+                                                                   IntegratorState state,
+                                                                   const ccl_private ShaderData *sd,
+@@ -80,6 +123,47 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+     const Spectrum closure_albedo = bsdf_albedo(kg, sd, sc, true, true);
+     const float closure_weight = average(closure_albedo);
+ 
++#  ifdef __PRINCIPLED_HAIR__
++    if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
++      const ccl_private ChiangHairBSDF *chiang = (const ccl_private ChiangHairBSDF *)sc;
++
++      /* Chiang stores the grazing tangent-binormal Y = normalize(cross(dPdu, wi)) in sc->N, which
++       * is perpendicular to wi and flips 180 degrees with strand direction. Construct the
++       * view-facing cylinder normal Z = normalize(cross(sc->N, dPdu)) oriented toward wi, falling
++       * back to sd->N if degenerate. */
++      const float3 X = safe_normalize(sd->dPdu);
++      float3 fiber_n = safe_normalize(cross(sc->N, X));
++      if (len_squared(fiber_n) > 1e-12f) {
++        if (dot(fiber_n, sd->wi) < 0.0f) {
++          fiber_n = -fiber_n;
++        }
++      }
++      else {
++        fiber_n = sd->N;
++      }
++      normal += fiber_n * closure_weight;
++
++      /* Physically split primary dielectric Fresnel reflection (R lobe) from colored body
++       * scattering (TT/TRT lobes) and report effective linear hair roughness instead of matte 1.0.
++       */
++      const float cos_theta_o = cos_from_sin(dot(sd->wi, X));
++      const float cos_gamma_o = cos_from_sin(chiang->h);
++      const float f = fresnel_dielectric_cos(cos_theta_o * cos_gamma_o, chiang->eta);
++      const Spectrum hair_spec = sc->weight * make_spectrum(f);
++      const Spectrum hair_diff = max(closure_albedo - hair_spec, zero_spectrum());
++      specular_albedo += hair_spec;
++      diffuse_albedo += hair_diff;
++
++      const float hair_roughness = clamp(
++          sqrtf(fmaxf(chiang->m0_roughness, 0.0f)), 0.05f, 1.0f);
++      specular_roughness += hair_roughness * closure_weight;
++
++      sum_weight += closure_weight;
++      sum_nonspecular_weight += closure_weight * smoothstep(0.0f, 0.15f, hair_roughness);
++      continue;
++    }
++#  endif
++
+     /* All closures contribute to the normal feature, but only diffuse-like ones to the albedo. */
+     /* If far-field hair, use fiber tangent as feature instead of normal. */
+     normal += (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID ? safe_normalize(sd->dPdu) : sc->N) *
+@@ -137,12 +221,24 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+       state, path, denoising_feature_throughput);
+   const bool is_first_bounce = INTEGRATOR_STATE(state, path, bounce) == 0;
+ 
+-  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED &&
+-      (is_first_bounce || follow_reflections))
+-  {
+-    const float denoising_depth = denoising_depth_compute(
+-        kg, state, sd, denoising_feature_throughput, follow_reflections);
+-    film_write_pass_float(buffer + kernel_data.film.pass_denoising_depth, denoising_depth);
++  const float opaque_fraction = (total_weight > 0.0f) ? (sum_weight / total_weight) : 1.0f;
++
++  const bool use_albedo_min_depth = (kernel_data.film.denoising_pass_options_flag &
++                                     DENOISING_PASS_ALBEDO_MIN_DEPTH) != 0;
++
++  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED) {
++    if (use_albedo_min_depth) {
++      if (is_first_bounce && (sum_weight > 0.0f || transparent_weight == 0.0f)) {
++        const float denoising_depth = denoising_depth_compute(kg, sd);
++        film_write_pass_float_min_positive(buffer + kernel_data.film.pass_denoising_depth,
++                                           denoising_depth);
++      }
++    }
++    else if (is_first_bounce || follow_reflections) {
++      const float denoising_depth = denoising_depth_compute_accumulated(
++          kg, state, sd, denoising_feature_throughput, follow_reflections);
++      film_write_pass_float(buffer + kernel_data.film.pass_denoising_depth, denoising_depth);
++    }
+   }
+ 
+   if (kernel_data.film.pass_denoising_normal != PASS_UNUSED && feature_weight > 0.0f &&
+@@ -151,7 +247,6 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+     /* Transform normal into camera space. */
+     const Transform worldtocamera = kernel_data.cam.worldtocamera;
+     float3 denoising_normal = transform_direction(&worldtocamera, normal);
+-    const float opaque_fraction = (total_weight > 0.0f) ? (sum_weight / total_weight) : 1.0f;
+ 
+     denoising_normal = ensure_finite(denoising_normal * opaque_fraction * feature_weight *
+                                      average(denoising_feature_throughput));
+@@ -166,26 +261,29 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+     film_write_pass_spectrum(buffer + kernel_data.film.pass_denoising_albedo, denoising_albedo);
+   }
+ 
+-  if (is_first_bounce) {
+-    if (kernel_data.film.pass_denoising_roughness != PASS_UNUSED) {
+-      const float denoising_roughness = ensure_finite(specular_roughness *
+-                                                      average(denoising_feature_throughput));
+-      film_write_pass_float(buffer + kernel_data.film.pass_denoising_roughness,
+-                            denoising_roughness);
+-    }
++  if (kernel_data.film.pass_denoising_roughness != PASS_UNUSED && feature_weight > 0.0f &&
++      (is_first_bounce || follow_reflections))
++  {
++    const float denoising_roughness = ensure_finite(specular_roughness * opaque_fraction *
++                                                    feature_weight *
++                                                    average(denoising_feature_throughput));
++    film_write_pass_float(buffer + kernel_data.film.pass_denoising_roughness,
++                          denoising_roughness);
++  }
+ 
+-    if (kernel_data.film.pass_denoising_specular_albedo != PASS_UNUSED) {
+-      const Spectrum denoising_specular_albedo = ensure_finite(specular_albedo *
+-                                                               denoising_feature_throughput);
+-      film_write_pass_spectrum(buffer + kernel_data.film.pass_denoising_specular_albedo,
+-                               denoising_specular_albedo);
+-    }
++  if (kernel_data.film.pass_denoising_specular_albedo != PASS_UNUSED && feature_weight > 0.0f &&
++      (is_first_bounce || follow_reflections))
++  {
++    const Spectrum denoising_specular_albedo = ensure_finite(specular_albedo * feature_weight *
++                                                             denoising_feature_throughput);
++    film_write_pass_spectrum(buffer + kernel_data.film.pass_denoising_specular_albedo,
++                             denoising_specular_albedo);
++  }
+ 
+-    if (kernel_data.film.pass_denoising_backward_motion != PASS_UNUSED) {
+-      const float3 backward_motion = primitive_motion_vector_backward_depth_delta(kg, sd);
+-      film_write_pass_float3(buffer + kernel_data.film.pass_denoising_backward_motion,
+-                             backward_motion);
+-    }
++  if (is_first_bounce && kernel_data.film.pass_denoising_backward_motion != PASS_UNUSED) {
++    const float3 backward_motion = primitive_motion_vector_backward_depth_delta(kg, sd);
++    film_write_pass_float3(buffer + kernel_data.film.pass_denoising_backward_motion,
++                           backward_motion);
+   }
+ 
+   /* Portion deferred to the next bounce. Specularity uses the feature weight, transparent
+@@ -207,20 +305,27 @@ ccl_device_forceinline void film_write_denoising_features_surface_volume(
+     ccl_global float *ccl_restrict render_buffer)
+ {
+   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+-
+   const bool follow_reflections = (kernel_data.film.denoising_pass_options_flag &
+                                    DENOISING_PASS_FOLLOW_REFLECTIONS) != 0;
++  const bool use_albedo_min_depth = (kernel_data.film.denoising_pass_options_flag &
++                                     DENOISING_PASS_ALBEDO_MIN_DEPTH) != 0;
+   const bool is_first_bounce = INTEGRATOR_STATE(state, path, bounce) == 0;
+ 
+-  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED &&
+-      (is_first_bounce || follow_reflections))
+-  {
+-    const Spectrum denoising_feature_throughput = INTEGRATOR_STATE(
+-        state, path, denoising_feature_throughput);
+-
+-    const float denoising_depth = denoising_depth_compute(
+-        kg, state, sd, denoising_feature_throughput, follow_reflections);
+-    film_write_pass_float(buffer + kernel_data.film.pass_denoising_depth, denoising_depth);
++  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED) {
++    if (use_albedo_min_depth) {
++      if (is_first_bounce) {
++        const float denoising_depth = denoising_depth_compute(kg, sd);
++        film_write_pass_float_min_positive(buffer + kernel_data.film.pass_denoising_depth,
++                                           denoising_depth);
++      }
++    }
++    else if (is_first_bounce || follow_reflections) {
++      const Spectrum denoising_feature_throughput = INTEGRATOR_STATE(
++          state, path, denoising_feature_throughput);
++      const float denoising_depth = denoising_depth_compute_accumulated(
++          kg, state, sd, denoising_feature_throughput, follow_reflections);
++      film_write_pass_float(buffer + kernel_data.film.pass_denoising_depth, denoising_depth);
++    }
+   }
+ }
+ 
+@@ -266,10 +371,23 @@ ccl_device_forceinline void film_write_denoising_features_background(
+ 
+   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+ 
+-  if (kernel_data.film.pass_denoising_depth != PASS_UNUSED) {
++  /* When MetalFX min-depth is active, leave pass_denoising_depth untouched on background hits so
++   * mixed foreground/sky pixels keep their closest positive surface depth without FLT_MAX
++   * clobbering (pure-sky pixels remain 0.0f). Otherwise preserve upstream FLT_MAX background write
++   * for OIDN / EXR Denoising Depth pass consumers. */
++  const bool use_albedo_min_depth = (kernel_data.film.denoising_pass_options_flag &
++                                     DENOISING_PASS_ALBEDO_MIN_DEPTH) != 0;
++  if (!use_albedo_min_depth && kernel_data.film.pass_denoising_depth != PASS_UNUSED) {
+     film_overwrite_pass_float(buffer + kernel_data.film.pass_denoising_depth, FLT_MAX);
+   }
+ 
++  if (kernel_data.film.pass_denoising_roughness != PASS_UNUSED) {
++    const Spectrum denoising_feature_throughput = INTEGRATOR_STATE(
++        state, path, denoising_feature_throughput);
++    const float bg_roughness = ensure_finite(average(denoising_feature_throughput));
++    film_write_pass_float(buffer + kernel_data.film.pass_denoising_roughness, bg_roughness);
++  }
++
+   /* 'pass_denoising_albedo' is written by 'film_write_emission_or_background_pass' */
+ }
+ #endif /* __DENOISING_FEATURES__ */
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index 54f3f4a8..d7c3b18b 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -464,6 +464,9 @@ enum DenoisingPassFlag {
+   DENOISING_PASS_FOLLOW_REFLECTIONS = (1 << 0),
+   /* Whether to use roughness-based weighting for the albedo or split by the BSDF type. */
+   DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING = (1 << 1),
++  /* Whether PASS_DENOISING_DEPTH stores wait-free minimum positive camera-Z depth for MetalFX
++   * (disabled on non-MetalFX / OIDN / EXR passes so Cycles sample-count division stays exact). */
++  DENOISING_PASS_ALBEDO_MIN_DEPTH = (1 << 2),
+ };
+ 
+ /* Closure Filter */
+diff --git a/intern/cycles/scene/film.cpp b/intern/cycles/scene/film.cpp
+index 980cb48b..fe8ca4db 100644
+--- a/intern/cycles/scene/film.cpp
++++ b/intern/cycles/scene/film.cpp
+@@ -14,6 +14,10 @@
+ #include "scene/stats.h"
+ #include "scene/tables.h"
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++#  include "device/metal/albedo_metalfx_denoiser.h"
++#endif
++
+ #include "util/log.h"
+ #include "util/math.h"
+ #include "util/math_cdf.h"
+@@ -475,6 +479,16 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
+   if (denoising_pass_use_albedo_roughness_weighting) {
+     kfilm->denoising_pass_options_flag |= DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING;
+   }
++#if defined(WITH_METAL) && defined(__APPLE__)
++  if (scene && scene->integrator && scene->integrator->get_use_denoise() &&
++      scene->integrator->get_denoise_use_gpu() &&
++      scene->integrator->get_denoiser_type() != DENOISER_OPTIX && !scene->has_shadow_catcher() &&
++      device && (device->info.type == DEVICE_METAL) && AlbedoMetalFXDenoiser::is_enabled() &&
++      AlbedoMetalFXDenoiser::uses_guide_passes())
++  {
++    kfilm->denoising_pass_options_flag |= DENOISING_PASS_ALBEDO_MIN_DEPTH;
++  }
++#endif
+ 
+   clear_modified();
+ }
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index 0d0d1a3b..b4ce695a 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -507,7 +507,10 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     film_passes_changed = true;
+   }
+ 
+-  if (metalfx_enabled && !has_shadow_catcher && AlbedoMetalFXDenoiser::uses_guide_passes()) {
++  const bool metalfx_min_depth = metalfx_enabled && !has_shadow_catcher &&
++                                 AlbedoMetalFXDenoiser::uses_guide_passes();
++  if (metalfx_min_depth) {
++    dscene->data.film.denoising_pass_options_flag |= DENOISING_PASS_ALBEDO_MIN_DEPTH;
+     DenoiserPassMask required_passes = DENOISER_PASS_METALFX_GUIDE_MASK;
+     if (AlbedoMetalFXDenoiser::configured_motion_pass()) {
+       required_passes |= DENOISER_PASS_BACKWARD_MOTION;
+@@ -517,6 +520,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+       film_passes_changed = true;
+     }
+   }
++  else {
++    dscene->data.film.denoising_pass_options_flag &= ~DENOISING_PASS_ALBEDO_MIN_DEPTH;
++  }
+   if (film_passes_changed && scene && scene->film) {
+     scene->film->tag_modified();
+     scene->film->update_passes(scene);
+@@ -635,10 +641,25 @@ AdaptiveSampling Integrator::get_adaptive_sampling() const
+   }
+ #endif
+ 
++#if defined(WITH_METAL) && defined(__APPLE__)
++  /* Allow adaptive sampling with single-frame MetalFX upscaling (albedo_metalfx_unpack_denoised
++   * normalizes each reduced-res pixel by PASS_SAMPLE_COUNT while pack outputs num_samples-scaled
++   * HDR). Disable adaptive sampling during multi-subframe Halton temporal loops so every microframe
++   * traces uniform SPP cleanly. */
++  const int metalfx_subframes = AlbedoMetalFXDenoiser::configured_subframes();
++  const bool allow_metalfx_adaptive_upscale = allow_metalfx_upscale && (metalfx_subframes <= 1);
++  if (metalfx_enabled && metalfx_subframes > 1) {
++    adaptive_sampling.use = false;
++  }
++  else if (use_denoise && effective_upscale_factor != 1.0f && !allow_metalfx_adaptive_upscale) {
++    adaptive_sampling.use = false;
++  }
++#else
+   /* Disable sample count pass with upscaling. */
+   if (use_denoise && effective_upscale_factor != 1.0f) {
+     adaptive_sampling.use = false;
+   }
++#endif
+ 
+   if (!adaptive_sampling.use) {
+     return adaptive_sampling;
