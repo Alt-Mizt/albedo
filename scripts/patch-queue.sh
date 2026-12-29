@@ -15,8 +15,10 @@ verify_queue() (
   fi
   if [[ $mode == prefix ]]; then
     # Caller has checked that the real index matches HEAD. Preserve its stat cache.
+    # Prebuilt libraries can be plain directories occupying gitlink paths.
+    # Check all tracked source files while leaving external dependencies alone.
     cp "$idx" "$GIT_INDEX_FILE"
-    if queue_git diff --quiet --; then prefix=0; fi
+    if queue_git diff --ignore-submodules=all --quiet --; then prefix=0; fi
   else
     queue_git read-tree HEAD
   fi
@@ -35,7 +37,7 @@ verify_queue() (
     fi
     queue_git apply --cached --check "$patch"
     queue_git apply --cached "$patch"
-    if [[ $mode == prefix && $prefix == -1 ]] && queue_git diff --quiet --; then
+    if [[ $mode == prefix && $prefix == -1 ]] && queue_git diff --ignore-submodules=all --quiet --; then
       prefix=$((i + 1))
       base=$(queue_git write-tree)
     fi
