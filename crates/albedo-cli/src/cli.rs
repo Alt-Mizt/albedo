@@ -1033,8 +1033,62 @@ pub struct SyncArgs {
     pub action: SyncCommand,
 }
 
+#[derive(Debug, Args)]
+pub struct BurstEngine {
+    /// Blender executable matching every worker.
+    #[arg(long)]
+    pub blender: PathBuf,
+    /// Path to the bundled config.ocio and its self-contained data directory.
+    #[arg(long)]
+    pub ocio: PathBuf,
+    #[arg(long, default_value = "worker/albedo_worker/distributed_worker.py")]
+    pub worker: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SyncCommand {
+    /// Compute a packed scene digest for explicit node approval.
+    Fingerprint {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Run a trusted loopback CPU Cycles node for one approved packed scene.
+    Node {
+        #[command(flatten)]
+        engine: BurstEngine,
+        #[arg(long)]
+        bind: std::net::SocketAddr,
+        #[arg(long)]
+        root: PathBuf,
+        /// XXH3-128 scene digest from sync fingerprint.
+        #[arg(long)]
+        approve: albedo_sync::ChunkHash,
+    },
+    /// Render disjoint sample ranges and merge to bottom-up linear RGB f32 LE.
+    Burst {
+        #[command(flatten)]
+        engine: BurstEngine,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Comma-separated loopback addresses or private tunnel endpoints.
+        #[arg(long, value_delimiter = ',', required = true)]
+        nodes: Vec<std::net::SocketAddr>,
+        /// Dispatch independent CPU nodes concurrently.
+        #[arg(long)]
+        parallel: bool,
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long)]
+        samples: u32,
+        #[arg(long, default_value_t = 0)]
+        seed: u32,
+        #[arg(long, default_value_t = 1, allow_hyphen_values = true)]
+        frame: i32,
+    },
     /// Run a content-defined FastCDC + XXH3-128 delta sync TCP server.
     Serve {
         /// TCP socket address to bind (default `127.0.0.1:7447`).

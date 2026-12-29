@@ -5,6 +5,7 @@
 //! deduplicated transfer deltas, verifies every chunk and reconstructed file bit-for-bit,
 //! and streams only missing unique chunks over length-prefixed TCP connections.
 
+pub mod burst;
 pub mod chunker;
 pub mod delta;
 pub mod store;

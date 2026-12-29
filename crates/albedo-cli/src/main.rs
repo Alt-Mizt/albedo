@@ -29,6 +29,7 @@ use albedo_proto::{
     SceneSkeletonParams, SessionCloseParams, SessionOpenParams, SolveDifferentiableParams,
     SolveLightingParams, UnixRpcClient, VerifyParams, default_socket_path,
 };
+use albedo_sync::burst::{Engine, Frame, Node, render};
 use albedo_sync::{ChunkStore, FastCdcChunker, SyncClient, SyncServer, diff_manifests};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -445,6 +446,58 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         },
         Commands::Sync(SyncArgs { action }) => match action {
+            SyncCommand::Fingerprint { file } => {
+                let scene = albedo_sync::chunk_file(&file).map_err(|e| e.to_string())?;
+                print_json(
+                    &json!({"scene": scene.file_hash, "bytes": scene.total_bytes}),
+                    compact,
+                )
+            }
+            SyncCommand::Node {
+                engine,
+                bind,
+                root,
+                approve,
+            } => Node {
+                blender: engine.blender,
+                worker: engine.worker,
+                ocio: engine.ocio,
+                root,
+                approved: approve,
+            }
+            .serve(bind)
+            .map_err(|e| e.to_string()),
+            SyncCommand::Burst {
+                engine,
+                file,
+                output,
+                nodes,
+                parallel,
+                width,
+                height,
+                samples,
+                seed,
+                frame,
+            } => {
+                let engine = Engine::read(&engine.blender, &engine.worker, &engine.ocio)
+                    .map_err(|e| e.to_string())?;
+                let report = render(
+                    &file,
+                    engine,
+                    Frame {
+                        width,
+                        height,
+                        samples,
+                        seed,
+                        frame,
+                    },
+                    &nodes,
+                    parallel,
+                    &output,
+                )
+                .map_err(|e| e.to_string())?;
+                print_json(&json!(report), compact)
+            }
             SyncCommand::Serve {
                 bind,
                 store_dir,
