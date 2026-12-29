@@ -6,6 +6,7 @@ The latter replaces the current scene.
 """
 
 import argparse
+from dataclasses import replace
 import filecmp
 import json
 from pathlib import Path
@@ -13,7 +14,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "worker"))
-from albedo_worker.cow_store import Store, materialize, restore_private, scene_edit
+from albedo_worker.cow_store import Revision, Store, materialize, restore_private, scene_edit
 
 
 def check_bindings(store, folder):
@@ -62,6 +63,23 @@ def run(helper, scene_path):
         store = Store(tmp, helper, "street")
         primary = store.checkpoint("primary", scene_path)
         director = store.commit("director", {"camera/lens_mm": b"51"}, base=primary)
+        shared = store.read("director", share=director)
+        assert shared.assets["camera/lens_mm"] is director.assets["camera/lens_mm"]
+        wrong = {**director.assets, "camera/lens_mm": b"99"}
+        for altered in (
+            replace(director, assets=wrong),
+            Revision(director.project, director.branch, director.root, wrong, director.hashes),
+        ):
+            for operation in (
+                lambda: store.read("director", share=altered),
+                lambda: store.commit("director", {}, base=altered),
+            ):
+                try:
+                    operation()
+                except ValueError:
+                    continue
+                raise AssertionError("mismatched local bytes accepted under a durable hash")
+        assert store.read("director") == director
         resource = store.commit("test", {
             "mesh/car": b"vertex data", "texture/0": b"texels", "material/Paint": b"black",
         }, base=director)
@@ -84,7 +102,8 @@ def run(helper, scene_path):
         assert restarted.read("primary") == primary
         roundtrip = materialize(restored, Path(tmp) / "roundtrip.blend")
         assert filecmp.cmp(roundtrip, scene_path, shallow=False)
-        report = {"roundtrip_equal": True, "stale_rejected": True, "director": director.root}
+        report = {"roundtrip_equal": True, "stale_rejected": True,
+                  "mismatched_revision_rejected": True, "director": director.root}
         if "bpy" in sys.modules:
             scene = restore_private(restored, Path(tmp) / "camera.blend")
             assert scene.camera.data.lens == 51.0

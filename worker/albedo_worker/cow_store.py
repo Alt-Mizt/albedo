@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,13 +22,25 @@ from types import MappingProxyType
 from typing import Mapping
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Revision:
     project: str
     branch: str
     root: str
     assets: Mapping[str, bytes]
     hashes: Mapping[str, str]
+    # Bound only after a successful helper response. dataclasses.replace()
+    # and public construction intentionally leave this field unset.
+    _issued: tuple | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _identity(self):
+        return self.project, self.branch, self.root, self.assets, self.hashes
+
+
+def _require_issued(revision: Revision):
+    if (type(revision) is not Revision or revision._issued is None
+            or any(a is not b for a, b in zip(revision._issued, revision._identity(), strict=True))):
+        raise ValueError("expected an unchanged revision from Store.read or Store.commit")
 
 
 class Store:
@@ -90,15 +102,18 @@ class Store:
             hashes[name] = entry["hash"]
         if assets.keys() != hashes.keys():
             raise ValueError("checkpoint resources differ from the submitted edit")
-        return Revision(
+        revision = Revision(
             self.project, record["label"], record["root_hash"],
             MappingProxyType(assets), MappingProxyType(hashes),
         )
+        object.__setattr__(revision, "_issued", revision._identity())
+        return revision
 
     def read(self, branch: str, *, share: Revision | None = None) -> Revision:
         """Verify the durable revision. Reuse matching bytes of a live revision."""
         known = {}
         if share is not None:
+            _require_issued(share)
             if share.project != self.project:
                 raise ValueError("cannot share across projects")
             known = {digest: share.assets[k] for k, digest in share.hashes.items()}
@@ -112,8 +127,10 @@ class Store:
     def commit(self, branch: str, edits: Mapping[str, bytes | None], *,
                base: Revision | None = None) -> Revision:
         """Create, advance or fork. A None payload deletes an existing key."""
-        if base is not None and base.project != self.project:
-            raise ValueError("cannot fork across projects")
+        if base is not None:
+            _require_issued(base)
+            if base.project != self.project:
+                raise ValueError("cannot fork across projects")
         assets = {} if base is None else dict(base.assets)
         expected = base.root if base and base.branch == branch else None
         fork = base.root if base and base.branch != branch else None
@@ -143,7 +160,8 @@ class Store:
     def checkpoint(self, branch: str, path, *, base: Revision | None = None) -> Revision:
         """Snapshot a closed file. Reuse unchanged pages, drop obsolete scene overrides."""
         edits = {}
-        if base:
+        if base is not None:
+            _require_issued(base)
             edits.update({key: None for key in base.assets
                           if key.startswith(("scene/blend/", "mesh/", "texture/", "material/"))
                           or key == "camera/lens_mm"})
@@ -159,6 +177,7 @@ class Store:
 
 def materialize(revision: Revision, destination) -> Path:
     """Reconstruct exact source bytes at a *new* path before applying overrides."""
+    _require_issued(revision)
     path = Path(destination)
     keys = sorted(key for key in revision.assets if key.startswith("scene/blend/"))
     if not keys or any(k != f"scene/blend/{i:08d}" for i, k in enumerate(keys)):
