@@ -1,5 +1,7 @@
 //! Content-addressed `XXH3-128` Merkle blob and scene-branch DAG store for Albedo.
 
+pub mod revision;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -197,15 +199,24 @@ impl AlbedoStore {
             fs::create_dir_all(parent)?;
         }
 
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // An interrupted writer can leave an orphan after its PID is recycled.
+        // Never unlink a temporary file unless this writer created it.
         let pid = std::process::id();
-        let tmp_path = self.tmp_dir.join(format!("{pid}-{seq}.tmp"));
-
-        let write_result = (|| -> Result<(), StoreError> {
-            let mut file = OpenOptions::new()
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = self.tmp_dir.join(format!("{pid}-{seq}.tmp"));
+            match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp_path)?;
+                .open(&tmp_path)
+            {
+                Ok(file) => break (tmp_path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let write_result = (|| -> Result<(), StoreError> {
             file.write_all(data)?;
             file.sync_all()?;
             drop(file);
