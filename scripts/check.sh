@@ -17,7 +17,7 @@ echo "==> [4/6] Python syntax & bytecode check (worker + tests)"
 python3 -m compileall -q worker tests
 
 echo "==> [5/6] Native Apple Silicon MetalFX build check"
-if [[ "$(uname -s)-$(uname -m)" == "Darwin-arm64" && -x "native/albedo-metalfx/build.sh" ]]; then
+if [[ "$(uname -s)-$(uname -m)" == "Darwin-arm64" ]]; then
   ./native/albedo-metalfx/build.sh
   ./native/albedo-metalfx/bin/albedo-metalfx info
 else
@@ -27,7 +27,7 @@ fi
 echo "==> [6/6] Blender 5.2 C++/Metal patch queue dry-run check"
 BLENDER_SRC="${BLENDER_SRC:-}"
 if [[ -z "$BLENDER_SRC" ]]; then
-  for cand in "$HOME/Development/blender" "$ROOT/../blender"; do
+  for cand in "$HOME/Development/blender" "$ROOT/../blender" "$HOME/.gemini/antigravity/scratch/blender"; do
     if [[ -e "$cand/.git" ]]; then
       BLENDER_SRC="$cand"
       break

@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  BLENDER_BRANCH: blender-v5.2-release
+  BLENDER_BRANCH: v5.2.6
   BLENDER_REPO: https://projects.blender.org/blender/blender.git
 
 jobs:
@@ -37,15 +37,10 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/blender"
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
-          patches=("$PWD"/patches/blender-5.2/*.patch)
-          test "${#patches[@]}" -eq 23
-          for patch in "${patches[@]}"; do
-            git -C "$src" apply --check "$patch"
-          done
           ./scripts/build-patched-blender.sh --blender-src "$src" --apply-only
-          for patch in "${patches[@]}"; do
-            git -C "$src" apply --reverse --check "$patch"
-          done
+          # The staged private index must now match the complete queue.
+          ./scripts/build-patched-blender.sh --blender-src "$src" --dry-run --apply-only |
+            grep -F 'pending: 0'
       - run: cargo test --workspace
       - run: python3 -m compileall worker tests
 
@@ -90,7 +85,8 @@ jobs:
           src="$RUNNER_TEMP/blender"
           GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$BLENDER_BRANCH" "$BLENDER_REPO" "$src"
           git -C "$src" config lfs.fetchexclude 'tests/**'
-          make -C "$src" update
+          (cd "$src" && python3 -B build_files/utils/make_update.py --no-blender)
+          git -C "$src" lfs pull --exclude='tests/**'
       - name: Compile, install and record the build
         shell: bash
         run: |

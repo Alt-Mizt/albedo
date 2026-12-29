@@ -9,7 +9,7 @@ verify_queue() (
   export GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects"
   export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
   queue_git() { git --no-optional-locks -c "lfs.storage=$scratch/lfs" -C "$src" "$@"; }
-  if [[ $(queue_git rev-parse HEAD) != 7ff2de0bb2c1* ]]; then
+  if [[ $(queue_git rev-parse HEAD) != 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f ]]; then
     echo "Expected Blender 5.2.6 at 7ff2de0bb2c1" >&2
     exit 1
   fi
@@ -21,8 +21,8 @@ verify_queue() (
     queue_git read-tree HEAD
   fi
   local queue=("$root"/patches/blender-5.2/*.patch)
-  if (( ${#queue[@]} < 38 )); then
-    echo 'Incomplete Blender patch queue (need at least 0001..0038)' >&2
+  if (( ${#queue[@]} < 43 )); then
+    echo 'Incomplete Blender patch queue (need at least 0001..0043)' >&2
     exit 1
   fi
   for i in "${!queue[@]}"; do
