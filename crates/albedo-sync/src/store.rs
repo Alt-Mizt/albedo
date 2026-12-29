@@ -60,6 +60,22 @@ impl ChunkStore {
         self.chunk_path(hash).is_file()
     }
 
+    /// A cache hit must still be readable and match the requested digest.
+    /// Size-check first so a damaged file cannot trigger a large allocation.
+    pub(crate) fn verified(&self, hash: &ChunkHash, size: usize) -> SyncResult<bool> {
+        match fs::metadata(self.chunk_path(hash)) {
+            Ok(meta) if meta.len() != size as u64 => return Ok(false),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+        match self.get(hash) {
+            Ok(data) => Ok(data.len() == size),
+            Err(SyncError::ChunkNotFound(_) | SyncError::HashMismatch { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Return `true` if raw 16-byte hash `bytes` is currently cached on disk.
     pub fn has_raw(&self, bytes: &[u8; 16]) -> bool {
         self.has(&ChunkHash::from(*bytes))
@@ -79,7 +95,7 @@ impl ChunkStore {
         }
 
         let target = self.chunk_path(hash);
-        if target.is_file() {
+        if self.verified(hash, bytes.len())? {
             return Ok(false);
         }
 
@@ -87,32 +103,35 @@ impl ChunkStore {
             fs::create_dir_all(parent)?;
         }
 
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.tmp_dir.join(format!(
-            "{}.{}.{}.tmp",
-            hash.to_hex(),
-            std::process::id(),
-            seq
-        ));
-
-        let write_result = (|| -> SyncResult<()> {
-            let mut file = OpenOptions::new()
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = self.tmp_dir.join(format!(
+                "{}.{}.{}.tmp",
+                hash.to_hex(),
+                std::process::id(),
+                seq
+            ));
+            match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(bytes)?;
-            file.flush()?;
-            Ok(())
-        })();
+                .open(&tmp_path)
+            {
+                Ok(file) => break (tmp_path, file),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
+        let write_result = file.write_all(bytes).and_then(|()| file.flush());
+        drop(file);
 
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+            return Err(err.into());
         }
 
         if let Err(err) = fs::rename(&tmp_path, &target) {
             let _ = fs::remove_file(&tmp_path);
-            if target.is_file() {
+            if self.verified(hash, bytes.len())? {
                 return Ok(false);
             }
             return Err(SyncError::Io(err));

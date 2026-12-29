@@ -6,9 +6,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,29 @@ fn setup(s: &TcpStream) -> SyncResult<()> {
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
     s.set_nodelay(true)?;
     Ok(())
+}
+
+// Socket timeouts alone can be extended indefinitely by slow partial transfers.
+fn bounded<T>(
+    s: &mut TcpStream,
+    limit: Duration,
+    operation: impl FnOnce(&mut TcpStream) -> SyncResult<T>,
+) -> SyncResult<T> {
+    let abort = s.try_clone()?;
+    thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            if matches!(
+                wait.recv_timeout(limit),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = abort.shutdown(Shutdown::Both);
+            }
+        })?;
+        let result = operation(s);
+        drop(done);
+        result
+    })
 }
 
 fn digest(path: &Path) -> SyncResult<ChunkHash> {
@@ -190,6 +213,61 @@ fn decode(data: &[u8]) -> impl Iterator<Item = f32> + '_ {
         .map(f32::from_le_bytes)
 }
 
+struct Reap<'a>(&'a mut Child);
+
+impl Drop for Reap<'_> {
+    fn drop(&mut self) {
+        // Child::kill is a no-op after try_wait has collected the status.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for_render(child: &mut Child, socket: &TcpStream, offset: u32) -> SyncResult<()> {
+    let child = Reap(child);
+    eprintln!("BURST_CHILD {} {}", child.0.id(), offset);
+    let start = Instant::now();
+    socket.set_nonblocking(true)?;
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            socket.set_nonblocking(false)?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(invalid(format!("Cycles worker exited {status}")))
+            };
+        }
+        if start.elapsed() >= TIMEOUT {
+            return Err(invalid("Cycles worker timed out"));
+        }
+        // No more data is permitted after the last requested chunk.
+        match socket.peek(&mut [0]) {
+            Ok(0) => return Err(invalid("coordinator disconnected")),
+            Ok(_) => return Err(invalid("unexpected bytes after scene transfer")),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e.into()),
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn scratch(root: &Path) -> SyncResult<PathBuf> {
+    // A recycled PID may have left unfinished work. Never reuse or delete it.
+    for seq in 0..=u32::MAX {
+        let path = root.join(format!("render-{}-{seq}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(invalid("exhausted render scratch names"))
+}
+
 pub struct Node {
     pub blender: PathBuf,
     pub worker: PathBuf,
@@ -210,7 +288,23 @@ impl Node {
         let listener = TcpListener::bind(addr)?;
         eprintln!("BURST_LISTEN {}", listener.local_addr()?);
         for stream in listener.incoming() {
-            if let Err(err) = self.handle(&mut stream?, &mut store, engine) {
+            let mut socket = match stream {
+                Ok(socket) => socket,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if let Err(err) = bounded(&mut socket, TIMEOUT + Duration::from_secs(30), |s| {
+                self.handle(s, &mut store, engine)
+            }) {
                 eprintln!("burst request failed: {err}");
             }
         }
@@ -236,11 +330,14 @@ impl Node {
             ));
         }
         let mut missing = HashSet::new();
-        let needed: Vec<_> = scene
-            .chunks
-            .iter()
-            .filter(|c| !store.has(&c.hash) && missing.insert(c.hash))
-            .collect();
+        let mut needed = Vec::new();
+        let mut seen = HashSet::new();
+        for chunk in &scene.chunks {
+            if seen.insert(chunk.hash) && !store.verified(&chunk.hash, chunk.len as usize)? {
+                missing.insert(chunk.hash);
+                needed.push(chunk);
+            }
+        }
         put(s, &needed.iter().map(|c| c.hash).collect::<Vec<_>>())?;
         for c in needed {
             let mut bytes = vec![0; c.len as usize];
@@ -249,8 +346,7 @@ impl Node {
         }
         // Never consume a peer-supplied path. Each worker process owns a
         // different scratch directory even when its chunk cache is shared.
-        let path = self.root.join(format!("render-{}", std::process::id()));
-        fs::create_dir(&path)?;
+        let path = scratch(&self.root)?;
         let result = (|| -> SyncResult<()> {
             let blend = path.join("scene.blend");
             reconstruct_from_store(&scene, &missing, store, &blend)?;
@@ -281,23 +377,7 @@ impl Node {
                 .env("OCIO", self.ocio.canonicalize()?)
                 .stdin(Stdio::null())
                 .spawn()?;
-            eprintln!("BURST_CHILD {} {}", child.id(), lease.offset);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) if status.success() => break,
-                    Ok(Some(status)) => {
-                        return Err(invalid(format!("Cycles worker exited {status}")));
-                    }
-                    Ok(None) if start.elapsed() < TIMEOUT => {
-                        thread::sleep(Duration::from_millis(25))
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(invalid("Cycles worker unavailable or timed out"));
-                    }
-                }
-            }
+            wait_for_render(&mut child, s, lease.offset)?;
             if Engine::read(&self.blender, &self.worker, &self.ocio)? != engine {
                 return Err(invalid("engine, worker or OCIO changed during service"));
             }
@@ -339,42 +419,44 @@ impl Source<'_> {
         let start = Instant::now();
         let mut s = TcpStream::connect_timeout(&node, Duration::from_secs(5))?;
         setup(&s)?;
-        put(&mut s, &(lease, &self.index.manifest))?;
-        let need: Vec<ChunkHash> = get(&mut s)?;
-        let mut sent = HashSet::new();
-        let mut file = File::open(self.path)?;
-        let mut transfer_bytes = 0;
-        for hash in need {
-            if !sent.insert(hash) {
-                return Err(invalid("duplicate chunk request"));
+        bounded(&mut s, TIMEOUT + Duration::from_secs(30), |s| {
+            put(s, &(lease, &self.index.manifest))?;
+            let need: Vec<ChunkHash> = get(s)?;
+            let mut sent = HashSet::new();
+            let mut file = File::open(self.path)?;
+            let mut transfer_bytes = 0;
+            for hash in need {
+                if !sent.insert(hash) {
+                    return Err(invalid("duplicate chunk request"));
+                }
+                let span = self
+                    .index
+                    .spans
+                    .get(&hash)
+                    .ok_or(SyncError::ChunkNotFound(hash))?;
+                let mut b = vec![0; span.len as usize];
+                file.seek(SeekFrom::Start(span.offset))?;
+                file.read_exact(&mut b)?;
+                s.write_all(&b)?;
+                transfer_bytes += u64::from(span.len);
             }
-            let span = self
-                .index
-                .spans
-                .get(&hash)
-                .ok_or(SyncError::ChunkNotFound(hash))?;
-            let mut b = vec![0; span.len as usize];
-            file.seek(SeekFrom::Start(span.offset))?;
-            file.read_exact(&mut b)?;
-            s.write_all(&b)?;
-            transfer_bytes += u64::from(span.len);
-        }
-        let header: ResultHeader = get(&mut s)?;
-        let mut data = vec![0; lease.frame.bytes()];
-        s.read_exact(&mut data)?;
-        verify(lease, &header, &data)?;
-        Ok((
-            Receipt {
-                node,
-                offset: lease.offset,
-                length: lease.length,
-                transfer_bytes,
-                render_ms: header.render_ms,
-                total_ms: start.elapsed().as_millis() as u64,
-                rgb: header.rgb,
-            },
-            data,
-        ))
+            let header: ResultHeader = get(s)?;
+            let mut data = vec![0; lease.frame.bytes()];
+            s.read_exact(&mut data)?;
+            verify(lease, &header, &data)?;
+            Ok((
+                Receipt {
+                    node,
+                    offset: lease.offset,
+                    length: lease.length,
+                    transfer_bytes,
+                    render_ms: header.render_ms,
+                    total_ms: start.elapsed().as_millis() as u64,
+                    rgb: header.rgb,
+                },
+                data,
+            ))
+        })
     }
 }
 
@@ -588,6 +670,51 @@ mod tests {
         assert!(verify(lease, &header, &b).is_err());
         header.rgb = ChunkHash::from_bytes(&b);
         assert!(verify(lease, &header, &b).is_err());
+    }
+
+    #[test]
+    fn lease_deadline_interrupts_a_partial_transfer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[0, 0]).unwrap();
+        let start = Instant::now();
+        let result = bounded(&mut socket, Duration::from_millis(50), get::<Lease>);
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_disconnect_reaps_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        drop(client);
+        let outcome = wait_for_render(&mut child, &socket, 0);
+        assert!(outcome.is_err());
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn scratch_collisions_are_preserved_and_invalid_cache_entries_can_be_repaired() {
+        let root = scratch(&std::env::temp_dir()).unwrap();
+        let orphan = scratch(&root).unwrap();
+        let other = scratch(&root).unwrap();
+        assert_ne!(other, orphan);
+        assert!(orphan.is_dir());
+        let mut store = ChunkStore::open(&other).unwrap();
+        let hash = store.put_bytes(b"good").unwrap();
+        fs::write(store.chunk_path(&hash), b"xxxx").unwrap();
+        assert!(!store.verified(&hash, 4).unwrap());
+        assert!(store.put(&hash, b"good").unwrap());
+        assert!(store.verified(&hash, 4).unwrap());
+        assert!(!store.put(&hash, b"good").unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

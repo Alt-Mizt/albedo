@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import struct
 import subprocess
 import sys
@@ -154,6 +155,15 @@ def audit(args):
     manifest = json.loads(subprocess.check_output(cli + ["fingerprint"] + file_args))
     if not 0 < manifest["bytes"] <= 2**31:
         raise ValueError("Use a packed scene up to 2 GiB")
+
+    # Three caches, two reconstructed scenes after the victim dies, chunk
+    # filesystem overhead and complete output films. All live on this volume.
+    if not (4 <= args.width <= 65536 and 4 <= args.height <= 65536
+            and args.width * args.height <= 2**24 and 3 <= args.samples <= 2**24):
+        raise ValueError("Invalid audit dimensions or sample count")
+    estimate = 7 * manifest["bytes"] + 128 * args.width * args.height + (128 << 20)
+    if estimate > (8 << 30) or shutil.disk_usage(out).free < (15 << 30) + estimate:
+        raise OSError("Insufficient disk headroom for the complete loopback audit")
 
     with ExitStack() as stack:
         cache = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=out)))
