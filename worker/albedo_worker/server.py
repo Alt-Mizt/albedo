@@ -742,7 +742,9 @@ class AlbedoWorkerServer:
     def _handle_scene_inspect(self, params: dict[str, Any]) -> dict[str, Any]:
         sess, sc = self._ensure_session_scene(params.get("session"))
         include_materials = bool(params.get("include_materials", True))
-        res = inspect_scene(sc, include_materials=include_materials)
+        res = inspect_scene(
+            sc, include_materials=include_materials, fast_meshes=os.getenv("ALBEDO_FAIR_GPU") == "1"
+        )
         res["scene_revision"] = sess.scene_revision
         return res
 

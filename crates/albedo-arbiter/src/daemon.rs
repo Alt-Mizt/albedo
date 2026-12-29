@@ -729,11 +729,28 @@ fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
-fn canonical_params_key(session_id: &str, method: &str, params: &Value) -> (u64, String) {
+fn canonical_params_key(
+    session_id: &str,
+    method: &str,
+    params: &Value,
+    share_inspections: bool,
+) -> (u64, String) {
     let mut normalized = canonicalize_json(params);
     if let Value::Object(ref mut map) = normalized {
         map.insert("session".to_owned(), Value::String(session_id.to_owned()));
         map.remove("bypass_cache");
+        // Only the built-in scene inspector has this caller-independent contract.
+        // Preserve the original RPC and all identity fields for permission checks.
+        // Unknown options, custom workers and every mutation keep their own keys.
+        if share_inspections
+            && method == METHOD_SCENE_INSPECT
+            && map.get("agent_id").is_some_and(Value::is_string)
+            && map
+                .keys()
+                .all(|k| matches!(k.as_str(), "session" | "agent_id" | "include_materials"))
+        {
+            map.remove("agent_id");
+        }
     }
     let serialized = serde_json::to_string(&normalized).unwrap_or_else(|_| "{}".to_owned());
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -781,12 +798,14 @@ struct ReadCacheState {
 /// (`scene.skeleton`, `scene.inspect`, `scene.impact`, `scene.memory_audit`, `verify`).
 struct ReadOnlyCache {
     inner: Mutex<ReadCacheState>,
+    share_inspections: bool,
 }
 
 impl ReadOnlyCache {
-    fn new() -> Self {
+    fn new(share_inspections: bool) -> Self {
         Self {
             inner: Mutex::new(ReadCacheState::default()),
+            share_inspections,
         }
     }
 
@@ -814,7 +833,8 @@ impl ReadOnlyCache {
         method: &str,
         params: &Value,
     ) -> Option<Value> {
-        let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
+        let (params_hash, canonical_params) =
+            canonical_params_key(session_id, method, params, self.share_inspections);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.pending_global > 0
             || guard
@@ -855,7 +875,8 @@ impl ReadOnlyCache {
         method: &str,
         params: &Value,
     ) -> Option<Value> {
-        let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
+        let (params_hash, canonical_params) =
+            canonical_params_key(session_id, method, params, self.share_inspections);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let rev = Self::current_revision_locked(&guard, worker_id, session_id);
         let key = ReadCacheKey {
@@ -882,7 +903,8 @@ impl ReadOnlyCache {
         params: &Value,
         response: Value,
     ) {
-        let (params_hash, canonical_params) = canonical_params_key(session_id, method, params);
+        let (params_hash, canonical_params) =
+            canonical_params_key(session_id, method, params, self.share_inspections);
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let current_rev = Self::current_revision_locked(&guard, worker_id, session_id);
         if current_rev != expected_revision {
@@ -4061,7 +4083,9 @@ impl ArbiterDaemon {
             exec_latency: Mutex::new(LatencyTracker::default()),
             last_timing: Mutex::new(RpcTimingTelemetry::default()),
             session_metrics: Mutex::new(BTreeMap::new()),
-            read_cache: Arc::new(ReadOnlyCache::new()),
+            read_cache: Arc::new(ReadOnlyCache::new(
+                fair_gpu && matches!(&config.worker_command, WorkerCommand::Blender { .. }),
+            )),
         });
 
         let leases = LeaseManager::new();
@@ -6994,7 +7018,7 @@ if os.path.exists(args.socket):
             exec_latency: Mutex::new(LatencyTracker::default()),
             last_timing: Mutex::new(RpcTimingTelemetry::default()),
             session_metrics: Mutex::new(BTreeMap::new()),
-            read_cache: Arc::new(ReadOnlyCache::new()),
+            read_cache: Arc::new(ReadOnlyCache::new(false)),
         })
     }
 
@@ -9428,6 +9452,89 @@ if os.path.exists(args.socket):
         }
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn fair_inspection_shares_only_identical_reads_on_one_revision() {
+        let a = json!({"session":"city","agent_id":"a","include_materials":false});
+        let b = json!({"session":"city","agent_id":"b","include_materials":false});
+        let answer = json!({"scene_revision":12,"objects":[]});
+        for enabled in [false, true] {
+            let cache = Arc::new(ReadOnlyCache::new(enabled));
+            let read = |params: &Value| {
+                cache.lookup_at_current_rev(0, "city", METHOD_SCENE_INSPECT, params)
+            };
+            cache.insert_if_revision_matches(
+                0,
+                "city",
+                0,
+                METHOD_SCENE_INSPECT,
+                &a,
+                answer.clone(),
+            );
+            assert_eq!(read(&a), Some(answer.clone()));
+            assert_eq!(read(&b), enabled.then(|| answer.clone()));
+            assert!(read(&json!({"agent_id":"b","include_materials":true})).is_none());
+            assert!(
+                cache
+                    .lookup_if_clean(1, "city", METHOD_SCENE_INSPECT, &b)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .lookup_if_clean(0, "other", METHOD_SCENE_INSPECT, &b)
+                    .is_none()
+            );
+
+            let mut scoped_a = a.clone();
+            let mut scoped_b = b.clone();
+            scoped_a["policy"] = json!("private");
+            scoped_b["policy"] = json!("private");
+            cache.insert_if_revision_matches(
+                0,
+                "city",
+                0,
+                METHOD_SCENE_INSPECT,
+                &scoped_a,
+                answer.clone(),
+            );
+            assert!(read(&scoped_b).is_none());
+            cache.insert_if_revision_matches(0, "city", 0, METHOD_VERIFY, &a, answer.clone());
+            assert!(
+                cache
+                    .lookup_at_current_rev(0, "city", METHOD_VERIFY, &b)
+                    .is_none()
+            );
+
+            let mutation = cache.begin_mutation(MutationScope::Session(0, "city".to_owned()));
+            assert!(read(&a).is_none());
+            cache.insert_if_revision_matches(
+                0,
+                "city",
+                0,
+                METHOD_SCENE_INSPECT,
+                &a,
+                answer.clone(),
+            );
+            // An inspect already ahead of the edit may be shared. New arrivals
+            // cannot pass the mutation via the connection-thread cache.
+            assert!(
+                cache
+                    .lookup_if_clean(0, "city", METHOD_SCENE_INSPECT, &b)
+                    .is_none()
+            );
+            mutation.complete(true);
+            cache.insert_if_revision_matches(
+                0,
+                "city",
+                0,
+                METHOD_SCENE_INSPECT,
+                &a,
+                answer.clone(),
+            );
+            assert!(read(&a).is_none());
+            assert!(read(&b).is_none());
+        }
     }
 
     #[test]

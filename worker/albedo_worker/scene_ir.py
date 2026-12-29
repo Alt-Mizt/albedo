@@ -26,7 +26,42 @@ def _round_list(vals: list[float], ndigits: int = 4) -> list[float]:
     return [round(float(v), ndigits) for v in vals]
 
 
-def inspect_scene(scene: bpy.types.Scene, include_materials: bool = True) -> dict[str, Any]:
+def _inspect_evaluated_mesh(obj: bpy.types.Object, evaluated: bpy.types.Object):
+    """Read the current dependency graph once. Never retain mesh data across edits."""
+    if obj.type != "MESH" or evaluated.type != "MESH" or obj.mode != "OBJECT":
+        return None
+    mesh = evaluated.data
+    if mesh is None or mesh.is_editmode or not mesh.vertices:
+        return None
+    # Subdivision wrappers can require explicit conversion to a final mesh.
+    if any(mod.type in {"SUBSURF", "MULTIRES"} for mod in obj.modifiers):
+        return None
+    count = len(mesh.vertices)
+    coords = np.empty((count, 3), dtype=np.float32)
+    mesh.vertices.foreach_get("co", coords.ravel())
+    m = np.array(evaluated.matrix_world, dtype=np.float64)
+    linear = m[:3, :3]
+    offset = m[:3, 3]
+    if np.count_nonzero(linear) == np.count_nonzero(linear.diagonal()):
+        # Axis-aligned transforms preserve extrema, with endpoint reversal for
+        # negative scales. Reduce contiguous coordinates before transforming.
+        axes = np.ascontiguousarray(coords.T)
+        a = axes.min(axis=1) * linear.diagonal()
+        b = axes.max(axis=1) * linear.diagonal()
+        lo, hi = np.minimum(a, b), np.maximum(a, b)
+    else:
+        # Rotation and shear need every vertex, not transformed box corners.
+        world = linear @ coords.T.astype(np.float64, copy=False)
+        lo, hi = world.min(axis=1), world.max(axis=1)
+    polygons = len(mesh.polygons)
+    # An n-gon contributes n - 2 triangles even for a concave boundary.
+    triangles = len(mesh.loops) - 2 * polygons
+    return (lo + offset).tolist(), (hi + offset).tolist(), count, polygons, triangles
+
+
+def inspect_scene(
+    scene: bpy.types.Scene, include_materials: bool = True, *, fast_meshes: bool = False
+) -> dict[str, Any]:
     """Return a compact, structured world skeleton for the active session scene."""
     t0 = time.perf_counter()
     depsgraph = activate_scene(scene)
@@ -40,9 +75,13 @@ def inspect_scene(scene: bpy.types.Scene, include_materials: bool = True) -> dic
     total_curves = 0
 
     for obj in sorted(scene.objects, key=lambda o: o.name):
-        aabb_min, aabb_max = compute_object_world_aabb(obj, depsgraph)
-        dims = [aabb_max[i] - aabb_min[i] for i in range(3)]
         ev_obj = obj.evaluated_get(depsgraph)
+        measured = _inspect_evaluated_mesh(obj, ev_obj) if fast_meshes else None
+        if measured is None:
+            aabb_min, aabb_max = compute_object_world_aabb(obj, depsgraph)
+        else:
+            aabb_min, aabb_max = measured[:2]
+        dims = [aabb_max[i] - aabb_min[i] for i in range(3)]
 
         verts = 0
         polys = 0
@@ -50,7 +89,10 @@ def inspect_scene(scene: bpy.types.Scene, include_materials: bool = True) -> dic
         curves = 0
         mat_names: list[str] = []
 
-        if obj.type == "MESH":
+        if measured is not None:
+            verts, polys, tris = measured[2:]
+            total_tris += tris
+        elif obj.type == "MESH":
             me = ev_obj.to_mesh()
             try:
                 verts = len(me.vertices)
