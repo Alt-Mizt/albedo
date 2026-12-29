@@ -6078,6 +6078,14 @@ def dispatch(method, params):
                 "worker_pid": os.getpid(),
             }
         if method == "render":
+            barrier = params.get("test_barrier")
+            if barrier:
+                open(barrier + ".ready", "w").close()
+                deadline = time.monotonic() + 8
+                while not os.path.exists(barrier + ".release"):
+                    if time.monotonic() >= deadline:
+                        return {"error_code": -32000, "error_message": "render barrier timed out"}
+                    time.sleep(0.005)
             sleep_s = float(params.get("delay_ms", params.get("sleep_ms", 10.0))) / 1000.0
             time.sleep(sleep_s)
             call_log.append(f"render:{params.get('session', 'default')}:{params.get('tag', '')}")
@@ -9322,6 +9330,15 @@ if os.path.exists(args.socket):
         handle.shutdown();
     }
 
+    fn wait_for_barrier(barrier: &Path) {
+        let ready = barrier.with_extension("ready");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "worker never reached barrier");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn busy_worker_blend_open_spills_onto_worker_1_and_respects_idle_and_memory_headroom() {
         // Part A: `--max-workers 2` with ample RAM headroom.
@@ -9362,7 +9379,9 @@ if os.path.exists(args.socket):
             .expect("status idle");
         assert_eq!(st_idle.worker_pool.active_workers, 1);
 
-        // 3) Start a blocking 400ms render on `jozi_shared` (Worker 0).
+        // Hold Worker 0 until Worker 1 has completed its opens and edit.
+        let barrier = env.dir.join("spill");
+        let gate = barrier.clone();
         let render_sock = sock.clone();
         let render_thread = thread::spawn(move || {
             let mut rc = UnixRpcClient::connect(&render_sock).expect("connect render");
@@ -9374,50 +9393,24 @@ if os.path.exists(args.socket):
                     "session": "jozi_shared",
                     "engine": "CYCLES",
                     "output_path": "jozi_spill.png",
-                    "delay_ms": 400.0
+                    "test_barrier": gate
                 }),
             )
             .expect("worker 0 blocking render succeeds")
         });
+        wait_for_barrier(&barrier);
 
-        // Wait deterministically until Worker 0's `heavy_in_flight == 1`.
-        let wait_heavy = Instant::now();
-        while wait_heavy.elapsed() < Duration::from_secs(2) {
-            let heavy = handle
-                .pool
-                .inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .slots
-                .get(&0)
-                .map(|s| s.heavy_in_flight.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if heavy > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        // 4) Concurrent `session.open` for `jozi_branch_2` on `blend_a.blend` MUST spill onto
-        //    Worker 1 and complete WITHOUT waiting for Worker 0's 400ms render!
-        let t_spill = Instant::now();
         let open_spill = client
             .call(
                 METHOD_SESSION_OPEN,
                 json!({"session": "jozi_branch_2", "blend_path": blend_a_str}),
             )
             .expect("spillover session.open succeeds");
-        let spill_ms = t_spill.elapsed().as_secs_f64() * 1000.0;
         let pid1 = open_spill["worker_pid"].as_u64().expect("pid1");
         assert_ne!(
             pid1, pid0,
             "busy Worker 0 must spill jozi_branch_2 onto Worker 1"
         );
-        assert!(
-            spill_ms < 320.0,
-            "spillover open must complete without waiting for 400ms Worker 0 render, took {spill_ms:.1}ms"
-        );
-
         // 5) Another concurrent `session.open` (`jozi_cam_4`) and interactive edit on
         //    `jozi_branch_2` while Worker 0 is STILL rendering reuse idle spillover Worker 1!
         let open_cam4 = client
@@ -9447,6 +9440,8 @@ if os.path.exists(args.socket):
             .expect("status spilled");
         assert_eq!(st_spilled.worker_pool.active_workers, 2);
 
+        assert!(!render_thread.is_finished());
+        fs::write(barrier.with_extension("release"), []).expect("release render");
         let render_res = render_thread.join().expect("render thread done");
         assert_eq!(render_res["worker_pid"].as_u64(), Some(pid0));
         handle.shutdown();
@@ -9487,6 +9482,8 @@ if os.path.exists(args.socket):
             .expect("open tight_1");
         let tight_pid0 = t_open1["worker_pid"].as_u64().expect("tight_pid0");
 
+        let tight_barrier = tight_env.dir.join("tight");
+        let gate = tight_barrier.clone();
         let tight_rsock = tight_sock.clone();
         let tight_rthread = thread::spawn(move || {
             let mut rc = UnixRpcClient::connect(&tight_rsock).expect("connect tight render");
@@ -9499,35 +9496,31 @@ if os.path.exists(args.socket):
                     "engine": "CYCLES",
                     "res": [320, 240],
                     "output_path": "tight.png",
-                    "delay_ms": 200.0
+                    "test_barrier": gate
                 }),
             )
             .expect("tight render succeeds")
         });
-
-        let wait_t = Instant::now();
-        while wait_t.elapsed() < Duration::from_secs(2) {
-            let heavy = tight_handle
-                .pool
-                .inner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .slots
-                .get(&0)
-                .map(|s| s.heavy_in_flight.load(Ordering::Acquire))
-                .unwrap_or(0);
-            if heavy > 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let t_open2 = tc
-            .call(
+        wait_for_barrier(&tight_barrier);
+        let opener = thread::spawn(move || {
+            let mut client = UnixRpcClient::connect(&tight_sock).expect("connect tight open");
+            client.set_timeout(Some(Duration::from_secs(10))).unwrap();
+            client.call(
                 METHOD_SESSION_OPEN,
                 json!({"session": "tight_2", "blend_path": tight_blend_str}),
             )
-            .expect("tight_2 falls back cleanly onto Worker 0");
+        });
+        // Confirm that the open is queued on the busy source worker. A slow
+        // process launch cannot falsely satisfy this check.
+        let scheduler = tight_handle.pool.slot_scheduler(0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while scheduler.queued_len() == 0 && !opener.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = scheduler.queued_len();
+        fs::write(tight_barrier.with_extension("release"), []).expect("release tight render");
+        assert_eq!(waiting, 1);
+        let t_open2 = opener.join().unwrap().expect("tight_2 reuses Worker 0");
         assert_eq!(
             t_open2["worker_pid"].as_u64(),
             Some(tight_pid0),
