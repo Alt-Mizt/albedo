@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn completion_rejects_late_control_and_rolls_back_racing_command() {
-        for command in [b'C', b'P', b'R'] {
+        for command in *b"CPR" {
             let file = ControlFile::create().unwrap();
             file.file.lock().unwrap();
             // Complete tracing between the initial status read and command write.
