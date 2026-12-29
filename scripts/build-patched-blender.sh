@@ -78,47 +78,16 @@ if repo show-ref --verify --quiet "refs/heads/$branch"; then
 fi
 
 queue=("$root"/patches/blender-5.2/*.patch)
-(( ${#queue[@]} == 23 )) || die "Expected exactly twenty-three Blender patches"
+source "$root/scripts/patch-queue.sh"
+verify_queue "$root" "$src" "$scratch" prefix
+prefix=$(cat "$scratch/prefix")
 pending=()
-applied=()
-for i in "${!queue[@]}"; do
-  patch=${queue[i]}
-  name=${patch##*/}
-  printf -v number '%04d' "$((i + 1))"
-  [[ $name == "$number"-*.patch || $name == "$number.patch" ]] || die "Expected patch $number"
-  if repo apply --check "$patch" 2>"$scratch/check"; then
-    pending+=("$patch")
-    echo "Ready: $name"
-  elif repo apply --reverse --check "$patch" 2>/dev/null; then
-    applied+=("$patch")
-    echo "Already applied: $name"
-  else
-    cat "$scratch/check" >&2
-    die "Patch does not apply cleanly: $name"
-  fi
-done
-
-# Reconstruct the expected index outside the checkout. A reverse check alone
-# would also accept unrelated edits elsewhere in an already patched file.
-check_worktree() (
-  if (( ${#applied[@]} )); then
-    local objects index
-    objects=$(repo rev-parse --path-format=absolute --git-path objects)
-    index=$(repo rev-parse --path-format=absolute --git-path index)
-    cp "$index" "$scratch/index"
-    mkdir "$scratch/objects"
-    export GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects"
-    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
-    for patch in "${applied[@]}"; do
-      if ! repo apply --cached --check --reverse "$patch" 2>/dev/null; then
-        repo apply --cached "$patch"
-      fi
-    done
-  fi
-  repo diff --quiet -- || die "Tracked changes outside the patch queue. Use a clean checkout."
-)
-check_worktree
-if (( ${#pending[@]} )); then repo apply --check "${pending[@]}"; fi
+if (( prefix < ${#queue[@]} )); then
+  pending=("${queue[@]:prefix}")
+  # Check the combined diff against the worktree, including untracked collisions.
+  repo apply --check "$scratch/pending.diff"
+fi
+echo "Already applied: $prefix, pending: ${#pending[@]}"
 
 check_space() {
   local path=$1 kb
@@ -207,7 +176,7 @@ fi
 if repo symbolic-ref -q HEAD >/dev/null; then
   run git -C "$src" checkout --detach "refs/heads/$branch"
 fi
-if (( ${#pending[@]} )); then run git -C "$src" apply "${pending[@]}"; fi
+if (( ${#pending[@]} )); then run git -C "$src" apply "$scratch/pending.diff"; fi
 if (( apply_only )); then exit 0; fi
 
 if (( ! skip_update )); then

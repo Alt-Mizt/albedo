@@ -28,37 +28,19 @@ echo "==> [6/6] Blender 5.2 C++/Metal patch queue dry-run check"
 BLENDER_SRC="${BLENDER_SRC:-}"
 if [[ -z "$BLENDER_SRC" ]]; then
   for cand in "$HOME/Development/blender" "$ROOT/../blender"; do
-    if [[ -d "$cand/.git" ]]; then
+    if [[ -e "$cand/.git" ]]; then
       BLENDER_SRC="$cand"
       break
     fi
   done
 fi
-if [[ -n "$BLENDER_SRC" && -d "$BLENDER_SRC/.git" ]]; then
-  PATCHES=(patches/blender-5.2/*.patch)
-  if [[ -e "${PATCHES[0]}" ]]; then
-    if [[ "${#PATCHES[@]}" -ne 32 ]]; then
-      echo "ERROR: expected 32 patches, found ${#PATCHES[@]}" >&2
-      exit 1
-    fi
-    # Patches 0001-0023 apply independently on upstream 7ff2de0b; 0024-0032 layer on top of 0001-0023.
-    for p in "${PATCHES[@]:0:23}"; do
-      git -C "$BLENDER_SRC" apply --check "$ROOT/$p"
-      echo "  OK: $p"
-    done
-    # Verify full 32-patch sequential stack without mutating $BLENDER_SRC via a temporary git index.
-    TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
-    trap 'rm -f "$TMP_IDX"' EXIT
-    cp "$BLENDER_SRC/.git/index" "$TMP_IDX"
-    for p in "${PATCHES[@]}"; do
-      GIT_INDEX_FILE="$TMP_IDX" git -C "$BLENDER_SRC" apply --cached "$ROOT/$p"
-    done
-    rm -f "$TMP_IDX"
-    trap - EXIT
-    echo "  OK: full 32-patch series applies cleanly in sequence"
-  fi
-else
-  echo "  SKIP: set BLENDER_SRC=/path/to/blender-5.2-git to dry-run patch series"
+if [[ -z "$BLENDER_SRC" || ! -e "$BLENDER_SRC/.git" ]]; then
+  echo "Set BLENDER_SRC to the Blender 5.2.6 checkout for gate 6" >&2
+  exit 1
 fi
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/albedo-check.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+source "$ROOT/scripts/patch-queue.sh"
+verify_queue "$ROOT" "$BLENDER_SRC" "$scratch" clean
 
 echo "==> ALL STATIC & PATCH GATES PASSED!"
