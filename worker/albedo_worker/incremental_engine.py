@@ -65,6 +65,7 @@ from .utils import (
     get_material_logical_name,
     get_process_memory_bytes,
     get_scene_mat_map,
+    is_material_used_by_other_scene,
     is_metalrt_active,
     list_gn_inputs,
     load_image_rgba_f32,
@@ -2387,14 +2388,12 @@ def _material_input_differs(current_val: Any, saved_val: Any) -> bool:
     if isinstance(saved_val, tuple):
         try:
             cur_t = tuple(float(v) for v in current_val)
-            return len(cur_t) != len(saved_val) or any(
-                abs(a - b) > 1e-6 for a, b in zip(cur_t, saved_val)
-            )
+            return cur_t != saved_val
         except Exception:
             return True
     if isinstance(saved_val, (int, float)) and not isinstance(saved_val, bool):
         try:
-            return abs(float(current_val) - float(saved_val)) > 1e-6
+            return float(current_val) != float(saved_val)
         except Exception:
             return True
     return current_val != saved_val
@@ -3157,6 +3156,57 @@ def _native_bounds(scene: bpy.types.Scene, deps: Any, names: list[str]) -> list[
     ]
 
 
+def _validate_native_ops(
+    scene: bpy.types.Scene, cam: bpy.types.Object, ops: list[dict[str, Any]], apply_edit: bool,
+) -> None:
+    """Validate the whole transaction before routing. Only reversible edits are eligible."""
+    if len(scene.view_layers) != 1 or not scene.view_layers[0].use:
+        raise ValueError("Native residuals require one enabled view layer")
+    for op in ops:
+        if not isinstance(op, dict):
+            raise ValueError("Each native edit must be an object")
+        kind = str(op.get("op") or op.get("type") or "").strip()
+        keys = set(op) - {"op", "type", "object"}
+        if kind == "set_material_pbr":
+            if "object" in op or not keys <= {"material", "base_color", "roughness", "metallic"}:
+                raise ValueError("Native paint supports color, roughness and metallic without slot changes")
+            # Avoid renaming a material, changing ownership or adding shader nodes on preview.
+            name = get_scene_mat_map(scene).get(str(op.get("material", "")))
+            mat = bpy.data.materials.get(name) if name else None
+            owner = scene.get("_albedo_owner_tag")
+            if (mat is None or not owner or mat.get("_albedo_owner_tag") != owner
+                    or mat.node_tree is None or is_material_used_by_other_scene(mat, scene)):
+                raise ValueError("Native paint requires an existing session-owned material")
+            nodes = mat.node_tree.nodes
+            shader = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+            output = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+            if (shader is None or output is None or not output.inputs["Surface"].is_linked
+                    or output.inputs["Surface"].links[0].from_node != shader
+                    or any(shader.inputs[s].is_linked for s in ("Base Color", "Roughness", "Metallic"))):
+                raise ValueError("Native paint requires an existing directly connected, constant Principled shader")
+            continue
+        obj = scene.objects.get(str(op.get("object", "")))
+        if obj is None or len(obj.users_scene) != 1:
+            raise ValueError("Native edits require an exact, scene-private object")
+        if kind == "set_transform" and obj.type == "MESH":
+            if not keys <= {"location", "rotation", "rotation_euler", "scale"}:
+                raise ValueError("Native transforms support only position, rotation and scale")
+            continue
+        # Camera and light fallbacks have their own preview undo. Do not allow
+        # a mixed batch, creation, data copies or a persistent mutation through them.
+        if len(ops) != 1 or apply_edit or obj.data is None or obj.data.users != 1:
+            raise ValueError("Native camera and light edits require a single private preview with apply_edit=false")
+        if kind in ("set_camera", "set_transform") and obj == cam and cam == scene.camera:
+            allowed = {"location", "rotation", "rotation_euler"}
+            if kind == "set_camera":
+                allowed.update(("target", "lens", "sensor_width"))
+            if keys <= allowed:
+                continue
+        if kind == "set_light" and obj.type == "LIGHT" and keys <= {"energy", "color"}:
+            continue
+        raise ValueError("Unsupported native edit or irreversible property")
+
+
 def _native_roi(
     scene: bpy.types.Scene, cam: bpy.types.Object, deps: Any, bounds: list[Any],
     width: int, height: int, params: dict[str, Any], pad: float,
@@ -3234,24 +3284,16 @@ def render_residual_edit(
 
     do_apply = apply_ir_fn or (lambda sc, op_list: _default_apply_ir(sc, ops=op_list, allow_exec_safe=allow_exec_safe))
 
-    op_kind, route_reason, affected_objs, modified_lights = _classify_ops(scene, cam, ops)
     native = params.get("native_residual") is True
+    if native:
+        _validate_native_ops(scene, cam, ops, apply_edit)
+    op_kind, route_reason, affected_objs, modified_lights = _classify_ops(scene, cam, ops)
     block_first: int | None = None
     pending_undo: _SceneUndoState | None = None
-    if native and op_kind == "local_edit":
-        for op in ops:
-            kind = str(op.get("op") or op.get("type") or "").strip()
-            if kind in ("set_transform", "set_material_pbr"):
-                name = op.get("object")
-                if name and scene.objects.get(str(name)) is None:
-                    raise ValueError("Native edits require exact scene object names")
-                if "role" in op or "albedo_role" in op:
-                    raise ValueError("Role changes are not reversible native edits")
-            if kind == "set_camera" or (kind == "set_transform" and op.get("object") == cam.name):
-                op_kind, route_reason = "camera_cut", "Camera edited. Discard paired samples"
-                break
-            if kind not in ("set_transform", "set_material_pbr"):
-                raise ValueError("Native localized edits only support set_transform and set_material_pbr")
+    shm_info: dict[str, Any] | None = None
+    outputs_ready = False
+    if native and ops and ops[0].get("object") == cam.name:
+        op_kind, route_reason = "camera_cut", "Camera edited. Discard paired samples"
     pre_cam_digest = _compute_camera_digest(cam, depsgraph)
     pre_scene_digest = _compute_scene_digest(
         scene,
@@ -3964,14 +4006,6 @@ def render_residual_edit(
             _write_exr_rgb_f32(os.path.abspath(delta_output_path), delta_rgb, compression="none")
             io_ms += (time.perf_counter() - t_dio0) * 1000.0
 
-        shm_info: dict[str, Any] | None = None
-        if shm_out:
-            t_io0 = time.perf_counter()
-            rgba = np.ones((res_y, res_x, 4), dtype=np.float32)
-            rgba[..., :3] = est_display_src
-            shm_info = write_shm_frame(rgba, prefix="residual")
-            io_ms += (time.perf_counter() - t_io0) * 1000.0
-
         # Residual sign & correlation diagnostics.
         x0, y0, x1, y1 = roi_px
         roi_mask_2d = np.zeros((res_y, res_x), dtype=bool)
@@ -4045,10 +4079,6 @@ def render_residual_edit(
                 res_x * res_y * bg_samples + (x1 - x0) * (y1 - y0) * (base_samples - bg_samples)
                 if strategy == "native_correlated_block" else res_x * res_y * base_samples
             )
-        if shm_info is not None:
-            result["shm_path"] = shm_info["shm_path"]
-            result["shm_bytes"] = shm_info["shm_bytes"]
-
         # Optional self-verification against an independent fresh ground-truth reference render.
         if compare_ref:
             ref_undo = _capture_undo_state(scene, ops, affected_objs) if (not applied and ops) else None
@@ -4082,25 +4112,48 @@ def render_residual_edit(
                     finally:
                         ref_undo.cleanup()
 
-        if pending_undo is not None:
-            _CACHE.invalidate_session_frames(str(session_id))
-            pending_undo.cleanup()
-            pending_undo = None
+        # Never publish shared memory while verification can still fail. Charge
+        # its full creation cost, keeping the independent reference out of wall_ms.
+        if shm_out:
+            t_io0 = time.perf_counter()
+            rgba = np.ones((res_y, res_x, 4), dtype=np.float32)
+            rgba[..., :3] = est_unclamped if native and not want_denoise else est_display_src
+            shm_info = write_shm_frame(rgba, prefix="residual")
+            shm_ms = (time.perf_counter() - t_io0) * 1000.0
+            result["shm_path"] = shm_info["shm_path"]
+            result["shm_bytes"] = shm_info["shm_bytes"]
+            result["shm_ms"] = round(shm_ms, 3)
+            result["io_ms"] = round(io_ms + shm_ms, 3)
+            result["wall_ms"] = round(wall_ms + shm_ms, 3)
+            if compare_ref:
+                result["cold_speedup"] = round(ref_wall_ms / max(wall_ms + shm_ms, 1e-3), 3)
+        outputs_ready = True
         return result
     finally:
-        if pending_undo is not None:
-            try:
-                _restore_undo_state(scene, pending_undo, remove_created=True)
-                activate_scene(scene)
-            finally:
+        committed = False
+        try:
+            _restore_cycles_state(scene, saved_cycles)
+            if native:
+                scene.cycles.use_auto_tile = saved_tile
+                scene.render.use_persistent_data = saved_persistent
+                for prop, value in saved_scramble.items():
+                    setattr(scene.cycles, prop, value)
+            if outputs_ready and pending_undo is not None:
+                _CACHE.invalidate_session_frames(str(session_id))
                 pending_undo.cleanup()
-        _restore_cycles_state(scene, saved_cycles)
-        if native:
-            scene.cycles.use_auto_tile = saved_tile
-            scene.render.use_persistent_data = saved_persistent
-            for prop, value in saved_scramble.items():
-                setattr(scene.cycles, prop, value)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+            committed = outputs_ready
+        finally:
+            if not committed and shm_info is not None:
+                _unlink_silent(shm_info["shm_path"])
+            try:
+                if not committed and pending_undo is not None:
+                    try:
+                        _restore_undo_state(scene, pending_undo, remove_created=True)
+                        activate_scene(scene)
+                    finally:
+                        pending_undo.cleanup()
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
