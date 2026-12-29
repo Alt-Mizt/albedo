@@ -933,6 +933,8 @@ def _reorder_oiio_channels(arr: np.ndarray, channel_names: tuple[str, ...]) -> n
     suffixes = [ch.rsplit(".", 1)[-1].upper() for ch in channel_names]
     if suffixes[:4] == ["R", "G", "B", "A"] or suffixes[:3] == ["R", "G", "B"]:
         return arr
+    if len(suffixes) == 4 and set(suffixes) == set("XYZW"):
+        return arr[..., [suffixes.index(channel) for channel in "XYZW"]]
     if suffixes[:3] == ["X", "Y", "Z"]:
         return arr
     for target in (("R", "G", "B", "A"), ("R", "G", "B"), ("X", "Y", "Z")):
@@ -1080,6 +1082,9 @@ class _DenoisedGBufferPipeline:
         self.temp_comp_ng: bpy.types.NodeTree | None = None
         self._fo: Any = None
         self._wired: dict[str, str | None] = {}
+        self.capture_motion = False
+        self.motion: np.ndarray | None = None
+        self._original_vector: bool | None = None
         self._orig_vl_use: list[tuple[bpy.types.ViewLayer, bool]] = []
 
         # Reusable output buffers to avoid per-frame allocations across sequences.
@@ -1104,6 +1109,9 @@ class _DenoisedGBufferPipeline:
         vl.use_pass_diffuse_color = not (self.use_direct_ml and has_denoise_passes)
         vl.use_pass_glossy_color = True
         vl.use_pass_z = True
+        if self.capture_motion:
+            self._original_vector = bool(vl.use_pass_vector)
+            vl.use_pass_vector = True
         if not has_denoise_passes:
             vl.use_pass_normal = True
         vl.update()
@@ -1171,7 +1179,14 @@ class _DenoisedGBufferPipeline:
             "depth": _wire_pass("depth", ("Depth", "Denoising Depth")),
         }
 
+        if self.capture_motion:
+            self._wired["motion"] = _wire_pass("motion", ("Vector",))
+
     def cleanup(self) -> None:
+        self.motion = None
+        if self._original_vector is not None:
+            self.vl.use_pass_vector = self._original_vector
+            self._original_vector = None
         for other_vl, was_used in self._orig_vl_use:
             try:
                 other_vl.use = was_used
@@ -1198,6 +1213,7 @@ class _DenoisedGBufferPipeline:
         sc = self.scene
         sc.cycles.seed = int(seed)
         h, w = self.height, self.width
+        self.motion = None
 
         if self.use_direct_ml:
             exr_path = os.path.join(self.tmpdir, f"ml_{frame_tag}.exr")
@@ -1208,7 +1224,12 @@ class _DenoisedGBufferPipeline:
 
             t_g0 = time.perf_counter()
             try:
-                passes = _read_multilayer_exr_passes(exr_path, self.vl.name, self._WANTED_PASSES)
+                wanted = self._WANTED_PASSES
+                if self.capture_motion:
+                    wanted = wanted.union({"Vector"})
+                passes = _read_multilayer_exr_passes(exr_path, self.vl.name, wanted)
+                if self.capture_motion:
+                    self.motion = passes.get("Vector")
             finally:
                 try:
                     if os.path.exists(exr_path):
@@ -1300,6 +1321,8 @@ class _DenoisedGBufferPipeline:
                 if self._wired.get("roughness") is not None
                 else None
             )
+            if self.capture_motion and self._wired.get("motion") is not None:
+                self.motion = load_image_rgba_f32(os.path.join(frame_dir, "motion.exr"))
             shutil.rmtree(frame_dir, ignore_errors=True)
 
         ndc_z, valid_mask = _cycles_depth_to_ndc(z_raw, clip_start, clip_end, is_ortho)

@@ -207,6 +207,42 @@ kernel void compute_analytical_motion(
     motion_tex.write(half4(half(delta.x), half(delta.y), 0.0h, 0.0h), gid);
 }
 
+// Keep an independent history of *inputs*. Feeding back filtered output here
+// can turn a stale reflection into its own evidence for reuse. The depth channel
+// is float32 NDC so thin, distant silhouettes survive comparisons.
+kernel void reveal_mask(
+    texture2d<float, access::read> depth [[texture(0)]],
+    texture2d<half, access::read> color [[texture(1)]],
+    texture2d<half, access::read> motion [[texture(2)]],
+    texture2d<float, access::read> previous [[texture(3)]],
+    texture2d<float, access::write> current [[texture(4)]],
+    texture2d<float, access::write> mask [[texture(5)]],
+    constant float4& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(depth.get_width(), depth.get_height());
+    if (any(gid >= size)) return;
+    float d = depth.read(gid).r;
+    float z = params.z > 0.0f ? d : 1.0f - d;
+    float3 rgb = float3(color.read(gid).rgb);
+    current.write(float4(rgb, z), gid);
+    float2 p = float2(gid) + float2(motion.read(gid).xy) * params.xy;
+    bool valid = params.w == 0.0f && isfinite(z) && z > 0.0f && all(isfinite(rgb)) &&
+                 all(isfinite(p)) && all(p >= 0.0f) && all(p < float2(size - 1u));
+    // Reject the entire footprint at a silhouette. A moving reflector or
+    // emissive reveal may change radiance without any change in depth.
+    if (valid) {
+        uint2 base = uint2(p);
+        for (uint i = 0; i < 4; ++i) {
+            float4 old = previous.read(base + uint2(i & 1u, i >> 1u));
+            float3 gate = 0.035f + 0.45f * max(abs(old.rgb), abs(rgb));
+            valid = valid && all(isfinite(old)) && old.a > 0.0f &&
+                    abs(old.a - z) <= 0.02f * max(old.a, z) &&
+                    all(abs(rgb - old.rgb) <= gate);
+        }
+    }
+    mask.write(float4(valid ? 0.0f : 1.0f), gid);
+}
+
 kernel void clear_motion_zero(
     texture2d<half, access::write> motion_tex [[texture(0)]],
     uint2 gid [[thread_position_in_grid]]) {
@@ -1501,8 +1537,11 @@ struct DenoisedCacheKey {
     uint32_t out_w = 0;
     uint32_t out_h = 0;
 
+    bool reactive = false;
+
     bool operator==(const DenoisedCacheKey& o) const {
-        return session_id == o.session_id && in_w == o.in_w && in_h == o.in_h &&
+        return reactive == o.reactive && session_id == o.session_id &&
+               in_w == o.in_w && in_h == o.in_h &&
                out_w == o.out_w && out_h == o.out_h;
     }
 };
@@ -1512,6 +1551,10 @@ struct DenoisedCacheEntry {
     id<MTLTexture> color_tex = nil;
     id<MTLTexture> depth_tex = nil;
     id<MTLTexture> motion_tex = nil;
+    id<MTLTexture> reactive_tex = nil;
+    id<MTLTexture> previous_tex = nil;
+    id<MTLTexture> current_tex = nil;
+    bool valid_history = false;
     id<MTLTexture> diffuse_tex = nil;
     id<MTLTexture> specular_tex = nil;
     id<MTLTexture> normal_tex = nil;
@@ -1531,6 +1574,7 @@ struct MetalFXContext {
     id<MTLComputePipelineState> pso_ocio_lut_tonemap = nil;
     id<MTLComputePipelineState> pso_analytical_motion = nil;
     id<MTLComputePipelineState> pso_clear_motion = nil;
+    id<MTLComputePipelineState> pso_reveal_mask = nil;
     id<MTLComputePipelineState> pso_gram_max = nil;
     id<MTLComputePipelineState> pso_gram_weights = nil;
     id<MTLComputePipelineState> pso_gram_reduce = nil;
@@ -1890,6 +1934,22 @@ struct MetalFXContext {
         desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
         desc.depthTextureFormat = MTLPixelFormatR32Float;
         desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        if (key.reactive) {
+            // Defer motion-only pipeline compilation until explicitly requested.
+            if (!pso_reveal_mask) {
+                id<MTLFunction> fn = [shader_lib newFunctionWithName:@"reveal_mask"];
+                NSError* p_err = nil;
+                if (fn) {
+                    pso_reveal_mask = [dev newComputePipelineStateWithFunction:fn error:&p_err];
+                }
+                if (!pso_reveal_mask) {
+                    err = p_err ? [[p_err localizedDescription] UTF8String] : "Missing reveal_mask";
+                    return nullptr;
+                }
+            }
+            desc.reactiveMaskTextureEnabled = YES;
+            desc.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+        }
         desc.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
         desc.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
         desc.normalTextureFormat = MTLPixelFormatRGBA16Float;
@@ -1948,6 +2008,20 @@ struct MetalFXContext {
             key.in_h,
             MTLStorageModeShared,
             scaler.motionTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        if (key.reactive) {
+            entry.reactive_tex = make_texture_2d(
+                dev, MTLPixelFormatR8Unorm, key.in_w, key.in_h, MTLStorageModePrivate,
+                scaler.reactiveTextureUsage | MTLTextureUsageShaderWrite);
+            const auto usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            entry.previous_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.current_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            if (!entry.reactive_tex || !entry.previous_tex || !entry.current_tex) {
+                err = "Failed to allocate temporal reveal textures";
+                return nullptr;
+            }
+        }
         entry.diffuse_tex = make_texture_2d(
             dev,
             MTLPixelFormatRGBA16Float,
@@ -2208,7 +2282,7 @@ static int run_info(MetalFXContext& ctx) {
 
     std::printf(
         "{\"ok\": true, \"device\": \"%s\", \"spatial_supported\": %s, "
-        "\"temporal_denoised_supported\": %s, \"metal4_fx_supported\": %s, "
+        "\"temporal_denoised_supported\": %s, \"metal4_fx_supported\": %s, \"reveal_mask\": true, "
         "\"recommended_max_working_set_bytes\": %llu}\n",
         json_escape(ctx.dev_name).c_str(),
         spatial_supported ? "true" : "false",
@@ -2603,11 +2677,13 @@ static int run_denoised(
         std::string err;
         bool flip_y = true;
         bool depth_reversed = false;
+        bool reactive = false;
         float default_motion_scale_x = 1.0f;
         float default_motion_scale_y = 1.0f;
         std::string manifest_session_id = "default";
         if (!extract_optional_bool(root, @"flip_y", true, flip_y, err) ||
             !extract_optional_bool(root, @"depth_reversed", false, depth_reversed, err) ||
+            !extract_optional_bool(root, @"reveal_mask", false, reactive, err) ||
             !extract_optional_float(root, @"motion_vector_scale_x", 1.0f, default_motion_scale_x, err) ||
             !extract_optional_float(root, @"motion_vector_scale_y", 1.0f, default_motion_scale_y, err) ||
             !extract_optional_string(root, @"session_id", "default", manifest_session_id, err)) {
@@ -2699,7 +2775,8 @@ static int run_denoised(
         }
 
         bool cache_hit = false;
-        const DenoisedCacheKey key{effective_session_id, in_width, in_height, out_width, out_height};
+        const DenoisedCacheKey key{
+            effective_session_id, in_width, in_height, out_width, out_height, reactive};
         DenoisedCacheEntry* entry = ctx.get_or_create_denoised(key, cache_hit, err);
         if (!entry) {
             print_error_json(err);
@@ -2769,7 +2846,7 @@ static int run_denoised(
                 // - Omitted reset_history defaults to (i == 0 ? YES : NO) for backward compatibility.
                 BOOL should_reset = NO;
                 if (i == 0) {
-                    if (!cache_hit) {
+                    if (!cache_hit || (reactive && !entry->valid_history)) {
                         should_reset = YES;
                     } else if (f.has_reset_override) {
                         should_reset = f.reset_override ? YES : NO;
@@ -2840,6 +2917,29 @@ static int run_denoised(
                     [ce endEncoding];
                 }
 
+                if (reactive) {
+                    scaler.reactiveMaskTexture = entry->reactive_tex;
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    if (!ce) {
+                        print_error_json("Failed to create reveal mask encoder");
+                        return 1;
+                    }
+                    [ce setComputePipelineState:ctx.pso_reveal_mask];
+                    [ce setTexture:entry->depth_tex atIndex:0];
+                    [ce setTexture:entry->color_tex atIndex:1];
+                    [ce setTexture:entry->motion_tex atIndex:2];
+                    [ce setTexture:entry->previous_tex atIndex:3];
+                    [ce setTexture:entry->current_tex atIndex:4];
+                    [ce setTexture:entry->reactive_tex atIndex:5];
+                    const simd_float4 params = {f.motion_scale_x, f.motion_scale_y,
+                                                depth_reversed ? 1.0f : 0.0f,
+                                                should_reset ? 1.0f : 0.0f};
+                    [ce setBytes:&params length:sizeof(params) atIndex:0];
+                    [ce dispatchThreads:MTLSizeMake(in_width, in_height, 1)
+                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    [ce endEncoding];
+                    entry->valid_history = false;
+                }
                 [scaler encodeToCommandBuffer:cb];
 
                 if (i + 1 == frames.size()) {
@@ -2881,6 +2981,13 @@ static int run_denoised(
                     return 1;
                 }
 
+                if (reactive) {
+                    // Reuse only after this frame has completed successfully.
+                    id<MTLTexture> old = entry->previous_tex;
+                    entry->previous_tex = entry->current_tex;
+                    entry->current_tex = old;
+                    entry->valid_history = true;
+                }
                 total_gpu_ms +=
                     command_buffer_gpu_ms(cb, elapsed_ms(t_gpu_wall_start, t_gpu_wall_end));
             }

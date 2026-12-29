@@ -41,6 +41,7 @@ from .turbo_render import (
     _snapshot_image_settings,
     _validate_albedo01_shm,
     _view_to_clip_metal_col_major,
+    render_turbo,
 )
 from .utils import (
     activate_scene,
@@ -181,6 +182,80 @@ def _unlink_paths(paths: list[str]) -> None:
             pass
 
 
+def _backward_vectors(
+    vector: np.ndarray | None, width: int, height: int
+) -> tuple[np.ndarray | None, str | None]:
+    """Cycles XY is pre minus center in bottom-up pixel units. Flip Y once for Metal."""
+    if vector is None or vector.ndim != 3 or vector.shape[:2] != (height, width) or vector.shape[2] < 2:
+        return None, "missing_vector"
+    xy = np.array(vector[..., :2], dtype=np.float32, order="C", copy=True)
+    if not np.isfinite(xy).all() or np.max(np.abs(xy)) > 65504.0:
+        return None, "invalid_vector"
+    xy[..., 1] *= -1.0
+    return xy, None
+
+
+def _timeline_cut(
+    scene: bpy.types.Scene, cam: bpy.types.Object, previous: tuple | None
+) -> tuple[str | None, tuple]:
+    """Check explicit cuts, camera replacement and discontinuous view changes."""
+    world = cam.matrix_world
+    position = world.translation.copy()
+    forward = world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
+    projection = (cam.data.type, cam.data.lens, cam.data.shift_x, cam.data.shift_y,
+                  cam.data.clip_start, cam.data.clip_end, cam.data.ortho_scale)
+    state = (cam.name, position, forward, projection)
+    frame = scene.frame_current
+    marked = frame in scene.get("cut_frames", ()) or any(
+        marker.frame == frame and marker.name.upper().startswith("CUT")
+        for marker in scene.timeline_markers
+    )
+    if marked:
+        return "cut_marker", state
+    if previous is None:
+        return "start_or_resume", state
+    name, prev_pos, prev_forward, prev_projection = previous
+    if name != cam.name:
+        return "camera_switch", state
+    if projection != prev_projection:
+        return "projection_change", state
+    if forward.dot(prev_forward) < 0.95 or (position - prev_pos).length > 5.0:
+        return "camera_jump", state
+    return None, state
+
+
+def _needs_reveal_reset(scene: bpy.types.Scene) -> bool:
+    """In-process 0037 exposes a frame reset for the entire image.
+
+    Invalidate the whole history for independently animated geometry, including
+    off-screen casters and deformations. Camera-only motion can reuse history.
+    """
+    def animated(data: Any) -> bool:
+        return getattr(data, "animation_data", None) is not None
+
+    def animated_shader(data: Any) -> bool:
+        return animated(data) or animated(getattr(data, "node_tree", None))
+
+    if animated_shader(scene.world):
+        return True
+    for obj in scene.objects:
+        if obj.type == "CAMERA":
+            continue
+        if (
+            animated(obj) or obj.constraints or animated_shader(obj.data)
+            or animated(getattr(obj.data, "shape_keys", None))
+            or obj.instance_type != "NONE"
+            or any(mod.show_render for mod in obj.modifiers if mod.type in {
+                "NODES", "CLOTH", "FLUID", "MESH_SEQUENCE_CACHE", "PARTICLE_SYSTEM"
+            })
+            or obj.is_deform_modified(scene, "RENDER")
+        ):
+            return True
+        if any(animated_shader(slot.material) for slot in obj.material_slots):
+            return True
+    return False
+
+
 def render_sequence(
     scene: bpy.types.Scene,
     camera: str | None = None,
@@ -200,12 +275,16 @@ def render_sequence(
     checkpoint_frames: int | None = None,
     sequence_id: str | None = None,
     session_id: str | None = None,
+    timeline_start: int | None = None,
 ) -> dict[str, Any]:
     """Render an N-frame temporal turntable/static sequence with persistent MetalFX history.
 
     Supports interruptible frame-step execution via `start_frame_idx` and `max_frames` /
     `checkpoint_frames` while preserving MetalFX temporal history and analytical camera motion
-    matrices across interleaved agent RPCs.
+    matrices across interleaved agent RPCs. Setting timeline_start selects a
+    consecutive, keyframed film preview instead of an orbit. Each checkpoint
+    restarts history so edits or interleaved renders cannot leak into the shot.
+    ALBEDO_INPROCESS_METALFX=0 selects per-pixel reactive masks in the helper.
     """
     n_frames = int(frames)
     if n_frames < 1 or n_frames > _MAX_SEQUENCE_FRAMES:
@@ -243,7 +322,14 @@ def render_sequence(
     if out_w < 64 or out_h < 64:
         raise ValueError(f"render_sequence requires res >= [64, 64], got [{out_w}, {out_h}]")
 
-    orbit_deg_f = float(orbit_deg)
+    timeline = timeline_start is not None
+    if timeline:
+        first = int(timeline_start)
+        if first < -1048574 or first + n_frames - 1 > 1048574:
+            raise ValueError("Timeline lies outside Blender's frame range")
+        if scene.render.use_motion_blur or len(scene.view_layers) != 1:
+            raise ValueError("Timeline vectors require a single view layer with motion blur off")
+    orbit_deg_f = 0.0 if timeline else float(orbit_deg)
     if not math.isfinite(orbit_deg_f):
         raise ValueError(f"render_sequence 'orbit_deg' must be finite, got {orbit_deg}")
 
@@ -253,6 +339,8 @@ def render_sequence(
             f"Unsupported render_sequence mode '{mode}' (expected 'auto', 'denoised', or 'spatial')"
         )
 
+    if timeline and mode_req == "spatial":
+        raise ValueError("Timeline vectors require mode=denoised or auto")
     color_pipeline_req = _resolve_color_pipeline(color_pipeline)
     req_warmup_spp = max(1, int(warmup_samples))
     req_steady_spp = max(1, int(samples))
@@ -264,9 +352,12 @@ def render_sequence(
     sid = str(session_id) if session_id else f"scene:{scene.name}"
     seq_key = str(sequence_id).strip() if sequence_id else f"{sid}:{abs_out_dir}"
     seq_session_id = f"seq:{seq_key}"
+    if timeline:
+        seq_session_id = f"film:{sid}:{seq_key}"
 
     if start_idx == n_frames:
-        _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
+        if not timeline:
+            _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
         return {
             "frames": [],
             "frame_count": 0,
@@ -306,7 +397,14 @@ def render_sequence(
     mfx_info = _query_metalfx_info(metalfx_bin) if metalfx_bin else {}
     selected_mode = _resolve_turbo_mode(mode_req, metalfx_bin, mfx_info)
 
-    if selected_mode == "cycles_fallback":
+    native_motion = timeline and os.getenv("ALBEDO_INPROCESS_METALFX", "1").lower() not in (
+        "0", "false", "off", "no"
+    )
+    if timeline and not native_motion and (
+        selected_mode != "metalfx_denoised" or not mfx_info.get("reveal_mask")
+    ):
+        raise RuntimeError("Timeline helper requires a MetalFX build with reveal_mask support")
+    if selected_mode == "cycles_fallback" and not native_motion:
         eff_in_w, eff_in_h = out_w, out_h
     else:
         eff_in_w, eff_in_h = in_w, in_h
@@ -317,6 +415,10 @@ def render_sequence(
     # Deliberately keep scene.render.use_persistent_data = True warm across frames and calls.
     orig_engine = scene.render.engine
     orig_cam = scene.camera
+    orig_frame = scene.frame_current
+    orig_subframe = scene.frame_subframe
+    last_camera = None
+    native_fallback = False
     orig_rx = scene.render.resolution_x
     orig_ry = scene.render.resolution_y
     orig_pct = scene.render.resolution_percentage
@@ -358,9 +460,9 @@ def render_sequence(
 
     # Resume preserved checkpoint state when continuing a multi-step sequence (start_idx > 0).
     resumed_ckpt: dict[str, Any] | None = None
-    if start_idx == 0:
+    if start_idx == 0 and not timeline:
         _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
-    else:
+    elif not timeline:
         cand = _SEQUENCE_CHECKPOINT_STATE.get(seq_key)
         if (
             cand is not None
@@ -419,13 +521,18 @@ def render_sequence(
 
         # One-time setup outside the frame loop so Cycles MetalRT BVH stays hot.
         motion_shm_path = ""
-        if selected_mode == "metalfx_denoised":
+        if native_motion:
+            # 0037 works on the in-process buffer. Let render_turbo own its
+            # per-frame output and report when a stock build falls back.
+            scene.render.resolution_x, scene.render.resolution_y = out_w, out_h
+        elif selected_mode == "metalfx_denoised":
             assert metalfx_bin is not None
             scene.render.resolution_x = eff_in_w
             scene.render.resolution_y = eff_in_h
             scene.cycles.use_denoising = False
 
             gbuf_pipe = _DenoisedGBufferPipeline(scene, vl, eff_in_w, eff_in_h, tmpdir)
+            gbuf_pipe.capture_motion = timeline
             gbuf_pipe.setup()
 
             motion_zeros = np.zeros((eff_in_h, eff_in_w, 2), dtype=np.float32)
@@ -466,6 +573,20 @@ def render_sequence(
                 else orbit_deg_f * (float(i) / float(n_frames - 1))
             )
 
+            reset_reason = None
+            frame_meta: dict[str, Any] = {}
+            if timeline:
+                scene.frame_set(first + i)
+                cam = resolve_camera(scene, camera)
+                if cam is None or cam.data.type not in {"PERSP", "ORTHO"}:
+                    raise ValueError("Timeline requires a perspective or orthographic camera")
+                scene.camera = cam
+                depsgraph.update()
+                reset_reason, last_camera = _timeline_cut(scene, cam, last_camera)
+                clip_start, clip_end = float(cam.data.clip_start), float(cam.data.clip_end)
+                is_ortho = cam.data.type == "ORTHO"
+                frame_meta = {"timeline_frame": first + i, "camera": cam.name}
+
             # Position camera smoothly around orbit_center (or leave untouched if static).
             if abs(orbit_deg_f) >= 1e-9:
                 if abs(angle_deg) >= 1e-9:
@@ -481,9 +602,10 @@ def render_sequence(
                     cam.scale = orig_cam_scale
                 cam.update_tag()
 
-            cam.data.shift_x = orig_shift_x
-            cam.data.shift_y = orig_shift_y
-            depsgraph.update()
+            if not timeline:
+                cam.data.shift_x = orig_shift_x
+                cam.data.shift_y = orig_shift_y
+                depsgraph.update()
 
             scene.cycles.samples = frame_spp
 
@@ -496,7 +618,47 @@ def render_sequence(
             f_shm_direct = False
 
             try:
-                if selected_mode == "cycles_fallback":
+                if native_motion:
+                    if native_fallback:
+                        reset_reason = "unpatched_backend"
+                    elif reset_reason is None and _needs_reveal_reset(scene):
+                        reset_reason = "animated_scene"
+                    # The native denoising pass carries backward motion and
+                    # depth delta. Avoid also allocating the raw XYZW pass.
+                    vl.use_pass_vector = False
+                    scene.cycles.seed = base_seed
+                    with _scoped_env({
+                        "ALBEDO_NATIVE_PRIMARY_EDGE_SPP": "2",
+                        "CYCLES_ALBEDO_METALFX_MOTION": "1",
+                    }):
+                        rendered = render_turbo(
+                            scene, camera=cam.name, res=(out_w, out_h), samples=frame_spp,
+                            scale=scale, mode="denoised", output_path=frame_out_path,
+                            shm_out=shm_out, curve_shape=curve_shape,
+                            color_pipeline=color_pipeline_req, session_history=True,
+                            reset_history=reset_reason is not None, session_id=seq_session_id,
+                            backend="inprocess_metalfx", subframes=1, native_edge=True,
+                        )
+                    f_out_shm_path = rendered.get("shm_path")
+                    if f_out_shm_path:
+                        owned_out_shm_paths.append(f_out_shm_path)
+                    native_fallback = not rendered["inprocess_metalfx"]
+                    selected_mode = rendered["mode_used"]
+                    eff_in_w, eff_in_h = rendered["internal_res"]
+                    effective_color_pipeline = rendered["color_pipeline"]
+                    f_shm_bytes = rendered.get("shm_bytes", 0)
+                    f_shm_direct = rendered["shm_direct"]
+                    any_shm_direct |= f_shm_direct
+                    f_cycles_ms = rendered["cycles_ms"]
+                    f_gbuffer_ms = rendered["gbuffer_ms"]
+                    f_metalfx_ms = rendered["metalfx_ms"]
+                    f_encode_ms = rendered["encode_ms"]
+                    frame_meta.update(
+                        backend=rendered["backend_used"],
+                        motion="fallback" if native_fallback else "cycles_backward_requested",
+                        native_edge_spp_requested=2,
+                    )
+                elif selected_mode == "cycles_fallback":
                     file_fmt, depth, color_mode = _infer_image_format(frame_out_path)
                     scene.render.filepath = frame_out_path
                     scene.cycles.seed = base_seed + i * 1009
@@ -583,7 +745,8 @@ def render_sequence(
 
                     # Apply Halton sub-pixel jitter across multi-frame sequences for temporal AA/SR.
                     jitter_x, jitter_y = (
-                        (0.0, 0.0) if i == 0 else _halton_jitter_pixels(i % 8, max(2, n_frames))
+                        (0.0, 0.0) if timeline or i == 0
+                        else _halton_jitter_pixels(i % 8, max(2, n_frames))
                     )
                     if jitter_x != 0.0 or jitter_y != 0.0:
                         cam.data.shift_x = orig_shift_x - (jitter_x / shift_ref)
@@ -593,7 +756,7 @@ def render_sequence(
 
                     shm_paths, f_cycles_ms, f_gbuffer_ms = gbuf_pipe.render_and_write_shm(
                         frame_tag=f"seq_{i:04d}",
-                        seed=base_seed + i * 1009,
+                        seed=base_seed if timeline else base_seed + i * 1009,
                         cam_world_rot=cam_world_rot,
                         clip_start=clip_start,
                         clip_end=clip_end,
@@ -601,11 +764,29 @@ def render_sequence(
                     )
                     frame_temp_shm.extend(shm_paths.values())
 
-                    is_reset = (i == 0) or (not history_live)
+                    frame_motion = motion_shm_path
+                    if timeline:
+                        motion, problem = _backward_vectors(gbuf_pipe.motion, eff_in_w, eff_in_h)
+                        gbuf_pipe.motion = None
+                        if problem:
+                            reset_reason = problem
+                            frame_meta["motion"] = "fallback"
+                        else:
+                            frame_motion = write_shm_frame(motion, prefix="seq_vec")["shm_path"]
+                            frame_temp_shm.append(frame_motion)
+                            active = int(np.count_nonzero(np.any(motion != 0, axis=2)))
+                            if not active and not reset_reason and _needs_reveal_reset(scene):
+                                reset_reason = "empty_motion"
+                            frame_meta.update(
+                                motion="cycles_vector", motion_max_px=float(np.abs(motion).max()),
+                                motion_nonzero=active,
+                            )
+                        frame_meta.update(backend="external_metalfx", reveal_mask=True)
+                    is_reset = (i == 0) or (not history_live) or reset_reason is not None
                     frame_entry: dict[str, Any] = {
                         "color": shm_paths["color"],
                         "depth": shm_paths["depth"],
-                        "motion": motion_shm_path,
+                        "motion": frame_motion,
                         "diffuse_albedo": shm_paths["diffuse_albedo"],
                         "specular_albedo": shm_paths["specular_albedo"],
                         "normal": shm_paths["normal"],
@@ -630,7 +811,9 @@ def render_sequence(
                         "frames": [frame_entry],
                     }
 
-                    if (not is_reset) and (prev_vp is not None):
+                    if timeline:
+                        manifest_payload["reveal_mask"] = True
+                    elif (not is_reset) and (prev_vp is not None):
                         curr_inv_vp = _safe_invert_mat4(curr_vp)
                         if curr_inv_vp is not None:
                             prev_vp_cm = _matrix_to_col_major_list(prev_vp)
@@ -677,10 +860,12 @@ def render_sequence(
                 "samples": int(frame_spp),
                 "cycles_ms": round(f_cycles_ms, 3),
                 "gbuffer_ms": round(f_gbuffer_ms, 3),
-                "metalfx_ms": round(f_metalfx_ms, 3),
+                "metalfx_ms": None if f_metalfx_ms is None else round(f_metalfx_ms, 3),
                 "encode_ms": round(f_encode_ms, 3),
                 "total_ms": round(f_total_ms, 3),
             }
+            if timeline:
+                frame_rec.update(frame_meta, reset_reason=reset_reason)
             if f_shm_direct:
                 frame_rec["shm_direct"] = True
             if shm_out and f_out_shm_path is not None:
@@ -689,9 +874,9 @@ def render_sequence(
             frame_results.append(frame_rec)
 
         completed = end_idx >= n_frames
-        if completed:
+        if completed and not timeline:
             _SEQUENCE_CHECKPOINT_STATE.pop(seq_key, None)
-        else:
+        elif not timeline:
             _store_sequence_checkpoint_state(
                 seq_key,
                 {
@@ -750,15 +935,16 @@ def render_sequence(
 
     finally:
         # Atomically restore camera transform, shift, scene, view-layer, and compositor state.
-        cam.data.shift_x = orig_shift_x
-        cam.data.shift_y = orig_shift_y
-        cam.rotation_mode = orig_cam_rot_mode
-        cam.location = orig_cam_loc
-        cam.rotation_euler = orig_cam_rot_euler
-        cam.rotation_quaternion = orig_cam_rot_quat
-        cam.rotation_axis_angle = orig_cam_rot_axis
-        cam.scale = orig_cam_scale
-        cam.update_tag()
+        if not timeline:
+            cam.data.shift_x = orig_shift_x
+            cam.data.shift_y = orig_shift_y
+            cam.rotation_mode = orig_cam_rot_mode
+            cam.location = orig_cam_loc
+            cam.rotation_euler = orig_cam_rot_euler
+            cam.rotation_quaternion = orig_cam_rot_quat
+            cam.rotation_axis_angle = orig_cam_rot_axis
+            cam.scale = orig_cam_scale
+            cam.update_tag()
 
         vl.cycles.denoising_store_passes = orig_store_denoise_passes
         vl.use_pass_diffuse_color = orig_pass_diff_col
@@ -819,3 +1005,8 @@ def render_sequence(
         if not transfer_out_shm:
             _unlink_paths(owned_out_shm_paths)
         shutil.rmtree(tmpdir, ignore_errors=True)
+        if timeline:
+            try:
+                scene.frame_set(orig_frame, subframe=orig_subframe)
+            finally:
+                scene.camera = orig_cam
