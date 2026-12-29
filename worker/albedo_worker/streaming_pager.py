@@ -30,11 +30,12 @@ class Page:
 
 
 class PageCache:
-    """Bound decoded bytes, including pages pinned by outstanding consumers.
+    """Bound cache-owned decoded payloads, including pinned pages.
 
-    A pin lasts through the caller's context. A decoder may use scratch space
-    but must return immutable bytes and must not reenter the pager. Keep the
-    cache lock across fills so two simultaneous misses cannot overcommit.
+    The budget excludes decoder scratch space, metadata, GPU allocations
+    and references retained by callers after a pin ends. Consumers should
+    release borrowed data within the pin. Decoders must return immutable
+    bytes and must not reenter the pager. The cache lock serializes fills.
     """
 
     def __init__(self, budget: int):
@@ -80,6 +81,7 @@ class PageCache:
         try:
             yield data
         finally:
+            del data
             with self._lock:
                 self._pins[key] -= 1
                 if self._pins[key] == 0:
@@ -250,4 +252,6 @@ class PagedCity:
                         if minimum <= distance <= limit and math.isfinite(distance):
                             limit = distance
                             hit = Hit(distance, row[6], node.geometry.key, bounds)
+                # A with block does not scope its target. Release it before unpinning.
+                del data
         return hit
