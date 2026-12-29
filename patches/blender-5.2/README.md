@@ -293,7 +293,8 @@ modes. A successful compile does not establish speed, quality or equivalence.
   The worker supplies a unique 16-byte mode-0600 file per offline render.
   The controller writes `R`, `P` or `C` at byte 0 to run, pause or cancel.
   Cycles acknowledges at byte 1 with eight decimal digits of tile progress
-  at bytes 2–9 and marks normal completion with `D` at byte 10. The file
+  at bytes 2–9. A `D` at byte 10 means tracing finished. Wait for the
+  worker's successful output publication before reading the image. The file
   starts with spaces after the command. A paused render keeps its buffers
   and times out after 60 seconds. Wall-time-limited renders are unsupported.
   Pausing Cycles by itself does not make Blender reentrant.
@@ -310,10 +311,13 @@ modes. A successful compile does not establish speed, quality or equivalence.
   and unsupported path pools retain the existing policy.
 - **0042** uses `CYCLES_ALBEDO_GI_GUIDE=1` at process launch on Metal.
   Set both contribution clamps to zero and disable adaptive sampling for
-  the experiment. The guide borrows radiance cache storage, samples 4 × 4
-  directional bins on primary diffuse hits and clears history per render.
-  Every guided path still traces visibility. Compare multiple independent
-  seeds and include pilot time and memory when judging variance.
+  the experiment. Start each render at sample offset zero to clear history.
+  Persistent sample subsets are unsupported. The guide borrows radiance
+  cache storage for 4 × 4 directional bins at primary diffuse hits. These
+  data guide new paths with fresh visibility tests. No cached radiance
+  carries into the image. On M3 at 384 × 216 and 16 spp across three seeds,
+  mean linear RMSE fell from 0.03924 to 0.02936 on the indirect fixture
+  versus the Wave 9 default. Jozi stayed at 0.18428 in both modes.
 - **0043** exposes `_cycles.albedo_sparse_create` and
   `_cycles.albedo_sparse_sample` to Python. The caller owns a capsule with
   1–256 slots and selects mip 0 (512²) or 1 (256²) per RGBA8 tile.

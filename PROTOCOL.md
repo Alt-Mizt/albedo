@@ -97,9 +97,9 @@ These Wave 9 controls use raw RPC and require a build with the sample-boundary h
 {"jsonrpc":"2.0","id":10,"method":"render","params":{"session":"studio","agent_id":"director","job_id":"final-1","res":[960,720],"samples":96,"engine":"CYCLES","output_path":"/path/to/final.exr","yield_every_samples":2,"isolate_render":true}}
 ```
 
-Use one enabled view layer, a single view, no time limit, no guiding and a regular output file. Omit shared memory and reconstruction options. `yield_every_samples` is an integer in 1–16,777,216. A smaller value increases the number of boundaries. Actual delay depends on sync, sample cost and postprocessing. `_yield_control` is reserved for the daemon.
+Use one enabled view layer, a single view, no time limit, no guiding and a regular output file. Omit shared memory and reconstruction options. `yield_every_samples` is an integer in 1–16,777,216. A smaller value allows more frequent checks. Actual delay depends on sync, sample cost and postprocessing. The daemon reserves `_yield_control` and `_snapshot`. Send a request with an ID and omit `mutate`.
 
-With `isolate_render:true`, the original worker exports the requested scene before continuing with edits. A temporary worker renders that snapshot. The result reports `isolate_render`, `snapshot_bytes` and the captured `scene_revision`. Later edits belong to a newer revision. Insufficient memory or no spare slot can refuse the operation. Without isolation, the rendering worker remains busy even while paused.
+With `isolate_render:true`, the original worker exports the requested scene before continuing with edits. A temporary worker reopens the named scene at that revision. Use a self-contained project with packed assets. The snapshot cannot freeze files referenced by external paths. The result reports `isolate_render`, `snapshot_bytes` and the captured `scene_revision`. Later edits belong to a newer revision. Insufficient memory or no spare slot can refuse the operation. Without isolation, the rendering worker remains busy even while paused.
 
 On a **second connection**, use the same `session`, `agent_id` and `job_id` while the original call is active.
 
@@ -108,8 +108,9 @@ On a **second connection**, use the same `session`, `agent_id` and `job_id` whil
 ```
 
 - Replace `render.progress` with `render.pause`, `render.resume` or `render.cancel` to request a change. A response echoes the requested command and the last observed state. Wait for `state:"paused"` before measuring resume. `samples_completed` can be null and reflects the latest tile. A pause holds the GPU reservation. Resume promptly, as the native pause has a 60 s timeout.
-- An active job ID must be unique per session and caller. Unknown, duplicate or expired jobs can return `-32602`. Cancellation is terminal. Check the original response for `-32800`. A late request can arrive after completion. The worker stages file output until it receives a completion acknowledgement.
-- Query `arbiter.credits` with `{}` to see `active_client` and `clients`, keyed by `agent:<id>` or `session:<id>` for an anonymous client. `occupied_us` measures occupied wall time, including setup and synchronization. `charged_bytes` and `reserved_bytes` use admission estimates. These are scheduling inputs. Measure GPU time and physical memory separately.
+- Keep all three identifiers within 256 bytes. Use a nonempty job ID unique to the active session and caller. Unknown, duplicate or expired jobs and pause, resume or cancel commands received after tracing ends return `-32602`.
+- `state:"done"` (native marker `D`) means tracing finished. Wait for the original successful `render` reply to confirm the worker published the staged file. Accepted cancellation is terminal. The original call reports `-32800` on confirmed cancellation.
+- Query `arbiter.credits` with `{}` to see `active_client` and `clients`, keyed by `agent:<id>` or `session:<id>` for an anonymous client. `occupied_us` measures occupied wall time, including setup and synchronization. `charged_bytes` and `reserved_bytes` use admission estimates. The ledger keeps the 1,024 most recently dispatched identities and reports `retired_clients`. Other jobs with identifiers longer than 256 bytes share `other:long_identifier`. Measure GPU time and physical memory separately.
 
 ## Inspect, edit and check
 
@@ -162,9 +163,13 @@ The worker disables `exec_safe` by default. If explicitly enabled it executes Py
 
 Use raw RPC with a compatible build. These options are experimental and do not add MCP tools.
 
-**Native residual.** Add `"native_residual":true,"base_samples":64,"bg_samples":4,"seed_base":101` to a residual request. Use `ops:[]` first to capture the original film and a uniformly chosen block of samples. Repeat with matching settings and a localized `set_transform` or `set_material_pbr` operation. A `native_correlated_block` result traces the matching block globally and finishes the remaining samples in the edit rectangle. The host combines signed linear values. Include capture and transfers when comparing repeated edits. Record `block_index` to replay a given block. Vary it when measuring variance.
+**Native residual.** Add `"native_residual":true,"base_samples":64,"bg_samples":4,"seed_base":101` to a residual request. Use `ops:[]` first to capture the original film and a uniformly chosen block of samples. Repeat with matching settings and a supported local edit. A `native_correlated_block` result traces the matching block globally and finishes the remaining samples in the edit rectangle. The host combines signed linear values. Include capture and transfers when comparing repeated edits. Record `block_index` to replay a given block. Vary it when measuring variance.
 
-Use an opaque, single-layer fixed-budget Metal render up to 4,194,304 pixels with the cache enabled. Avoid other integrator experiments, active sample subsets, compositor effects and tiling. The background count must be a positive proper divisor of the base count. Camera changes, a missing capture or predicted work near a full render can trigger full tracing. Unsupported requests can fail. Read the actual strategy before attributing a result to reuse.
+- For `set_transform`, name an existing scene-private mesh object exactly. Only position, rotation and scale can change.
+- For `set_material_pbr`, supply `material` and omit `object`. Use an existing session-owned material with a Principled shader connected directly to the surface output. Only `base_color`, `roughness` and `metallic` can change. All three inputs must be unlinked.
+- Camera and light fallbacks require a single operation on a private object with unshared data and `apply_edit:false`. Use the active camera for a cut, or adjust only the energy or color of an existing light.
+
+For paired blocks use a cached, opaque Metal frame up to 4,194,304 pixels, one enabled layer, one view and a fixed sample budget. Disable sample subsets, time limits, layer sample overrides and other integrator experiments. Avoid the sequencer, compositor effects and tiling. The background count must be a positive proper divisor of the base count. Use an undenoised EXR for signed linear output. A local `delta_output_path` requires a matching capture. A camera cut, cache miss or large predicted workload can trigger full tracing. Check `strategy` and `correction_available` before claiming reuse.
 
 **Timeline.** Supply an integer `timeline_start` to `render.sequence` to evaluate keyframes from that Blender frame. This replaces the synthetic orbit. Omit `camera` to follow scene camera switches. Use one view layer, motion blur off, a perspective or orthographic camera and `mode:"denoised"`.
 
@@ -174,7 +179,7 @@ Use an opaque, single-layer fixed-budget Metal render up to 4,194,304 pixels wit
 
 Timeline history resets at each resumed chunk. When other sessions are active the scheduler may split a request into single frames. For a contiguous single-worker test set `checkpoint_frames:0` as above, accepting that the sequence occupies the worker until completion.
 
-The worker recognizes `CUT` marker prefixes and the `cut_frames` scene property. Camera jumps and projection changes can invalidate history. The in-process route requests a two-sample native primary edge guide and conservatively resets the whole frame on detected animation. Set `ALBEDO_INPROCESS_METALFX=0` at worker launch to exercise the external helper's reveal mask with Cycles vectors. Inspect frame metadata and compare motion, disocclusions and cuts against fresh frames. Requested motion data does not establish trail-free output.
+The worker recognizes `CUT` marker prefixes and the `cut_frames` scene property. Camera jumps and projection changes can invalidate history. The in-process route requests a two-sample native primary edge guide and conservatively resets the whole frame on detected animation. Set `ALBEDO_INPROCESS_METALFX=0` at worker launch to exercise the external helper's reveal mask with Cycles vectors. On the external route, inspect `history_preserved` alongside `reset_reason`. Compare motion, disocclusions and cuts against fresh frames. Requested motion data does not establish trail-free output.
 
 ## History and export
 

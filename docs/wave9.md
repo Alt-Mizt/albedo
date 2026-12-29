@@ -11,7 +11,7 @@ RUN="$(mktemp -d)"
 export ALBEDO_METALFX_BIN="$PWD/native/albedo-metalfx/bin/albedo-metalfx"
 ```
 
-Run GPU jobs **one at a time**. Shut down any earlier test daemon first. Separate profiling and Metal validation runs from wall-time measurements. For default comparisons, start a fresh process without experimental flags.
+Run GPU jobs **one at a time**. Shut down any earlier test daemon first. Separate profiling and Metal validation runs from wall-time measurements. Run each opt-in experiment separately in a fresh process. Clear all experimental flags for default comparisons.
 
 ## Rendering controls
 
@@ -20,7 +20,7 @@ Run GPU jobs **one at a time**. Shut down any earlier test daemon first. Separat
 | `0039` Can a render yield without changing the image? | Use [cooperative rendering](../PROTOCOL.md#cooperative-cycles-rendering). Compare one uninterrupted frame with one paused and resumed at the same seed. | Compare linear buffers, time from command to observed pause, and wall cost excluding the deliberate pause. Measure the snapshot export separately. |
 | `0040` Can a local edit reuse a base frame? | Use [native residual capture and replay](../PROTOCOL.md#optional-native-residual-and-timeline-paths). Move a reflective subject, then cut the camera. | Include the initial capture. Confirm signed shadow and reflection removal, compare against a fresh render and verify invalidation on the cut. |
 | `0041` Does finer material sorting help? | Launch the candidate with `ALBEDO_METAL_LOCALITY=1`. Leave `CYCLES_METAL_SORT_PARTITION_ELEMENTS` unset. | Only eligible local atomic sort queues change. Check logs for an actual partition change. A no-op run cannot establish a win. |
-| `0042` Can indirect light guide new samples? | Launch with `CYCLES_ALBEDO_GI_GUIDE=1` on Metal. Use fixed samples, both contribution clamps at zero, no light groups, shadow catcher or path replay. | A frame-local guide learns first diffuse directions in 16×16 pixel tiles using 4×4 bins in sampling space. It keeps a uniform component and traces new paths. Compare independent seeds at equal wall time including training. |
+| `0042` Can indirect light guide new samples? | Launch with `CYCLES_ALBEDO_GI_GUIDE=1` on Metal. Start at sample offset zero with fixed samples, both contribution clamps at zero, no light groups, shadow catcher or path replay. | A frame-local guide learns primary diffuse and Oren–Nayar directions in 16×16 pixel tiles using 4×4 bins in sampling space. It keeps a uniform component and traces new paths. Compare independent seeds at equal wall time including training. |
 | `0043` Can visible demand stay bounded? | Run the paged city route below with and without Metal. | Distinguish CPU ray traversal, unique decoded bytes, host cache and physical footprint from atlas uploads. |
 
 The prior default compact opaque path can be disabled with `ALBEDO_COMPACT_OPAQUE=0` for diagnosis. Wave 8's optional direct-light reuse (`ALBEDO_RESTIR_TEMPORAL=1`) is separate from indirect guiding. The MetalFX edge guide (`ALBEDO_NATIVE_PRIMARY_EDGE=1`, `ALBEDO_NATIVE_PRIMARY_EDGE_SPP=2`) targets preview quality. Keep those flags out of strict default timings.
@@ -63,9 +63,9 @@ with TemporaryDirectory() as root:
     assert store.read("take").assets["mesh/hero"] == base.assets["mesh/hero"]
 ```
 
-Use immutable bytes for each resource and pass the current revision as `base` for subsequent updates. Publishing a stale head fails. Keep the store on a trusted local filesystem with atomic rename. A checkpoint of a closed `.blend` preserves file bytes. Pack external dependencies separately.
+Use immutable bytes in pages up to 64 MiB. Pass unchanged revisions issued by the same project for `base` and `share`. Publishing a stale head fails. Keep the store on a trusted local filesystem with atomic rename. A checkpoint of a closed `.blend` preserves file bytes. Pack external dependencies separately.
 
-The private Blender replay test uses real mesh positions, unlinked Principled Base Color values, static float RGBA images and a camera lens override. Use `scene_edit` for those resource bindings. The byte strings above illustrate storage only. `restore_private` opens a new file and replaces the current Blender scene, so use it in a disposable worker. Rebind resources after replacing the source file.
+The private Blender replay test uses real mesh positions, unlinked Principled Base Color values, static float RGBA images and a camera lens override. Use `scene_edit` for mesh, material and texture bindings and `camera/lens_mm` for the lens. The byte strings above illustrate storage only. `restore_private` opens a new file and replaces the current Blender scene, so use it in a disposable worker. Rebind resources after replacing the source file.
 
 ## Delta transfer and sample splitting
 
@@ -79,7 +79,7 @@ For file transfer only, start a cache on loopback. Use a second terminal with th
 "$A" sync push --addr 127.0.0.1:7447 --file "$PACKED" --remote-path scene.blend
 ```
 
-The CPU loopback audit starts its own nodes, renders the complete sample range and split ranges, then interrupts a test worker and checks recovery. Provide a trusted packed scene up to 2 GiB. Use `--ocio /path/to/config.ocio` if the configuration is outside the app bundle.
+The CPU loopback audit starts its own nodes, renders the complete sample range and split ranges, then interrupts a test worker and checks recovery. Provide a trusted packed scene up to 2 GiB with one view and one view layer. The audit disables compositing and the sequencer. Use `--ocio /path/to/config.ocio` if the configuration is outside the app bundle.
 
 ```sh
 python3 worker/albedo_worker/distributed_worker.py --check --albedo "$A" \

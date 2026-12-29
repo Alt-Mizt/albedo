@@ -118,7 +118,7 @@ Wave 7 also recorded **8/8** independent projects with the same material name, e
 
 ## Wave 9 experiments
 
-[Run the experiments](docs/wave9.md) for sample-boundary pause and cancellation, isolated snapshot rendering, native residual replay, Metal material sorting, indirect guiding, paged city traversal, immutable checkpoints, distributed sample ranges and animated Jozi previews. The guide distinguishes CPU, GPU and file-level tests. The locked workspace build produces both `target/release/albedo` and `target/release/albedo-checkpoint`. It also covers how to reproduce a sustained 16-client trace and score linear images without conflating a perceptual proxy with LPIPS.
+[Run the experiments](docs/wave9.md) for sample-boundary pause and cancellation, isolated snapshot rendering, native residual replay, Metal material sorting, indirect guiding, paged city traversal, immutable checkpoints, distributed sample ranges and animated Jozi previews. The guide distinguishes CPU, GPU and file-level tests. It covers the sustained 16-client trace and explains the limits of the image comparison proxy. The locked workspace build produces both `target/release/albedo` and `target/release/albedo-checkpoint`.
 
 ## Verify and build
 
@@ -130,7 +130,7 @@ export BLENDER_SRC=/path/to/clean/blender
 ./scripts/build-patched-blender.sh --dry-run --blender-src "$BLENDER_SRC"
 ```
 
-The six checks cover Rust formatting, Clippy, Rust tests, Python compilation, the native helper on Apple Silicon and patch application. A skipped native check on another platform cannot establish Metal compatibility. For a full build, use a separate **disposable build source** at the pinned revision. The build script detaches HEAD, modifies that source and installs under the build directory. Keep comparison sources and app bundles separate. Allow space for dependencies, compilation and at least 15 GiB of free disk throughout.
+The six checks cover Rust formatting, Clippy, Rust tests, Python compilation, the native helper on Apple Silicon and patch application. Run the [opt-in hardware tests](docs/wave9.md) separately. A skipped native check on another platform cannot establish Metal compatibility. For a full build, use a separate **disposable build source** at the pinned revision. The build script detaches HEAD, modifies that source and installs under the build directory. Keep comparison sources and app bundles separate. Allow space for dependencies, compilation and at least 15 GiB of free disk throughout.
 
 ```sh
 ./scripts/build-patched-blender.sh --blender-src /path/to/build-source --build-dir /path/to/build --jobs 2
