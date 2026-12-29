@@ -1,0 +1,170 @@
+diff --git a/intern/cycles/session/session.cpp b/intern/cycles/session/session.cpp
+--- a/intern/cycles/session/session.cpp
++++ b/intern/cycles/session/session.cpp
+@@ -3,6 +3,17 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include <cstring>
++
++#if defined(__APPLE__)
++#  include <charconv>
++#  include <chrono>
++#  include <cstdio>
++#  include <cstdlib>
++#  include <fcntl.h>
++#  include <sys/stat.h>
++#  include <thread>
++#  include <unistd.h>
++#endif
+ 
+ #include "device/cpu/device.h"
+ #include "device/device.h"
+@@ -160,11 +171,128 @@
+   return path_trace_->ready_to_reset();
+ }
+ 
++#if defined(__APPLE__)
++/* A single offline render owns this descriptor. The arbiter writes command byte 0 and
++ * reads acknowledgement byte 1, eight decimal samples and completion marker at byte 10.
++ * Check only between complete RenderWorks, never from a kernel or under a scene lock. */
++class AlbedoBatchControl {
++ public:
++  explicit AlbedoBatchControl(RenderScheduler &scheduler) : scheduler_(scheduler) {}
++  AlbedoBatchControl(const AlbedoBatchControl &) = delete;
++  AlbedoBatchControl &operator=(const AlbedoBatchControl &) = delete;
++  ~AlbedoBatchControl()
++  {
++    if (fd_ >= 0) {
++      /* The pipeline resets limits on each batch. The last schedule may have no work. */
++      scheduler_.set_limit_samples_per_update(0);
++      close(fd_);
++    }
++  }
++
++  bool configure(const double time_limit)
++  {
++    const char *count = std::getenv("ALBEDO_YIELD_EVERY_SAMPLES");
++    if (!count) {
++      return true;
++    }
++    const char *end = count + std::strlen(count);
++    const auto parsed = std::from_chars(count, end, interval_);
++    if (parsed.ec != std::errc() || parsed.ptr != end || interval_ < 1 ||
++        interval_ > Integrator::MAX_SAMPLES || time_limit != 0.0)
++    {
++      return false;
++    }
++
++    const char *path = std::getenv("ALBEDO_YIELD_CONTROL");
++    if (!path) {
++      return false;
++    }
++    fd_ = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    struct stat st = {};
++    char reserved[6];
++    return fd_ >= 0 && fstat(fd_, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
++           (st.st_mode & 0777) == 0600 && st.st_nlink == 1 && st.st_size == 16 &&
++           pread(fd_, reserved, 6, 10) == 6 && std::memcmp(reserved, "      ", 6) == 0;
++  }
++
++  void limit() const
++  {
++    if (fd_ >= 0) {
++      scheduler_.set_limit_samples_per_update(interval_ - completed_ % interval_);
++    }
++  }
++
++  void boundary(Progress &progress, const RenderWork &work)
++  {
++    if (fd_ < 0 || work.path_trace.num_samples == 0) {
++      return;
++    }
++    completed_ = work.path_trace.start_sample - work.path_trace.sample_offset +
++                 work.path_trace.num_samples;
++    bool paused = false;
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
++    while (!progress.get_cancel()) {
++      char command;
++      if (pread(fd_, &command, 1, 0) != 1 || (command != 'R' && command != 'C' && command != 'P')) {
++        progress.set_error("Invalid render control command");
++        return;
++      }
++      if (!paused || command != 'P') {
++        char status[10];
++        if (std::snprintf(status, sizeof(status), "%c%08d", command, completed_) != 9 ||
++            pwrite(fd_, status, 9, 1) != 9)
++        {
++          progress.set_error("Cannot acknowledge render control");
++          return;
++        }
++      }
++      if (command == 'R') {
++        return;
++      }
++      if (command == 'C') {
++        progress.set_cancel("Render cancelled at sample boundary");
++        return;
++      }
++      struct stat st = {};
++      if (fstat(fd_, &st) != 0 || st.st_nlink != 1 || std::chrono::steady_clock::now() >= deadline) {
++        progress.set_error("Render control lost or pause expired");
++        return;
++      }
++      paused = true;
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++  }
++
++  void finish(Progress &progress) const
++  {
++    if (fd_ >= 0 && !progress.get_cancel() && pwrite(fd_, "D", 1, 10) != 1) {
++      progress.set_error("Cannot acknowledge render completion");
++    }
++  }
++
++ private:
++  RenderScheduler &scheduler_;
++  int fd_ = -1;
++  int interval_ = 0;
++  int completed_ = 0;
++};
++#endif
++
+ void Session::run_main_render_loop()
+ {
++#if defined(__APPLE__)
++  AlbedoBatchControl control(render_scheduler_);
++  if (params.background && !control.configure(params.time_limit)) {
++    progress.set_error("Invalid sample interval, time limit or render control file");
++    return;
++  }
++#endif
+   path_trace_->zero_display();
+ 
+   while (true) {
++#if defined(__APPLE__)
++    control.limit();
++#endif
+     RenderWork render_work = run_update_for_next_iteration();
+ 
+     const bool did_cancel = progress.get_cancel();
+@@ -185,6 +313,9 @@
+ 
+       if (params.background) {
+         /* if no work left and in background mode, we can stop immediately. */
++#if defined(__APPLE__)
++        control.finish(progress);
++#endif
+         progress.set_status("Finished");
+         break;
+       }
+@@ -231,6 +362,9 @@
+ 
+     progress.set_update();
+ 
++#if defined(__APPLE__)
++    control.boundary(progress, render_work);
++#endif
+     if (did_cancel) {
+       break;
+     }

@@ -1,0 +1,202 @@
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 2406a7f..1347be7 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -18,6 +18,11 @@
+ #include "kernel/device/gpu/block_sizes.h"
+ #include "kernel/types.h"
+ 
++#ifdef __APPLE__
++#  include <sys/stat.h>
++#  include <unistd.h>
++#endif
++
+ CCL_NAMESPACE_BEGIN
+ 
+ static size_t estimate_single_state_size(const uint kernel_features, const int volume_stack_size)
+@@ -745,11 +750,150 @@ bool PathTraceWorkGPU::update_queue_counter_and_cache()
+   return true;
+ }
+ 
++#ifdef __APPLE__
++/* The worker lends one anonymous file for the duration of a synchronous render. It
++ * owns the cache key and lifetime. No pointers or render buffers survive a call.
++ * Keep in sync with _native_block_render in the worker. */
++struct AlbedoResidualRequest {
++  int32_t magic, mode, width, height, total, block, first, x0, y0, x1, y1, progress, seed;
++};
++static_assert(sizeof(AlbedoResidualRequest) == 13 * sizeof(int32_t));
++#endif
++
+ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+                                       const int start_sample,
+                                       const int samples_num,
+                                       const int sample_offset)
+ {
++#ifdef __APPLE__
++  const char *request_fd = getenv("ALBEDO_RESIDUAL_FD");
++  if (request_fd && request_fd[0]) {
++    char *end = nullptr;
++    const long descriptor = strtol(request_fd, &end, 10);
++    struct stat st = {};
++    AlbedoResidualRequest r = {};
++    const BufferParams &p = effective_buffer_params_;
++    const int pass = p.get_pass_offset(PASS_COMBINED);
++    const auto &data = device_scene_->data;
++    if (*end || descriptor < 3 || descriptor > INT_MAX || fstat(int(descriptor), &st) ||
++        !S_ISREG(st.st_mode) || st.st_nlink != 0 ||
++        pread(int(descriptor), &r, sizeof(r), 0) != ssize_t(sizeof(r)) ||
++        r.magic != 0x41524231 || (r.mode != 1 && r.mode != 2) ||
++        r.width != p.width || r.height != p.height || p.width <= 0 || p.height <= 0 ||
++        int64_t(p.width) * p.height > 4194304 || p.full_x || p.full_y || p.offset ||
++        p.stride != p.width || p.width != p.full_width || p.height != p.full_height ||
++        p.pass_stride < 4 || pass < 0 || pass > p.pass_stride - 4 ||
++        buffers_->buffer.size() < size_t(p.width) * p.height * p.pass_stride ||
++        r.total < 2 || r.total > 1048576 || r.block < 1 || r.block >= r.total ||
++        r.total % r.block || r.first < 0 || r.first > r.total - r.block || r.first % r.block ||
++        r.x0 < 0 || r.x1 > r.width || r.x0 >= r.x1 || r.y0 < 0 || r.y1 > r.height ||
++        r.y0 >= r.y1 || start_sample != r.progress || start_sample < 0 || samples_num < 1 ||
++        samples_num > r.total - start_sample || sample_offset != 0 ||
++        device_->info.type != DEVICE_METAL || data.film.pass_sample_count != PASS_UNUSED ||
++        data.film.pass_lightgroup != PASS_UNUSED || data.bake.use || has_shadow_catcher() ||
++        data.integrator.use_albedo_nrc || data.integrator.use_albedo_restir_temporal ||
++        (r.mode == 2 && r.seed != data.integrator.seed) ||
++        (r.mode == 1 && start_sample != 0 && r.seed != data.integrator.seed) ||
++        getenv("CYCLES_ALBEDO_PRB_TARGET"))
++    {
++      device_->set_error("Invalid or unsupported correlated residual request");
++      return;
++    }
++
++    const int fd = int(descriptor);
++    const size_t pixels = size_t(p.width) * p.height;
++    const ssize_t bytes = ssize_t(pixels * 3 * sizeof(float));
++    if (st.st_size != off_t(sizeof(r)) + bytes) {
++      device_->set_error("Correlated residual payload size mismatch");
++      return;
++    }
++
++    /* Permute sample indices into [j,j+m), [0,j), [j+m,N). The first m
++     * samples run everywhere in both renders. Remaining samples run everywhere
++     * on capture and only within the ROI on replay. Keep the original raster
++     * coordinates, pixel stride and sample indices for the Metal camera kernel. */
++    BufferParams region = p;
++    region.full_x = r.x0;
++    region.full_y = r.y0;
++    region.width = r.x1 - r.x0;
++    region.height = r.y1 - r.y0;
++    const int stop = start_sample + samples_num;
++    for (int i = start_sample; i < stop;) {
++      const bool global = i < r.block;
++      const bool prefix = i < r.first + r.block;
++      const int next = global ? min(stop, r.block) : (prefix ? min(stop, r.first + r.block) : stop);
++      const int sample = global ? i + r.first : (prefix ? i - r.block : i);
++      render_sample_region(statistics, sample, next - i, 0, (global || r.mode == 1) ? p : region);
++      if (is_cancel_requested() || device_->have_error()) {
++        return;
++      }
++
++      /* Store a single RGB control variate per pixel. For a uniform random
++       * block j of m samples, E[(N/m) * (new_j - old_j)] = new_N - old_N.
++       * This identity holds for finite Sobol sequences, including sample 0.
++       * Synchronize only at the block and film boundaries. Accumulation and
++       * signed reduction operate in raw film units, before exposure or clamping. */
++      const bool capture_block = r.mode == 1 && next == r.block;
++      if (capture_block || next == r.total) {
++        if (!copy_render_buffers_from_device()) {
++          device_->set_error("Correlated residual film readback failed");
++          return;
++        }
++        vector<float> control(pixels * 3);
++        if (!capture_block && pread(fd, control.data(), bytes, sizeof(r)) != bytes) {
++          device_->set_error("Correlated residual block unavailable");
++          return;
++        }
++        const float scale = float(r.total / r.block);
++        float *film = buffers_->buffer.data() + pass;
++        for (int y = 0; y < p.height; ++y) {
++          for (int x = 0; x < p.width; ++x) {
++            const size_t index = size_t(y) * p.width + x;
++            float *rgb = film + index * p.pass_stride;
++            float *k = control.data() + index * 3;
++            for (int c = 0; c < 3; ++c) {
++              if (capture_block) {
++                k[c] = -scale * rgb[c];
++              }
++              else if (r.mode == 1) {
++                k[c] += rgb[c];
++              }
++              else if (x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1) {
++                rgb[c] = k[c] + scale * rgb[c];
++              }
++            }
++          }
++        }
++        if (r.mode == 1) {
++          if (pwrite(fd, control.data(), bytes, sizeof(r)) != bytes) {
++            device_->set_error("Correlated residual capture failed");
++            return;
++          }
++        }
++        else if (!copy_render_buffers_to_device() || !queue_->synchronize()) {
++          device_->set_error("Correlated residual film upload failed");
++          return;
++        }
++      }
++      i = next;
++    }
++    r.progress = stop;
++    r.seed = data.integrator.seed;
++    if (pwrite(fd, &r, sizeof(r), 0) != ssize_t(sizeof(r))) {
++      device_->set_error("Correlated residual completion failed");
++    }
++    return;
++  }
++#endif
++  render_sample_region(statistics, start_sample, samples_num, sample_offset, effective_buffer_params_);
++}
++
++void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
++                                            const int start_sample,
++                                            const int samples_num,
++                                            const int sample_offset,
++                                            const BufferParams &region)
++{
+ #ifdef WITH_ALBEDO_PRB
+   if (!integrator_state_gpu_.albedo_prb &&
+       render_albedo_prb(statistics, start_sample, samples_num, sample_offset))
+@@ -764,7 +908,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+   work_tile_scheduler_.set_max_num_path_states(max_num_paths_ / 8);
+   const BVHLayoutMask layout = device_->get_bvh_layout_mask(device_scene_->data.kernel_features);
+   work_tile_scheduler_.set_accelerated_rt((layout & (BVH_LAYOUT_OPTIX | BVH_LAYOUT_METAL)) != 0);
+-  work_tile_scheduler_.reset(effective_buffer_params_,
++  work_tile_scheduler_.reset(region,
+                              start_sample,
+                              samples_num,
+                              sample_offset,
+@@ -850,7 +994,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+     }
+ 
+     if (nrc_warmup > 0) {
+-      work_tile_scheduler_.reset(effective_buffer_params_,
++      work_tile_scheduler_.reset(region,
+                                  batch_starts[batch],
+                                  batch_counts[batch],
+                                  sample_offset,
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.h b/intern/cycles/integrator/path_trace_work_gpu.h
+index 7356e2c..000e9de 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.h
++++ b/intern/cycles/integrator/path_trace_work_gpu.h
+@@ -56,6 +56,12 @@ class PathTraceWorkGPU : public PathTraceWork {
+   vector<float> albedo_prb_totals_;
+ #endif
+ 
++  void render_sample_region(RenderStatistics &statistics,
++                            int start_sample,
++                            int samples_num,
++                            int sample_offset,
++                            const BufferParams &region);
++
+   void alloc_integrator_soa();
+   void alloc_integrator_queue();
+   void alloc_integrator_sorting();

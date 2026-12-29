@@ -1,11 +1,13 @@
 # Blender 5.2 patch queue
 
-The 38 patches target `blender-v5.2-release` at `7ff2de0b`. Patches `0001`–`0023`
-apply to that revision independently; Wave 5–8 patches `0024`–`0038` layer cleanly
-on top of `0001`–`0023`. Use numeric order for the full build.
-`E0` preserves computation or scene semantics; `E1` preserves the unbiased
-light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
-`P0` enables opt-in perceptual acceleration (`0019`/`0024` MetalFX, `0022` NRC).
+The 43 patches target `blender-v5.2-release` at `7ff2de0bb2c1`. Patches `0001`–`0023`
+apply to that revision independently. Patches `0024`–`0043` build on the earlier stack.
+Use numeric order for the full build. Wave 9 adds five opt-in experiments.
+`E0` preserves computation or scene semantics. `E1` preserves the unbiased
+light-transport integral. Treat `0017` and `0021` as precision changes.
+`P0` marks a preview targeting perceptual parity. Certification requires
+the PSNR, LPIPS, crop and blinded verification gates in [SPEC.md](../../SPEC.md).
+The class column records design targets.
 
 | Patch | Upstream files | Change | Class |
 |---|---|---|---|
@@ -25,11 +27,11 @@ light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
 | [0014](0014-cycles-metal-unified-memory-nocopy.patch) | `device/device.h`, `device/memory.cpp`, `metal/device_impl.h` and `.mm` | Let Metal own eligible read-only host pages and skip the initial upload copy. | E0 |
 | [0015](0015-cycles-metal-queue-sync-coalescing.patch) | `metal/queue.h` and `.mm` | Wait directly on the shared event and remove an empty synchronization after image setup. | E0 |
 | [0016](0016-cycles-albedo-shm-direct-export.patch) | `blender/output_driver.cpp` | Read full-frame linear Combined into a mapped `ALBEDO01` file and publish it atomically. | E0 |
-| [0017](0017-cycles-image-8gb-fp16-budget.patch) | `blender/image.h`, `scene/image.cpp`, `image_cache.cpp`, `image_loader.h`, `image_oiio.h`, `util/image_metadata.h` | Optionally store scene-linear float color and environment images at half precision. | E0 off, E1 on |
+| [0017](0017-cycles-image-8gb-fp16-budget.patch) | `blender/image.h`, `scene/image.cpp`, `image_cache.cpp`, `image_loader.h`, `image_oiio.h`, `util/image_metadata.h` | Optionally store scene-linear float color and environment images at half precision. | E0 off, reduced precision on |
 | [0018](0018-cycles-persistent-camera-light-fast-sync.patch) | `blender/sync.cpp`, `sync.h`, `id_map.h`, `geometry.cpp`, `light.cpp` | Reuse persistent scene data for verified camera and direct light changes. | E0 |
 | [0019](0019-cycles-metal-inprocess-metalfx-denoiser.patch) | `device/metal/albedo_metalfx_denoiser.{h,mm}`, `integrator/denoiser_gpu.{h,cpp}`, `device/CMakeLists.txt` | Run Apple `MTLFXTemporalDenoisedScaler` / `MTLFXSpatialScaler` directly on live GPU `RenderBuffers` inside one `MTLCommandBuffer` (weak-linked `MetalFX`). | E0 off, P0 on |
 | [0020](0020-cycles-metal-restir-di.patch) | `kernel/light/albedo_restir_di.h`, `kernel/data_template.h`, `kernel/integrator/shade_surface.h`, `scene/integrator.cpp` | Opt-in strictly unbiased `E1` M-candidate direct-light RIS / ReSTIR-DI on Metal GPU (preserving original `ls.pdf` in MIS). | E0 off, E1 on |
-| [0021](0021-cycles-metal-astc-bc7-textures.patch) | `scene/albedo_ktx2_loader.{h,cpp}`, `util/types_image.h`, `device/metal/device_impl.mm`, `scene/image*.cpp` | Opt-in zero-decompression KTX2 hardware ASTC 4×4 and BC7 texture upload directly into Metal GPU VRAM (`4×–16×` VRAM savings). | E0 off, E1 on |
+| [0021](0021-cycles-metal-astc-bc7-textures.patch) | `scene/albedo_ktx2_loader.{h,cpp}`, `util/types_image.h`, `device/metal/device_impl.mm`, `scene/image*.cpp` | Opt-in zero-decompression KTX2 hardware ASTC 4×4 and BC7 texture upload directly into Metal GPU VRAM (`4×–16×` VRAM savings). | E0 off, reduced precision on |
 | [0022](0022-cycles-metal-hash-radiance-cache.patch) | `kernel/integrator/albedo_nrc.h`, `kernel/types.h`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_surface.h` | Opt-in 12 MiB lock-free multi-resolution spatial hash-grid radiance cache terminating diffuse/rough-hair bounces `≥ 2` in `O(1)`. | E0 off, P0 on |
 | [0023](0023-cycles-metal-wavefront-prb.patch) | `kernel/integrator/albedo_prb.h`, `integrator/albedo_prb_host.{h,cpp}`, `integrator/path_trace_work_gpu.{h,cpp}`, `kernel/integrator/shade_*.h` | Opt-in 2-pass `O(1)`-memory Wavefront Path-Replay Backpropagation differentiating Principled BSDF, Principled Hair `melanin`, UV texels, lights, and shading normals. | E0 off, Adjoint on |
 | [0024](0024-cycles-metal-native-halfres-metalfx-temporal.patch) | `device/denoise.h`, `blender/sync.cpp`, `scene/integrator.cpp`, `integrator/{path_trace,denoiser_gpu}.*`, `device/metal/albedo_metalfx_denoiser.*` | Native `0.5× → 1.0×` Cycles MetalFX upscaling, real double-precision camera matrices, world-space normal rotation, write-only `trans_tex` pack (zero in-place alpha race), `PASS_MOTION_WEIGHT` normalization, sky NDC depth, and analytical orbit reprojection. | E0 off, P0 on |
@@ -47,6 +49,11 @@ light-transport integral (or quantizes texels when `0017`/`0021` is opted in);
 | [0036](0036-cycles-metal-private-hot-tables-and-adaptive-paths.patch) | `device/metal/{device_impl.mm,queue.mm}`, `scene/{integrator.cpp,shader.cpp}` | Restrict Metal NoCopy `mmap` wrapping to buffers `>= 4 MiB` (`CYCLES_ALBEDO_METAL_NOCOPY_MIN_BYTES`) so small hot lookup tables stay in Metal's fast native buffer pool, adaptively keep `4,194,304` path states on `<= 10 GiB` Macs when `stats_.mem_used < 256 MiB` and headroom allows (dropping to `2,097,152` at `>= 256 MiB`), and enable `0033` compact opaque Principled BSDF by default (opt-out via `ALBEDO_COMPACT_OPAQUE=0`/`false`/`off`). | E0 / RAM |
 | [0037](0037-cycles-metal-native-edge-guide-subframes-aa.patch) | `integrator/{path_trace.*,denoiser_gpu.*}`, `device/metal/albedo_metalfx_denoiser.{h,mm}` | Wire `0035` native-resolution primary edge & direct-emission guide into the in-session MetalFX temporal subframe loop (`SUBFRAMES >= 2`, final pack and `tile.write` early-completion pack with scoped defer cleanup), upgrade to centered zero-mean anti-aliased `2 spp` diagonal subpixel jitter (configurable `1..4` via `ALBEDO_NATIVE_PRIMARY_EDGE_SPP`), normalize accumulated native passes by `native_sample_scale` with albedo-aware bilateral silhouette refinement, and subtract half-res emission consistently across intermediate `skip_pack=true` subframes. | E0 off, P0 on |
 | [0038](0038-cycles-metal-restir-temporal-offset-and-sample-fix.patch) | `kernel/light/albedo_restir_di.h`, `kernel/integrator/shade_surface.h` | Apply `integrate_surface_ray_offset` before `0034` temporal history opaque visibility traces (eliminating self-intersection darkening bias), gate temporal reservoir reuse in `shade_surface.h` on `rng_state->sample == albedo_restir_write_sample` (100% reuse at `1 spp/frame`, independent remaining samples at multi-spp), and align `albedo_restir_reconstruct_sample` / `albedo_restir_selection_pdf` `LIGHT_TRIANGLE` visibility flags, `LIGHT_BACKGROUND` shader/bounds, and `PATH_RAY_MIS_HAD_TRANSMISSION` parity with `light_sample_from_position`. | E0 off, E1 on |
+| [0039](0039-cycles-sample-batch-control.patch) | `session/session.cpp` | Poll a private control file at offline sample batch boundaries on macOS. | Opt-in |
+| [0040](0040-cycles-metal-correlated-residual.patch) | `integrator/path_trace_work_gpu.{cpp,h}` | Pair a global sample block with full region sampling for signed edits. | Opt-in |
+| [0041](0041-cycles-metal-local-material-sort.patch) | `device/metal/queue.mm` | Test smaller M3 shader sort windows when the scene and queue qualify. | Opt-in |
+| [0042](0042-cycles-metal-indirect-guiding.patch) | `kernel/integrator/{albedo_restir_guide,shade_surface}.h`, `kernel/CMakeLists.txt`, `device/metal/device_impl.mm`, `integrator/path_trace_work_gpu.cpp`, `scene/integrator.cpp` | Pilot diffuse directions and reweight later paths in 16 × 16 pixel regions. | Opt-in |
+| [0043](0043-cycles-metal-sparse-atlas.patch) | `blender/python.cpp`, `device/metal/{albedo_sparse.h,device_impl.mm}` | Allocate an explicit sparse RGBA8 texture atlas for the worker pager. | Opt-in |
 
 ## Check the queue
 
@@ -54,16 +61,7 @@ Run from the Albedo root. Set `BLENDER_SRC` to the unpatched checkout.
 These checks leave the source files untouched.
 
 ```sh
-set -eu
-test "$(git -C "$BLENDER_SRC" rev-parse HEAD)" = 7ff2de0bb2c1752308c125a2c78ef6bd20d8156f
-set -- "$PWD"/patches/blender-5.2/*.patch
-test "$#" -eq 38
-TMP_IDX="$(mktemp -t albedo-patch-idx.XXXXXX)"
-trap 'rm -f "$TMP_IDX"' EXIT
-cp "$BLENDER_SRC/.git/index" "$TMP_IDX"
-for patch do
-  GIT_INDEX_FILE="$TMP_IDX" git -C "$BLENDER_SRC" apply --cached "$patch"
-done
+BLENDER_SRC="$BLENDER_SRC" ./scripts/check.sh
 ```
 
 For a build, apply the queue to a separate disposable checkout. Regenerate
@@ -284,3 +282,41 @@ uses 16 samples for warm-up and four thereafter. The memory fixture
 requires at least three mesh merges, texture reduction and orphan removal.
 The blind four-parameter solve must more than halve loss and gain over
 3 dB PSNR. The optional tiger audit and renders run last.
+
+## Wave 9 experimental paths
+
+Leave these disabled for the default baseline. Launch a separate worker when
+changing the Metal feature set. Test each mode independently before combining
+modes. A successful compile does not establish speed, quality or equivalence.
+
+- **0039** uses `ALBEDO_YIELD_EVERY_SAMPLES` and `ALBEDO_YIELD_CONTROL`.
+  The worker supplies a unique 16-byte mode-0600 file per offline render.
+  The controller writes `R`, `P` or `C` at byte 0 to run, pause or cancel.
+  Cycles acknowledges at byte 1 with eight decimal digits of tile progress
+  at bytes 2–9 and marks normal completion with `D` at byte 10. The file
+  starts with spaces after the command. A paused render keeps its buffers
+  and times out after 60 seconds. Wall-time-limited renders are unsupported.
+  Pausing Cycles by itself does not make Blender reentrant.
+- **0040** uses a worker-owned anonymous descriptor in `ALBEDO_RESIDUAL_FD`.
+  The GPU traces the selected block over the full film in both renders,
+  then finishes the other samples in the edited rectangle on replay.
+  Outside the rectangle the native host code adds the scaled signed block
+  difference to the saved base in linear RGB. Include the capture, film
+  transfers and CPU reduction in cost comparisons. Use a fresh full render
+  when camera, cache identity or sampling requirements change.
+- **0041** sets smaller local material sort partitions when
+  `ALBEDO_METAL_LOCALITY=1` and the queue supports local atomic sorting on M3.
+  `CYCLES_METAL_SORT_PARTITION_ELEMENTS` takes precedence. Larger shader sets
+  and unsupported path pools retain the existing policy.
+- **0042** uses `CYCLES_ALBEDO_GI_GUIDE=1` at process launch on Metal.
+  Set both contribution clamps to zero and disable adaptive sampling for
+  the experiment. The guide borrows radiance cache storage, samples 4 × 4
+  directional bins on primary diffuse hits and clears history per render.
+  Every guided path still traces visibility. Compare multiple independent
+  seeds and include pilot time and memory when judging variance.
+- **0043** exposes `_cycles.albedo_sparse_create` and
+  `_cycles.albedo_sparse_sample` to Python. The caller owns a capsule with
+  1–256 slots and selects mip 0 (512²) or 1 (256²) per RGBA8 tile.
+  Mapping, blit and readback finish before slot reuse. This tests worker
+  demand and Metal residency separately from Cycles scene texture bindings.
+  It does not page arbitrary Blender geometry from an active ray kernel.

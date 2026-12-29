@@ -1,0 +1,59 @@
+diff --git a/intern/cycles/device/metal/queue.mm b/intern/cycles/device/metal/queue.mm
+--- a/intern/cycles/device/metal/queue.mm
++++ b/intern/cycles/device/metal/queue.mm
+@@ -380,6 +380,32 @@
+   return num_concurrent_states(state_size) / 4;
+ }
+ 
++/* A local sort first buckets contiguous state indices, then groups by shader within each
++ * bucket. On M3 a smaller window may keep more scattered state loads in cache during surface
++ * shading. Allow for sparse waves by targeting 512 slots per shader (four full SIMD groups at
++ * quarter occupancy), then round up to a power of two. Leave larger shader sets on the usual
++ * policy. Bound the partition count because sort_write_pass scans all preceding partitions. */
++static int albedo_local_sort_partitions(const int max_num_paths, const uint max_scene_shaders)
++{
++  constexpr int min_window = 16384;
++  constexpr int max_window = 65536;
++  constexpr int max_partitions = 256;
++  constexpr uint slots_per_shader = 512;
++  if (max_scene_shaders == 0 || max_scene_shaders > max_window / slots_per_shader) {
++    return 0;
++  }
++
++  int window = min_window;
++  while (uint(window) < max_scene_shaders * slots_per_shader) {
++    window *= 2;
++  }
++  const int partitions = max_num_paths / window;
++  if (window == max_window || partitions < 2 || partitions > max_partitions) {
++    return 0;
++  }
++  return partitions;
++}
++
+ int MetalDeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shaders) const
+ {
+   if (const char *env_sort_partition = getenv("CYCLES_METAL_SORT_PARTITION_ELEMENTS")) {
+@@ -388,6 +414,22 @@
+       return max(max_num_paths / sort_partition_elements, 1);
+     }
+     return 1;
++  }
++
++  /* Keep explicit partition overrides authoritative. This changes index order only, leaving
++   * the path pool, sampler, shader code, and number of samples untouched. */
++  const char *locality = getenv("ALBEDO_METAL_LOCALITY");
++  if (locality && locality[0] == '1' && locality[1] == '\0' && supports_local_atomic_sort() &&
++      MetalInfo::get_apple_gpu_architecture(mtlDevice_) == APPLE_M3)
++  {
++    const int partitions = albedo_local_sort_partitions(max_num_paths, max_scene_shaders);
++    if (partitions > 0) {
++      metal_printf("Local material sort: %d partitions, %d paths, %u shaders",
++                   partitions,
++                   max_num_paths,
++                   max_scene_shaders);
++      return partitions;
++    }
+   }
+ 
+   int sort_partition_elements = MetalInfo::optimal_sort_partition_elements();

@@ -1,0 +1,296 @@
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index d75a120..bb62579 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -420,6 +420,12 @@ static int bucket_svm_stack_size(const int required)
+     global_defines += "#define WITH_ALBEDO_PRB\n";
+   }
+ #  endif
++  /* Keep the directional histogram and its register pressure out of generic
++   * pipelines unless guiding was explicitly requested at process launch. */
++  const char *guide = getenv("CYCLES_ALBEDO_GI_GUIDE");
++  if (guide && guide[0] == '1' && guide[1] == '\0') {
++    global_defines += "#define WITH_ALBEDO_GI_GUIDE\n";
++  }
+   global_defines += "#define __KERNEL_METAL_APPLE__\n";
+   if (@available(macos 14.0, *)) {
+     /* Use Program Scope Global Built-ins, when available. */
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 2406a7f..f1cacb7 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -564,6 +564,7 @@ uint64_t PathTraceWorkGPU::compute_albedo_nrc_scene_hash() const
+    * excluding camera pose, pixel_jitter, and random seed so temporal subframes and static-
+    * lighting camera orbits reuse the warm cache. */
+   const KernelIntegrator &kint = device_scene_->data.integrator;
++  hash_u64(uint64_t(kint.use_albedo_nrc));
+   hash_f32(kint.albedo_nrc_base_cell);
+   hash_f32(kint.albedo_nrc_distance_scale);
+   hash_u64(uint64_t(kint.use_direct_light));
+@@ -773,14 +774,17 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+   prepare_albedo_restir_frame(start_sample, sample_offset);
+ 
+   const bool nrc_allocated = (albedo_nrc_table_.data_size != 0);
++  const bool guide = device_scene_->data.integrator.use_albedo_nrc == 2;
+   const char *nrc_force_env = getenv("CYCLES_ALBEDO_NRC_FORCE");
+   const bool nrc_force = (nrc_force_env != nullptr && nrc_force_env[0] != '\0' &&
+                           nrc_force_env[0] != '0');
+   /* Persistent cross-frame NRC cache is ON by default whenever CYCLES_ALBEDO_NRC=1;
+    * set CYCLES_ALBEDO_NRC_PERSIST=0 to force cold wipe + warmup on every start_sample == 0. */
+   const char *nrc_persist_env = getenv("CYCLES_ALBEDO_NRC_PERSIST");
+-  const bool nrc_persist = (nrc_persist_env == nullptr || nrc_persist_env[0] == '\0' ||
+-                            nrc_persist_env[0] != '0');
++  /* Direction bins are local to the current render. Even a static camera can
++   * see different geometry. Always clear the guide before the first batch. */
++  const bool nrc_persist = !guide && (nrc_persist_env == nullptr || nrc_persist_env[0] == '\0' ||
++                                      nrc_persist_env[0] != '0');
+   /* When persistence is disabled, invalidate any warm cache at the start of a new render even if
+    * RenderScheduler's initial 1-sample chunk keeps nrc_active == false on start_sample == 0. */
+   if (nrc_allocated && start_sample == 0 && !nrc_persist) {
+@@ -794,7 +798,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+    * (or the persisted cache is already warm) so cold low-spp renders never pay warmup overhead. */
+   const int end_sample = start_sample + samples_num;
+   const bool nrc_active = nrc_allocated &&
+-                          (nrc_force || nrc_reuse_warm || end_sample > 16 || samples_num > 16);
++                          (guide || nrc_force || nrc_reuse_warm || end_sample > 16 || samples_num > 16);
+ 
+   auto set_nrc_bindings = [&](const bool enable_table, const bool enable_training) {
+     AlbedoNrcSlot *want_table = enable_table ? (AlbedoNrcSlot *)albedo_nrc_table_.device_pointer :
+diff --git a/intern/cycles/kernel/CMakeLists.txt b/intern/cycles/kernel/CMakeLists.txt
+index 476c644..f76e06e 100644
+--- a/intern/cycles/kernel/CMakeLists.txt
++++ b/intern/cycles/kernel/CMakeLists.txt
+@@ -191,6 +191,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
+   integrator/intersect_volume_stack.h
+   integrator/guiding.h
+   integrator/albedo_nrc.h
++  integrator/albedo_restir_guide.h
+   integrator/megakernel.h
+   integrator/mnee.h
+   integrator/path_state.h
+diff --git a/intern/cycles/kernel/integrator/albedo_restir_guide.h b/intern/cycles/kernel/integrator/albedo_restir_guide.h
+new file mode 100644
+index 0000000..7fbbf35
+--- /dev/null
++++ b/intern/cycles/kernel/integrator/albedo_restir_guide.h
+@@ -0,0 +1,129 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "kernel/integrator/albedo_nrc.h"
++#include "kernel/sample/sobol_burley.h"
++
++CCL_NAMESPACE_BEGIN
++
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_GI_GUIDE)
++/* Online directional guiding in the primary diffuse closure's sample square.
++ * The pilot uses ordinary Cycles paths including shadow visibility. Once all
++ * queues drain, the NRC publish pass freezes 4x4 directional means for each
++ * screen tile. No cached radiance is ever added to the image in this mode.
++ *
++ * Each binary split maps [0, p) to the left half of the domain and [p, 1)
++ * to the right. Return the Jacobian of that map. The product over four splits
++ * is (1/16)/P(bin), conditional on the pilot, receiver and selected closure. */
++ccl_device_inline float albedo_guide_split(ccl_private float *u,
++                                           const float left,
++                                           const float right,
++                                           ccl_private uint *bit)
++{
++  const float p = left / (left + right);
++  *bit = uint(*u >= p);
++  const float mass = *bit ? (1.0f - p) : p;
++  *u = (*bit ? (*u - p) : *u) / mass;
++  return 0.5f / mass;
++}
++
++ccl_device_inline float albedo_guide_axis(ccl_private float *u,
++                                         const float a,
++                                         const float b,
++                                         const float c,
++                                         const float d,
++                                         ccl_private uint *bin)
++{
++  uint hi, lo;
++  float jacobian = albedo_guide_split(u, a + b, c + d, &hi);
++  jacobian *= albedo_guide_split(u, hi ? c : a, hi ? d : b, &lo);
++  *bin = hi * 2u + lo;
++  *u = (float(*bin) + fminf(*u, 0.99999976f)) * 0.25f;
++  return jacobian;
++}
++
++ccl_device_inline float albedo_guide_diffuse(KernelGlobals kg,
++                                            IntegratorState state,
++                                            const ccl_private ShaderData *sd,
++                                            const ccl_private ShaderClosure *sc,
++                                            ccl_private float3 *rand_bsdf)
++{
++  (void)kg;
++  const ccl_global AlbedoNrcSlot *table = kernel_integrator_state.albedo_nrc_table;
++  if (table == nullptr || INTEGRATOR_STATE(state, path, bounce) != 0 ||
++      (sc->type != CLOSURE_BSDF_DIFFUSE_ID && sc->type != CLOSURE_BSDF_OREN_NAYAR_ID) ||
++      (sd->flag & (SD_TRANSPARENT | SD_RAY_PORTAL | SD_BSSRDF | SD_HOLDOUT |
++                   SD_BSDF_HAS_TRANSMISSION)))
++  {
++    return 1.0f;
++  }
++
++  const uint pixel = INTEGRATOR_STATE(state, path, render_pixel_index);
++  const uint width = max(1u, uint(kernel_data.cam.width));
++  const uint tile = (pixel % width) / 16u + (pixel / width / 16u) * ((width + 15u) / 16u);
++  /* Aliasing on large images only mixes proposals. Each bin has full support. */
++  const uint base = (tile * 16u) & kAlbedoNrcTableMask;
++  ccl_global AlbedoNrcPathAnchor *anchors = kernel_integrator_state.albedo_nrc_path_state;
++  if (anchors != nullptr) {
++    /* Anchor after primary emission and NEE. Count even black suffixes.
++     * Pilot contributions already contain camera and BSDF throughput. */
++    const uint x = min(3u, uint(rand_bsdf->x * 4.0f));
++    const uint y = min(3u, uint(rand_bsdf->y * 4.0f));
++    anchors[state].slot_index = base + 4u * y + x;
++    anchors[state].inv_throughput_r = 1.0f;
++    anchors[state].inv_throughput_g = 1.0f;
++    anchors[state].inv_throughput_b = 1.0f;
++    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_ALBEDO_NRC_TRAIN;
++    return 1.0f;
++  }
++
++  /* Independent Owen scramble for the conditional direction. Reusing the
++   * pilot's stratified sequence can correlate later draws with the proposal.
++   * Preserve the closure choice in z, including for an uninformative tile. */
++  const float2 uv = sobol_burley_sample_2D(INTEGRATOR_STATE(state, path, sample),
++                                           0x31cfb4e7u,
++                                           albedo_nrc_mix32(pixel ^ kernel_data.integrator.seed),
++                                           0xffffffffu);
++  rand_bsdf->x = uv.x;
++  rand_bsdf->y = uv.y;
++  float mass[16];
++  float total = 0.0f;
++  for (uint i = 0; i < 16; ++i) {
++    const uint bc = table[base + i].pub_bc;
++    if ((bc >> 16u) < 3u) {
++      return 1.0f;
++    }
++    float r, g;
++    albedo_nrc_unpack_half2(table[base + i].pub_rg, &r, &g);
++    mass[i] = r + g + albedo_nrc_unpack_half_lo(bc);
++    total += mass[i];
++  }
++  if (!(total > 1e-8f) || !isfinite_safe(total)) {
++    return 1.0f;
++  }
++
++  /* 3/8 uniform + 5/8 directional. This bounds the correction by 8/3
++   * even for missing, noisy or completely occluded pilot directions. */
++  float row[4];
++  for (uint y = 0; y < 4; ++y) {
++    row[y] = 0.0f;
++    for (uint x = 0; x < 4; ++x) {
++      const uint i = y * 4u + x;
++      mass[i] += total * (3.0f / 80.0f);
++      row[y] += mass[i];
++    }
++  }
++  uint x, y;
++  float u = uv.x, v = uv.y;
++  const float jy = albedo_guide_axis(&v, row[0], row[1], row[2], row[3], &y);
++  const uint j = y * 4u;
++  const float jx = albedo_guide_axis(
++      &u, mass[j], mass[j + 1u], mass[j + 2u], mass[j + 3u], &x);
++  rand_bsdf->x = u;
++  rand_bsdf->y = v;
++  return jx * jy;
++}
++#endif
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index e28b82c..1f59699 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -17,6 +17,7 @@
+ #include "kernel/geom/triangle.h"
+ 
+ #include "kernel/integrator/albedo_nrc.h"
++#include "kernel/integrator/albedo_restir_guide.h"
+ #include "kernel/integrator/guiding.h"
+ #include "kernel/integrator/shadow_linking.h"
+ #include "kernel/integrator/subsurface.h"
+@@ -680,6 +681,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+   else
+ #endif
+   {
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_GI_GUIDE)
++    const float jacobian = kernel_data.integrator.use_albedo_nrc == 2 ?
++                               albedo_guide_diffuse(kg, state, sd, sc, &rand_bsdf) :
++                               1.0f;
++#endif
+     label = surface_shader_bsdf_sample_closure(kg,
+                                                sd,
+                                                sc,
+@@ -696,6 +702,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+     }
+     mis_pdf = bsdf_pdf;
+     unguided_bsdf_pdf = bsdf_pdf;
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_GI_GUIDE)
++    /* Preserve Cycles' complementary NEE/emitter MIS and roughness PDFs.
++     * Only the throughput denominator changes under this reparameterization. */
++    bsdf_pdf /= jacobian;
++#endif
+   }
+ 
+   if (label & LABEL_TRANSPARENT) {
+@@ -1008,7 +1019,7 @@ ccl_device_inline bool integrate_surface_albedo_nrc_pre_svm(
+     ccl_global float *ccl_restrict render_buffer)
+ {
+ #if defined(__KERNEL_GPU__)
+-  if (!kernel_data.integrator.use_albedo_nrc) {
++  if (kernel_data.integrator.use_albedo_nrc != 1) {
+     return false;
+   }
+ #  if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
+@@ -1114,7 +1125,7 @@ ccl_device_inline bool integrate_surface_albedo_nrc(KernelGlobals kg,
+                                                     ccl_global float *ccl_restrict render_buffer)
+ {
+ #if defined(__KERNEL_GPU__)
+-  if (!kernel_data.integrator.use_albedo_nrc) {
++  if (kernel_data.integrator.use_albedo_nrc != 1) {
+     return false;
+   }
+ 
+@@ -1246,7 +1257,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
+    * post-SVM training and pre-SVM query hash identically even on bump-mapped materials. */
+   float3 nrc_dir = zero_float3();
+   bool nrc_pre_svm_checked = false;
+-  if (kernel_data.integrator.use_albedo_nrc) {
++  if (kernel_data.integrator.use_albedo_nrc == 1) {
+ #ifdef __DPDU__
+     nrc_dir = ((sd.type & PRIMITIVE_CURVE) != 0) ? sd.dPdu : sd.N;
+ #else
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index 33da1ff..8f6bbd8 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -330,7 +330,22 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     const bool has_lightgroups = !scene->lightgroups.empty();
+     const bool enable_nrc = (nrc_env != nullptr && nrc_env[0] != '\0' && nrc_env[0] != '0' &&
+                              !prb_active && !has_lightgroups);
+-    kintegrator->use_albedo_nrc = enable_nrc ? 1 : 0;
++    /* Mode 2 borrows only NRC storage, suffix recording and the publish barrier.
++     * A contribution clamp after importance weighting changes the target integral.
++     * Leave clamped and adaptive renders on their configured path. */
++    const char *guide_env = getenv("CYCLES_ALBEDO_GI_GUIDE");
++    const bool request_guide = guide_env && guide_env[0] == '1' && guide_env[1] == '\0';
++    bool enable_guide = false;
++#if defined(WITH_METAL) && defined(__APPLE__)
++    enable_guide = request_guide && albedo_metalfx_device_supported(device) && !prb_active &&
++                   !has_lightgroups && !scene->has_shadow_catcher() && !use_adaptive_sampling &&
++                   sample_clamp_indirect == 0.0f && sample_clamp_direct == 0.0f;
++#endif
++    if (request_guide) {
++      LOG_INFO << (enable_guide ? "Enabling frame-local diffuse direction guiding" :
++                                  "Unsupported guide configuration, using ordinary tracing");
++    }
++    kintegrator->use_albedo_nrc = request_guide ? (enable_guide ? 2 : 0) : (enable_nrc ? 1 : 0);
+     float base_cell = 0.02f;
+     if (const char *cell_env = getenv("CYCLES_ALBEDO_NRC_CELL")) {
+       const float parsed = strtof(cell_env, nullptr);

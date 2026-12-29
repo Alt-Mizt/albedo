@@ -1,0 +1,298 @@
+diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
+--- a/intern/cycles/blender/python.cpp
++++ b/intern/cycles/blender/python.cpp
+@@ -33,6 +33,7 @@
+ #include "scene/osl.h"
+ 
+ #ifdef WITH_METAL
++#  include "device/metal/albedo_sparse.h"
+ #  include "device/metal/device.h"
+ #endif
+ 
+@@ -790,6 +791,63 @@
+   return pyunicode_from_string(out_filepath.c_str());
+ }
+ 
++#ifdef WITH_METAL
++static constexpr char sparse_capsule[] = "_cycles.sparse_atlas";
++
++static void sparse_destroy(PyObject *capsule)
++{
++  albedo_sparse_free(static_cast<AlbedoSparseAtlas *>(PyCapsule_GetPointer(capsule, sparse_capsule)));
++}
++
++static PyObject *sparse_create_func(PyObject * /*self*/, PyObject *args)
++{
++  int capacity;
++  if (!PyArg_ParseTuple(args, "i", &capacity)) {
++    return nullptr;
++  }
++  AlbedoSparseAtlas *atlas = albedo_sparse_create(capacity);
++  if (!atlas) {
++    return PyErr_Format(PyExc_RuntimeError, "Metal sparse atlas unavailable (capacity 1..256)");
++  }
++  PyObject *result = PyCapsule_New(atlas, sparse_capsule, sparse_destroy);
++  if (!result) {
++    albedo_sparse_free(atlas);
++  }
++  return result;
++}
++
++static PyObject *sparse_sample_func(PyObject * /*self*/, PyObject *args)
++{
++  PyObject *capsule;
++  PyObject *payload;
++  int slot, mip, x, y;
++  if (!PyArg_ParseTuple(args, "OiiiiO", &capsule, &slot, &mip, &x, &y, &payload)) {
++    return nullptr;
++  }
++  auto *atlas = static_cast<AlbedoSparseAtlas *>(PyCapsule_GetPointer(capsule, sparse_capsule));
++  if (!atlas) {
++    return nullptr;
++  }
++  if (mip < 0 || mip > 1) {
++    return PyErr_Format(PyExc_ValueError, "Expected mip 0 or 1");
++  }
++  const int side = 512 >> mip;
++  const char *source = nullptr;
++  if (payload != Py_None) {
++    if (!PyBytes_Check(payload) || PyBytes_GET_SIZE(payload) != side * side * 4) {
++      return PyErr_Format(PyExc_ValueError, "Expected an RGBA8 tile or None");
++    }
++    source = PyBytes_AS_STRING(payload);
++  }
++  uint8_t rgba[4];
++  if (!albedo_sparse_sample(atlas, slot, mip, x, y, source, rgba)) {
++    return PyErr_Format(PyExc_RuntimeError, "Invalid or failed Metal sparse tile transfer");
++  }
++  return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(rgba), 4);
++}
++#endif
++
++
+ #ifdef __GNUC__
+ #  ifdef __clang__
+ #    pragma clang diagnostic push
+@@ -801,6 +859,10 @@
+ #endif
+ 
+ static PyMethodDef methods[] = {
++#ifdef WITH_METAL
++    {"albedo_sparse_create", sparse_create_func, METH_VARARGS, ""},
++    {"albedo_sparse_sample", sparse_sample_func, METH_VARARGS, ""},
++#endif
+     {"init", init_func, METH_VARARGS, ""},
+     {"exit", exit_func, METH_VARARGS, ""},
+     {"create", create_func, METH_VARARGS, ""},
+diff --git a/intern/cycles/device/metal/albedo_sparse.h b/intern/cycles/device/metal/albedo_sparse.h
+new file mode 100644
+--- /dev/null
++++ b/intern/cycles/device/metal/albedo_sparse.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "util/types.h"
++
++CCL_NAMESPACE_BEGIN
++
++/* Explicit worker-owned textures. All operations are serialized by the calling Python thread.
++ * Only a completed transfer permits recycling a physical slot. */
++struct AlbedoSparseAtlas;
++AlbedoSparseAtlas *albedo_sparse_create(int capacity);
++void albedo_sparse_free(AlbedoSparseAtlas *atlas);
++bool albedo_sparse_sample(AlbedoSparseAtlas *atlas,
++                          int slot,
++                          int mip,
++                          int x,
++                          int y,
++                          const void *source,
++                          uint8_t *rgba);
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -13,6 +13,7 @@
+ #  include <unistd.h>
+ #  include <mutex>
+ 
++#  include "device/metal/albedo_sparse.h"
+ #  include "device/metal/device.h"
+ #  include "device/metal/device_impl.h"
+ 
+@@ -40,6 +41,173 @@
+ #  include <crt_externs.h>
+ 
+ CCL_NAMESPACE_BEGIN
++
++/* Private to a paging worker. Each slot holds one virtual tile at its requested mip.
++ * Stock texture bindings and Cycles shaders cannot accidentally access an unmapped tile. */
++struct AlbedoSparseAtlas {
++  id<MTLDevice> device = nil;
++  id<MTLCommandQueue> queue = nil;
++  id<MTLHeap> heap = nil;
++  id<MTLTexture> texture = nil;
++  id<MTLBuffer> upload = nil;
++  id<MTLBuffer> readback = nil;
++  MTLSize tile = {};
++  int capacity = 0;
++  int levels[256];
++  bool failed = false;
++
++  ~AlbedoSparseAtlas()
++  {
++    [readback release];
++    [upload release];
++    [texture release];
++    [heap release];
++    [queue release];
++    [device release];
++  }
++
++  bool map(const int slot, const int mip, const MTLSparseTextureMappingMode mode)
++  {
++    const NSUInteger side = 512 >> mip;
++    const MTLRegion region = MTLRegionMake2D((slot % 16) * side / tile.width,
++                                             (slot / 16) * side / tile.height,
++                                             side / tile.width,
++                                             side / tile.height);
++    id<MTLCommandBuffer> cmd = [queue commandBuffer];
++    id<MTLResourceStateCommandEncoder> encoder = [cmd resourceStateCommandEncoder];
++    if (!encoder) {
++      return false;
++    }
++    [encoder updateTextureMapping:texture mode:mode region:region mipLevel:mip slice:0];
++    [encoder endEncoding];
++    [cmd commit];
++    [cmd waitUntilCompleted];
++    return cmd.status == MTLCommandBufferStatusCompleted;
++  }
++};
++
++AlbedoSparseAtlas *albedo_sparse_create(const int capacity)
++{
++  @autoreleasepool {
++    if (capacity < 1 || capacity > 256) {
++      return nullptr;
++    }
++    auto atlas = make_unique<AlbedoSparseAtlas>();
++    atlas->capacity = capacity;
++    for (int &level : atlas->levels) {
++      level = -1;
++    }
++    id<MTLDevice> device = atlas->device = MTLCreateSystemDefaultDevice();
++    if (![device supportsFamily:MTLGPUFamilyApple6]) {
++      return nullptr;
++    }
++    const MTLPixelFormat format = MTLPixelFormatRGBA8Unorm;
++    const MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
++                                                  pixelFormat:format
++                                                  sampleCount:1];
++    if (!tile.width || !tile.height || 256 % tile.width || 256 % tile.height) {
++      return nullptr;
++    }
++    atlas->tile = tile;
++    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
++    hd.type = MTLHeapTypeSparse;
++    hd.storageMode = MTLStorageModePrivate;
++    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
++    hd.size = capacity * (512 / tile.width) * (512 / tile.height) * device.sparseTileSizeInBytes;
++    atlas->heap = [device newHeapWithDescriptor:hd];
++    [hd release];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                 width:8192
++                                                                                height:8192
++                                                                             mipmapped:NO];
++    td.mipmapLevelCount = 2;
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead;
++    atlas->texture = [atlas->heap newTextureWithDescriptor:td];
++    atlas->queue = [device newCommandQueue];
++    atlas->upload = [device newBufferWithLength:512 * 512 * 4 options:MTLResourceStorageModeShared];
++    atlas->readback = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
++    if (!atlas->queue || !atlas->upload || !atlas->readback || ![atlas->texture isSparse]) {
++      return nullptr;
++    }
++    return atlas.release();
++  }
++}
++
++void albedo_sparse_free(AlbedoSparseAtlas *atlas)
++{
++  delete atlas;
++}
++
++bool albedo_sparse_sample(AlbedoSparseAtlas *atlas,
++                          const int slot,
++                          const int mip,
++                          const int x,
++                          const int y,
++                          const void *source,
++                          uint8_t *rgba)
++{
++  @autoreleasepool {
++    if (atlas->failed || slot < 0 || slot >= atlas->capacity || mip < 0 || mip > 1) {
++      return false;
++    }
++    const NSUInteger side = 512 >> mip;
++    if (x < 0 || y < 0 || NSUInteger(x) >= side || NSUInteger(y) >= side) {
++      return false;
++    }
++    int &level = atlas->levels[slot];
++    if (level != mip) {
++      if (!source) {
++        return false;
++      }
++      if ((level >= 0 && !atlas->map(slot, level, MTLSparseTextureMappingModeUnmap)) ||
++          !atlas->map(slot, mip, MTLSparseTextureMappingModeMap))
++      {
++        atlas->failed = true;
++        return false;
++      }
++      level = mip;
++    }
++    const NSUInteger left = (slot % 16) * side;
++    const NSUInteger top = (slot / 16) * side;
++    id<MTLCommandBuffer> cmd = [atlas->queue commandBuffer];
++    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++    if (!blit) {
++      atlas->failed = true;
++      return false;
++    }
++    if (source) {
++      memcpy([atlas->upload contents], source, side * side * 4);
++      [blit copyFromBuffer:atlas->upload
++              sourceOffset:0
++         sourceBytesPerRow:side * 4
++       sourceBytesPerImage:side * side * 4
++                sourceSize:MTLSizeMake(side, side, 1)
++                 toTexture:atlas->texture
++          destinationSlice:0
++          destinationLevel:mip
++         destinationOrigin:MTLOriginMake(left, top, 0)];
++    }
++    [blit copyFromTexture:atlas->texture
++              sourceSlice:0
++              sourceLevel:mip
++             sourceOrigin:MTLOriginMake(left + x, top + y, 0)
++               sourceSize:MTLSizeMake(1, 1, 1)
++                 toBuffer:atlas->readback
++        destinationOffset:0
++   destinationBytesPerRow:256
++ destinationBytesPerImage:256];
++    [blit endEncoding];
++    [cmd commit];
++    [cmd waitUntilCompleted];
++    if (cmd.status != MTLCommandBufferStatusCompleted) {
++      atlas->failed = true;
++      return false;
++    }
++    memcpy(rgba, [atlas->readback contents], 4);
++    return true;
++  }
++}
+ 
+ class MetalDevice;
+ 
