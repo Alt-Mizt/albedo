@@ -2404,7 +2404,10 @@ def render_lookdev(
         raise ValueError("render_lookdev requires a camera in the scene")
 
     engine_id = _discover_eevee_engine()
-    v3d_pair = _find_view3d_space_and_region() if _ensure_gpu_initialized() else None
+    # The headless socket loop has no window redraw to advance Metal's
+    # deferred buffer lists. A complete EEVEE frame includes that boundary.
+    complete_frame = bpy.app.background and sys.platform == "darwin" and os.getenv("ALBEDO_FAIR_GPU") == "1"
+    v3d_pair = _find_view3d_space_and_region() if not complete_frame and _ensure_gpu_initialized() else None
     use_offscreen = v3d_pair is not None
     v3d_ptr = int(v3d_pair[0].as_pointer()) if use_offscreen and v3d_pair is not None else None
 

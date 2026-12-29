@@ -27,6 +27,8 @@ The prior default compact opaque path can be disabled with `ALBEDO_COMPACT_OPAQU
 
 ## Isolation and responsiveness
 
+With `ALBEDO_FAIR_GPU=1`, headless macOS workers render full EEVEE frames for lookdev at the requested dimensions and sample count so Metal can recycle completed buffers without a window loop, but the output can differ from viewport rendering.
+
 ```sh
 "$B" -b --factory-startup --disable-autoexec --python-exit-code 1 -P tests/test_wave9_isolation.py
 python3 tests/bench_16client_trace.py --blender "$B" --city "$JOZI" --out "$RUN/trace" --clients 16 --mode both --seconds 900
