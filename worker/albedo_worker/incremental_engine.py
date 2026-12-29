@@ -31,8 +31,11 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import shutil
+import struct
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -160,9 +163,14 @@ class _BaseFrameEntry:
     orig_render_ms: float = 0.0
     chain_depth: int = 0
     nbytes: int = 0
+    control: np.ndarray | None = None
+    block_first: int = 0
+    block_seed: int = 0
 
     def compute_nbytes(self) -> int:
         self.nbytes = int(self.linear_rgb.nbytes)
+        if self.control is not None:
+            self.nbytes += int(self.control.nbytes)
         return self.nbytes
 
 
@@ -304,6 +312,7 @@ class _IncrementalCacheStore:
                 and entry.camera_digest == camera_digest
                 and entry.res_x == res_x
                 and entry.res_y == res_y
+                and entry.control is None
                 and entry.base_samples >= base_samples
                 and entry.device == device
             ):
@@ -3094,6 +3103,76 @@ def _store_base_cache_frame(
     )
 
 
+# Single GPU, single layer and a synchronous Blender render. The anonymous descriptor
+# carries a checked header followed by RGB32F in raw Cycles accumulation units.
+# C++ owns sample permutations, the retraced region and the signed reduction.
+_NATIVE_HEADER = struct.Struct("=13i")
+
+
+def _native_block_render(
+    scene: bpy.types.Scene,
+    out_path: str,
+    total: int,
+    block: int,
+    first: int,
+    roi: tuple[int, int, int, int],
+    entry: _BaseFrameEntry | None,
+) -> tuple[np.ndarray, float, np.ndarray | None, int]:
+    width, height = scene.render.resolution_x, scene.render.resolution_y
+    if "ALBEDO_RESIDUAL_FD" in os.environ or threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Native residuals require exclusive access to the Blender main thread")
+    replay = entry is not None
+    request = (0x41524231, 2 if replay else 1, width, height, total, block, first, *roi)
+    with tempfile.TemporaryFile(mode="w+b", buffering=0) as payload:
+        payload.truncate(_NATIVE_HEADER.size + width * height * 12)
+        payload.write(_NATIVE_HEADER.pack(*request, 0, entry.block_seed if entry else 0))
+        if entry is not None:
+            if entry.control is None or entry.control.shape != (height, width, 3):
+                raise RuntimeError("Invalid native residual basis")
+            entry.control.tofile(payload)
+        os.environ["ALBEDO_RESIDUAL_FD"] = str(payload.fileno())
+        try:
+            image, elapsed = _render_linear_exr(scene, out_path)
+        finally:
+            del os.environ["ALBEDO_RESIDUAL_FD"]
+        payload.seek(0)
+        ack = _NATIVE_HEADER.unpack(payload.read(_NATIVE_HEADER.size))
+        if ack[:-2] != request or ack[-2] != total:
+            raise RuntimeError("Native residual render incomplete. Requires patch 0040 and one Metal GPU")
+        if image.shape != (height, width, 3) or not np.isfinite(image).all():
+            raise RuntimeError("Invalid native residual film")
+        control = None
+        if not replay:
+            control = np.fromfile(payload, dtype=np.float32).reshape(height, width, 3)
+            if not np.isfinite(control).all():
+                raise RuntimeError("Invalid native residual control variate")
+        return image, elapsed, control, ack[-1]
+
+
+def _native_bounds(scene: bpy.types.Scene, deps: Any, names: list[str]) -> list[Any]:
+    return [
+        compute_object_world_aabb(obj, deps)
+        for name in names
+        if (obj := scene.objects.get(name)) is not None and not obj.hide_render
+    ]
+
+
+def _native_roi(
+    scene: bpy.types.Scene, cam: bpy.types.Object, deps: Any, bounds: list[Any],
+    width: int, height: int, params: dict[str, Any], pad: float,
+) -> tuple[tuple[int, int, int, int], list[float], float]:
+    # The ground mirror and projected shadow hull are variance predictors only.
+    # Unpredicted indirect changes always retain paired full-frame support.
+    points = [p for lo, hi in bounds for p in _aabb_corners(lo, hi)]
+    if points:
+        ground = params.get("ground_z")
+        z = _detect_ground_z(scene, deps) if ground is None else float(ground)
+        mirrors = [Vector((p.x, p.y, 2 * z - p.z)) for p in points]
+        points.extend(mirrors)
+        points.extend(_shadow_hull_points(scene, deps, bounds, z))
+    return _project_roi_px(scene, cam, points, width, height, pad)
+
+
 def render_residual_edit(
     scene: bpy.types.Scene,
     params: dict[str, Any],
@@ -3156,6 +3235,23 @@ def render_residual_edit(
     do_apply = apply_ir_fn or (lambda sc, op_list: _default_apply_ir(sc, ops=op_list, allow_exec_safe=allow_exec_safe))
 
     op_kind, route_reason, affected_objs, modified_lights = _classify_ops(scene, cam, ops)
+    native = params.get("native_residual") is True
+    block_first: int | None = None
+    pending_undo: _SceneUndoState | None = None
+    if native and op_kind == "local_edit":
+        for op in ops:
+            kind = str(op.get("op") or op.get("type") or "").strip()
+            if kind in ("set_transform", "set_material_pbr"):
+                name = op.get("object")
+                if name and scene.objects.get(str(name)) is None:
+                    raise ValueError("Native edits require exact scene object names")
+                if "role" in op or "albedo_role" in op:
+                    raise ValueError("Role changes are not reversible native edits")
+            if kind == "set_camera" or (kind == "set_transform" and op.get("object") == cam.name):
+                op_kind, route_reason = "camera_cut", "Camera edited. Discard paired samples"
+                break
+            if kind not in ("set_transform", "set_material_pbr"):
+                raise ValueError("Native localized edits only support set_transform and set_material_pbr")
     pre_cam_digest = _compute_camera_digest(cam, depsgraph)
     pre_scene_digest = _compute_scene_digest(
         scene,
@@ -3168,6 +3264,14 @@ def render_residual_edit(
 
     tmpdir = tempfile.mkdtemp(prefix="albedo_inc_res_")
     saved_cycles = _snapshot_cycles_state(scene)
+    if native:
+        saved_tile = scene.cycles.use_auto_tile
+        saved_persistent = scene.render.use_persistent_data
+        saved_scramble = {
+            prop: getattr(scene.cycles, prop)
+            for prop in ("auto_scrambling_distance", "scrambling_distance")
+            if hasattr(scene.cycles, prop)
+        }
     base_cache_hit = False
     base_render_ms = 0.0
     residual_old_ms = 0.0
@@ -3227,9 +3331,111 @@ def render_residual_edit(
 
     try:
         # ------------------------------------------------------------------
+        # Opt-in paired block path. The capture is never chained into another capture.
+        if native and op_kind in ("noop", "local_edit"):
+            if not (1 <= bg_samples < base_samples <= 1048576 and base_samples % bg_samples == 0):
+                raise ValueError("Native bg_samples must be a positive proper divisor of base_samples")
+            if (res_x * res_y > 4194304 or scene.render.film_transparent or scene.render.use_multiview
+                    or len(scene.view_layers) != 1 or getattr(scene.view_layers[0], "samples", 0)
+                    or scene.cycles.use_sample_subset or scene.cycles.time_limit
+                    or not use_cache or getattr(scene, "sequence_editor", None) is not None):
+                raise ValueError("Native residuals require a cached, single-layer opaque fixed-budget frame up to 4 Mpx")
+            scene.cycles.use_auto_tile = False
+            actual_dev = _configure_unbiased_cycles(
+                scene, cam, res_x, res_y, base_samples, seed_base, device_mode, light_tree=True
+            )
+            if actual_dev != "metal":
+                raise RuntimeError("Native residuals require Metal")
+            seed_pair = seed_base
+            residual_samples = base_samples
+            key = ("block-v1", session_id, scene_revision, pre_scene_digest, pre_cam_digest,
+                   scene.frame_current_final, res_x, res_y, base_samples, bg_samples, seed_base,
+                   scene.cycles.sampling_pattern, scene.cycles.film_exposure,
+                   scene.render.pixel_aspect_x, scene.render.pixel_aspect_y)
+            native_key = hashlib.blake2b(repr(key).encode(), digest_size=20).hexdigest()
+            if any(e.session_id == str(session_id) and e.camera_digest != pre_cam_digest
+                   for e in _CACHE._frames.values()):
+                _CACHE.invalidate_session_frames(str(session_id))
+            entry = _CACHE.get_frame(native_key)
+            requested = params.get("block_index")
+            if requested is not None:
+                if type(requested) is not int or not 0 <= requested < base_samples // bg_samples:
+                    raise ValueError("block_index must select a complete background sample block")
+                if entry is not None and requested * bg_samples != entry.block_first:
+                    entry = None
+            if entry is None and op_kind == "local_edit" and delta_output_path:
+                raise ValueError("Signed delta export requires a matching native base capture")
+            base_cache_hit = entry is not None
+            if entry is not None:
+                block_first = entry.block_first
+            elif requested is not None:
+                block_first = requested * bg_samples
+            else:
+                block_first = secrets.randbelow(base_samples // bg_samples) * bg_samples
+            t_edit0 = time.perf_counter()
+            if op_kind == "noop":
+                strategy = "native_block_capture"
+                route_reason = "Cache original film and one paired sample block"
+                if entry is None:
+                    est_unclamped, base_render_ms, control, seed = _native_block_render(
+                        scene, os.path.join(tmpdir, "capture.exr"), base_samples, bg_samples,
+                        block_first, roi_px, None,
+                    )
+                    if not _CACHE.put_frame(_BaseFrameEntry(
+                        native_key, str(session_id), pre_scene_digest, pre_cam_digest, res_x, res_y,
+                        base_samples, seed_base, actual_dev, est_unclamped, orig_render_ms=base_render_ms,
+                        control=control, block_first=block_first, block_seed=seed,
+                    )):
+                        raise RuntimeError("Native capture exceeds cache budget")
+                else:
+                    est_unclamped = entry.linear_rgb
+                delta_rgb = np.zeros_like(est_unclamped)
+            else:
+                undo = _capture_undo_state(scene, ops, affected_objs)
+                try:
+                    bounds = _native_bounds(scene, depsgraph, affected_objs)
+                    do_apply(scene, ops)
+                    post = activate_scene(scene)
+                    bounds.extend(_native_bounds(scene, post, affected_objs))
+                    roi_px, roi_ndc, roi_fraction = _native_roi(
+                        scene, cam, post, bounds, res_x, res_y, params, halo_pad
+                    )
+                    cut = pre_cam_digest != _compute_camera_digest(cam, post)
+                    work_fraction = roi_fraction + (1 - roi_fraction) * bg_samples / base_samples
+                    if entry is None or cut or work_fraction >= 0.70:
+                        strategy = "full_rerender_camera_cut" if cut else "full_rerender_native"
+                        route_reason = ("Changed camera" if cut else
+                                        "No matching capture" if entry is None else
+                                        "Predicted paired work at least 70% of full tracing")
+                        if cut:
+                            _CACHE.invalidate_session_frames(str(session_id))
+                        est_unclamped, residual_new_ms = _render_linear_exr(
+                            scene, os.path.join(tmpdir, "fresh.exr")
+                        )
+                    else:
+                        strategy = "native_correlated_block"
+                        route_reason = "Replay matching global block and all remaining samples in the edit ROI"
+                        est_unclamped, residual_new_ms, _, _ = _native_block_render(
+                            scene, os.path.join(tmpdir, "replay.exr"), base_samples, bg_samples,
+                            block_first, roi_px, entry,
+                        )
+                    delta_rgb = (est_unclamped - entry.linear_rgb if entry is not None
+                                 else np.zeros_like(est_unclamped))
+                    if apply_edit:
+                        # Defer commitment until export and optional verification also succeed.
+                        pending_undo = undo
+                        applied = True
+                finally:
+                    if pending_undo is None:
+                        try:
+                            _restore_undo_state(scene, undo, remove_created=True)
+                            activate_scene(scene)
+                        finally:
+                            undo.cleanup()
+            edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
+
         # Path 0: No-op -> return cached base frame (or hard-invalidate on camera switch).
-        # ------------------------------------------------------------------
-        if op_kind == "noop":
+        elif op_kind == "noop":
             prior_session_cams = {
                 e.camera_digest for e in _CACHE._frames.values() if e.session_id == str(session_id)
             }
@@ -3742,9 +3948,10 @@ def render_residual_edit(
 
         # Save outputs (display AgX or linear EXR).
         if output_path:
+            signed_export = native and not want_denoise and output_path.lower().endswith(".exr")
             tm_ms, w_io_ms, tonemap_backend = _save_output_image(
                 scene,
-                est_display_src,
+                est_unclamped if signed_export else est_display_src,
                 output_path,
                 agx_mode=agx_mode,
             )
@@ -3830,6 +4037,14 @@ def render_residual_edit(
             "delta_output_path": os.path.abspath(delta_output_path) if delta_output_path else "",
             "scene_revision": int(scene_revision),
         }
+        if native and block_first is not None:
+            result["block_index"] = block_first // bg_samples
+            result["correction_available"] = base_cache_hit and op_kind == "local_edit"
+            result["traced_camera_samples"] = (
+                0 if strategy == "native_block_capture" and base_cache_hit else
+                res_x * res_y * bg_samples + (x1 - x0) * (y1 - y0) * (base_samples - bg_samples)
+                if strategy == "native_correlated_block" else res_x * res_y * base_samples
+            )
         if shm_info is not None:
             result["shm_path"] = shm_info["shm_path"]
             result["shm_bytes"] = shm_info["shm_bytes"]
@@ -3867,9 +4082,24 @@ def render_residual_edit(
                     finally:
                         ref_undo.cleanup()
 
+        if pending_undo is not None:
+            _CACHE.invalidate_session_frames(str(session_id))
+            pending_undo.cleanup()
+            pending_undo = None
         return result
     finally:
+        if pending_undo is not None:
+            try:
+                _restore_undo_state(scene, pending_undo, remove_created=True)
+                activate_scene(scene)
+            finally:
+                pending_undo.cleanup()
         _restore_cycles_state(scene, saved_cycles)
+        if native:
+            scene.cycles.use_auto_tile = saved_tile
+            scene.render.use_persistent_data = saved_persistent
+            for prop, value in saved_scramble.items():
+                setattr(scene.cycles, prop, value)
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
