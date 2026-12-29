@@ -16,6 +16,12 @@ pub const METHOD_VERIFY: &str = "verify";
 pub const METHOD_SOLVE_LIGHTING: &str = "solve_lighting";
 pub const METHOD_SOLVE_CONSTRAINTS: &str = "solve_constraints";
 pub const METHOD_RENDER: &str = "render";
+pub const METHOD_RENDER_CANCEL: &str = "render.cancel";
+pub const METHOD_RENDER_PAUSE: &str = "render.pause";
+pub const METHOD_RENDER_RESUME: &str = "render.resume";
+pub const METHOD_RENDER_PROGRESS: &str = "render.progress";
+pub const METHOD_ARBITER_CREDITS: &str = "arbiter.credits";
+pub const ERR_RENDER_CANCELLED: i32 = -32800;
 pub const METHOD_RENDER_ROI: &str = "render_roi";
 pub const METHOD_RENDER_TURBO: &str = "render.turbo";
 pub const METHOD_BRANCH_SNAPSHOT: &str = "branch.snapshot";
@@ -351,6 +357,37 @@ pub struct RenderParams {
     pub inprocess_metalfx: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_direct: Option<bool>,
+}
+
+/// An opt-in extension that preserves source compatibility for RenderParams.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CooperativeRenderParams {
+    #[serde(flatten)]
+    pub render: RenderParams,
+    pub agent_id: String,
+    pub job_id: String,
+    pub yield_every_samples: u32,
+    #[serde(default)]
+    pub isolate_render: bool,
+}
+
+/// Identify one live render. Identity fields have the same trust model as leases.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RenderControlParams {
+    #[serde(default = "default_session_string")]
+    pub session: String,
+    #[serde(default)]
+    pub agent_id: String,
+    pub job_id: String,
+}
+
+/// Device occupancy is charged in wall microseconds and estimated allocation bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderCredits {
+    pub occupied_us: u64,
+    pub charged_bytes: u64,
+    pub reserved_bytes: u64,
+    pub dispatches: u64,
 }
 
 /// Parameters for `render_roi`.

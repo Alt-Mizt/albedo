@@ -1,5 +1,7 @@
 //! Multi-tenant resident Blender worker supervisor and Unix-socket JSON-RPC daemon.
 
+mod preemption;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -230,6 +232,9 @@ impl Default for SessionMetricsInternal {
 }
 
 struct SharedState {
+    fair_gpu: bool,
+    ledger: Mutex<preemption::Ledger>,
+    jobs: preemption::Jobs,
     daemon_pid: u32,
     worker_pid: AtomicU32,
     worker_restarts: AtomicU64,
@@ -1401,12 +1406,19 @@ impl FairScheduler {
     /// checks can never observe a transient zero gap.
     fn dequeue_for_worker(
         &self,
+        worker_id: usize,
         in_flight: &AtomicUsize,
         heavy_in_flight: &Arc<AtomicUsize>,
-    ) -> Option<(DispatchJob, Option<HeavyInFlightGuard>)> {
+    ) -> Option<(
+        DispatchJob,
+        Option<HeavyInFlightGuard>,
+        Option<preemption::Charge>,
+    )> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if let Some(job) = Self::pop_next_locked(&mut guard, Instant::now()) {
+            if let Some((job, charge)) =
+                preemption::pop(&mut guard, &self.shared, worker_id, Instant::now())
+            {
                 if job.sequence_cont.is_none() {
                     in_flight.fetch_add(1, Ordering::AcqRel);
                 }
@@ -1415,12 +1427,21 @@ impl FairScheduler {
                 } else {
                     None
                 };
-                return Some((job, heavy_guard));
+                return Some((job, heavy_guard, charge));
             }
             if guard.closed {
                 return None;
             }
-            guard = self.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+            // Device ownership may change on a different worker's dispatcher.
+            // Sleep indefinitely when idle and only poll with queued work.
+            guard = if guard.queued_count > 0 && self.shared.fair_gpu {
+                self.cv
+                    .wait_timeout(guard, Duration::from_millis(4))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+            } else {
+                self.cv.wait(guard).unwrap_or_else(|p| p.into_inner())
+            };
         }
     }
 
@@ -1430,7 +1451,7 @@ impl FairScheduler {
     fn dequeue(&self) -> Option<DispatchJob> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if let Some(job) = Self::pop_next_locked(&mut guard, Instant::now()) {
+            if let Some(job) = Self::pop_next_locked(&mut guard, Instant::now(), None, true) {
                 return Some(job);
             }
             if guard.closed {
@@ -1440,7 +1461,12 @@ impl FairScheduler {
         }
     }
 
-    fn pop_next_locked(state: &mut SchedulerState, now: Instant) -> Option<DispatchJob> {
+    fn pop_next_locked(
+        state: &mut SchedulerState,
+        now: Instant,
+        ledger: Option<&preemption::Ledger>,
+        available: bool,
+    ) -> Option<DispatchJob> {
         // Prune any empty queues defensively.
         state
             .rr_order
@@ -1456,7 +1482,12 @@ impl FairScheduler {
         let mut oldest_aged: Option<(usize, Instant)> = None;
 
         for (idx, sess) in state.rr_order.iter().enumerate() {
-            if let Some(front) = state.queues.get(sess).and_then(VecDeque::front) {
+            if let Some(front) = state
+                .queues
+                .get(sess)
+                .and_then(VecDeque::front)
+                .filter(|j| preemption::eligible(j, available))
+            {
                 if front.priority < min_prio {
                     min_prio = front.priority;
                 }
@@ -1477,6 +1508,9 @@ impl FairScheduler {
             }
         }
 
+        if min_prio > max_prio {
+            return None;
+        }
         let has_lower_waiting = min_prio < max_prio;
         let drain_fast_burst = state.fast_burst_remaining > 0 && min_prio <= PriorityClass::Fast;
         let chosen_idx = if !drain_fast_burst
@@ -1495,7 +1529,9 @@ impl FairScheduler {
                         .queues
                         .get(sess)
                         .and_then(VecDeque::front)
-                        .is_some_and(|j| j.priority > min_prio)
+                        .is_some_and(|j| {
+                            j.priority > min_prio && preemption::eligible(j, available)
+                        })
                 })
                 .unwrap_or(0)
         } else if !drain_fast_burst && let Some((aged_idx, _)) = oldest_aged {
@@ -1530,14 +1566,14 @@ impl FairScheduler {
             state
                 .rr_order
                 .iter()
-                .position(|sess| {
-                    state
-                        .queues
-                        .get(sess)
-                        .and_then(VecDeque::front)
-                        .is_some_and(|j| j.priority == min_prio)
+                .enumerate()
+                .filter_map(|(idx, sess)| {
+                    let front = state.queues.get(sess)?.front()?;
+                    (front.priority == min_prio && preemption::eligible(front, available))
+                        .then(|| (idx, preemption::cost(ledger, front)))
                 })
-                .unwrap_or(0)
+                .min_by_key(|(_, cost)| *cost)?
+                .0
         };
 
         let chosen_session = state.rr_order.remove(chosen_idx)?;
@@ -3593,6 +3629,7 @@ impl WorkerPool {
     }
 
     fn shutdown(&self) {
+        self.shared.jobs.cancel_all();
         let slots: Vec<WorkerSlot> = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.shutting_down = true;
@@ -3633,17 +3670,18 @@ struct ControlContext {
 
 impl ControlContext {
     fn is_control_method(method: &str) -> bool {
-        matches!(
-            method,
-            METHOD_ARBITER_STATUS
-                | METHOD_ALBEDO_STATUS
-                | METHOD_STORE_COMMITS
-                | METHOD_STORE_DIFF
-                | METHOD_STORE_GC
-                | METHOD_LEASE_ACQUIRE
-                | METHOD_LEASE_RELEASE
-                | METHOD_LEASE_LIST
-        )
+        preemption::is_control(method)
+            || matches!(
+                method,
+                METHOD_ARBITER_STATUS
+                    | METHOD_ALBEDO_STATUS
+                    | METHOD_STORE_COMMITS
+                    | METHOD_STORE_DIFF
+                    | METHOD_STORE_GC
+                    | METHOD_LEASE_ACQUIRE
+                    | METHOD_LEASE_RELEASE
+                    | METHOD_LEASE_LIST
+            )
     }
 
     fn dispatch(&self, id: RpcId, method: &str, params: &Value) -> RpcResponse {
@@ -3655,6 +3693,16 @@ impl ControlContext {
                     .unwrap_or(false);
                 self.handle_status(id, skip_health)
             }
+            albedo_proto::METHOD_ARBITER_CREDITS => {
+                let ledger = self.shared.ledger.lock().unwrap_or_else(|p| p.into_inner());
+                let mut value = ledger.snapshot();
+                value["enabled"] = json!(self.shared.fair_gpu);
+                RpcResponse::ok(id, value)
+            }
+            m if preemption::is_control(m) => match self.shared.jobs.command(m, params) {
+                Ok(data) => RpcResponse::ok(id, data),
+                Err(err) => RpcResponse::err(id, err),
+            },
             METHOD_STORE_COMMITS => self.handle_store_commits(id, params),
             METHOD_STORE_DIFF => self.handle_store_diff(id, params),
             METHOD_STORE_GC => self.handle_store_gc(id),
@@ -3943,6 +3991,16 @@ impl ArbiterDaemon {
     /// Start the daemon: open `AlbedoStore`, spawn and verify the primary resident worker,
     /// bind the public Unix socket, and launch the bounded multi-worker pool + accept loop.
     pub fn start(config: DaemonConfig) -> Result<DaemonHandle, ArbiterError> {
+        Self::start_with_policy(
+            config,
+            std::env::var("ALBEDO_FAIR_GPU").is_ok_and(|v| v == "1"),
+        )
+    }
+
+    fn start_with_policy(
+        config: DaemonConfig,
+        fair_gpu: bool,
+    ) -> Result<DaemonHandle, ArbiterError> {
         if config.max_workers == 0 || config.max_workers > MAX_WORKERS_LIMIT {
             return Err(ArbiterError::InvalidWorkerPool(format!(
                 "max_workers must be between 1 and {MAX_WORKERS_LIMIT} (got {})",
@@ -3980,6 +4038,9 @@ impl ArbiterDaemon {
         }
 
         let shared = Arc::new(SharedState {
+            fair_gpu,
+            ledger: Mutex::default(),
+            jobs: preemption::Jobs::default(),
             daemon_pid: std::process::id(),
             worker_pid: AtomicU32::new(0),
             worker_restarts: AtomicU64::new(0),
@@ -4164,6 +4225,21 @@ fn handle_client_connection(
                     }
                     continue;
                 }
+
+                let mut req = req;
+                // The registration stays live until this synchronous RPC completes,
+                // including enqueue retries and waiting for the snapshot renderer.
+                let _registration = match shared.jobs.register(&mut req) {
+                    Ok(registration) => registration,
+                    Err(err) => {
+                        if let Some(id) = req.id
+                            && write_ndjson(reader.get_mut(), &RpcResponse::err(id, err)).is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
 
                 // Fast-path revision-checked read-only cache bypass (`< 0.5 ms`):
                 // serve pure read queries (`scene.skeleton`, `scene.inspect`, `scene.impact`,
@@ -4515,10 +4591,11 @@ impl WorkerDispatcher {
     }
 
     fn run(&mut self) {
-        while let Some((mut job, _heavy_guard)) = self
-            .scheduler
-            .dequeue_for_worker(&self.in_flight, &self.heavy_in_flight)
-        {
+        while let Some((mut job, _heavy_guard, charge)) = self.scheduler.dequeue_for_worker(
+            self.worker_id,
+            &self.in_flight,
+            &self.heavy_in_flight,
+        ) {
             let is_continuation = job.sequence_cont.is_some();
             let is_internal_retire = job.retire_expected_gen.is_some();
             let dequeued_at = job
@@ -4539,7 +4616,27 @@ impl WorkerDispatcher {
                 extract_session_id(&job.request.params)
             };
             let enqueued_at = job.enqueued_at;
-            let outcome = self.dispatch_job(&mut job, dequeued_at);
+            let outcome = if method == METHOD_RENDER && job.request.params["isolate_render"] == true
+            {
+                match self.start_snapshot_render(&job, dequeued_at, charge) {
+                    Ok(()) => {
+                        // The new worker owns timing, reply, memory and device
+                        // charges. Release the authoring worker immediately.
+                        self.last_used_ms
+                            .store(self.shared.elapsed_ms(), Ordering::Release);
+                        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    Err(err) => DispatchOutcome::Complete(RpcResponse::err(
+                        job.request.id.clone().unwrap_or(RpcId::Null),
+                        err,
+                    )),
+                }
+            } else {
+                let outcome = self.dispatch_job(&mut job, dequeued_at);
+                drop(charge);
+                outcome
+            };
 
             match outcome {
                 DispatchOutcome::Requeue(cont_job) => {
@@ -6089,7 +6186,7 @@ def dispatch(method, params):
             sleep_s = float(params.get("delay_ms", params.get("sleep_ms", 10.0))) / 1000.0
             time.sleep(sleep_s)
             call_log.append(f"render:{params.get('session', 'default')}:{params.get('tag', '')}")
-            return {"output_path": params.get("output_path", "out.png"), "elapsed_ms": sleep_s * 1000.0, "worker_pid": os.getpid(), "tag": params.get("tag")}
+            return {"snapshot_edits": list(session_state.get(params.get("session"), {}).get("edits", [])), "output_path": params.get("output_path", "out.png"), "elapsed_ms": sleep_s * 1000.0, "worker_pid": os.getpid(), "tag": params.get("tag")}
         if method == "render.turbo":
             time.sleep(0.01)
             return {"output_path": params.get("output_path", "turbo.png"), "elapsed_ms": 5.0, "mode": params.get("mode", "auto"), "backend": "metalfx_denoised"}
@@ -6874,6 +6971,9 @@ if os.path.exists(args.socket):
 
     fn make_test_shared() -> Arc<SharedState> {
         Arc::new(SharedState {
+            fair_gpu: false,
+            ledger: Mutex::default(),
+            jobs: preemption::Jobs::default(),
             daemon_pid: std::process::id(),
             worker_pid: AtomicU32::new(0),
             worker_restarts: AtomicU64::new(0),
@@ -9327,6 +9427,204 @@ if os.path.exists(args.socket):
             );
         }
 
+        handle.shutdown();
+    }
+
+    #[test]
+    fn controls_are_private_scoped_terminal_and_cleaned() {
+        use std::os::unix::fs::{FileExt, PermissionsExt};
+        let jobs = preemption::Jobs::default();
+        let params =
+            json!({"session":"city","agent_id":"editor","job_id":"shot","yield_every_samples":2});
+        let mut req = RpcRequest::new(1, METHOD_RENDER, params.clone());
+        let registration = jobs.register(&mut req).unwrap().unwrap();
+        let path = PathBuf::from(req.params["_yield_control"].as_str().unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"R               ");
+        assert!(jobs.register(&mut req).is_err());
+        assert!(
+            jobs.register(&mut RpcRequest::new(2, METHOD_RENDER, params.clone()))
+                .is_err()
+        );
+        assert!(
+            jobs.command(
+                "render.cancel",
+                &json!({"session":"city","agent_id":"stranger","job_id":"shot"})
+            )
+            .is_err()
+        );
+        let paused = jobs.command("render.pause", &params).unwrap();
+        assert_eq!(paused["state"], "pending");
+        assert_eq!(paused["command"], "P");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(b"P00000002", 1)
+            .unwrap();
+        let progress = jobs.command("render.progress", &params).unwrap();
+        assert_eq!(progress["samples_completed"], 2);
+        assert_eq!(progress["state"], "paused");
+        assert_eq!(
+            jobs.command("render.resume", &params).unwrap()["command"],
+            "R"
+        );
+        assert_eq!(
+            jobs.command("render.cancel", &params).unwrap()["command"],
+            "C"
+        );
+        assert!(jobs.command("render.resume", &params).is_err());
+        drop(registration);
+        assert!(!path.exists());
+        assert!(jobs.command("render.progress", &params).is_err());
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!(16_777_217),
+        ] {
+            let mut req = RpcRequest::new(1, METHOD_RENDER, params.clone());
+            req.params["yield_every_samples"] = invalid;
+            assert!(jobs.register(&mut req).is_err());
+        }
+    }
+
+    #[test]
+    fn gpu_credits_serialize_workers_without_blocking_edits_and_rotate_sixteen_clients() {
+        let mut shared = make_test_shared();
+        Arc::get_mut(&mut shared).unwrap().fair_gpu = true;
+        let a = FairScheduler::new(shared.clone());
+        let b = FairScheduler::new(shared.clone());
+        for i in 0..16 {
+            let mut job = make_sched_job(i, METHOD_RENDER, &format!("session{i}"), Duration::ZERO);
+            job.request.params["agent_id"] = json!(format!("a{i}"));
+            a.enqueue(job).ok().unwrap();
+        }
+        b.enqueue(make_sched_job(20, METHOD_RENDER, "extra", Duration::ZERO))
+            .ok()
+            .unwrap();
+        b.enqueue(make_sched_job(
+            21,
+            METHOD_SCENE_APPLY_IR,
+            "edit",
+            Duration::ZERO,
+        ))
+        .ok()
+        .unwrap();
+        let pop = |scheduler: &FairScheduler, worker| {
+            preemption::pop(
+                &mut scheduler.state.lock().unwrap(),
+                &shared,
+                worker,
+                Instant::now(),
+            )
+        };
+        let (_, held) = pop(&a, 0).unwrap();
+        assert!(held.is_some());
+        let (edit, charge) = pop(&b, 1).unwrap();
+        assert!(charge.is_none());
+        assert_eq!(edit.request.method, METHOD_SCENE_APPLY_IR);
+        assert!(pop(&b, 1).is_none());
+        assert!(pop(&a, 0).is_none());
+        drop(held);
+        assert!(pop(&a, 0).is_none());
+        drop(pop(&b, 1).unwrap());
+        for _ in 1..16 {
+            drop(pop(&a, 0).unwrap());
+        }
+        let snapshot = shared.ledger.lock().unwrap().snapshot();
+        assert!(snapshot["active_client"].is_null());
+        for i in 0..16 {
+            let credit = &snapshot["clients"][format!("agent:a{i}")];
+            assert_eq!(credit["dispatches"], 1);
+            assert_eq!(credit["reserved_bytes"], 0);
+            assert!(credit["charged_bytes"].as_u64().unwrap() > 0);
+        }
+        let mut charged = make_sched_job(30, METHOD_RENDER, "first", Duration::ZERO);
+        charged.request.params["agent_id"] = json!("a0");
+        a.enqueue(charged).ok().unwrap();
+        a.enqueue(make_sched_job(31, METHOD_RENDER, "fresh", Duration::ZERO))
+            .ok()
+            .unwrap();
+        assert_eq!(pop(&a, 0).unwrap().0.request.id, Some(RpcId::Number(31)));
+    }
+
+    #[test]
+    fn snapshot_render_holds_revision_while_same_session_accepts_sixteen_edits() {
+        let env = TestEnv::new("snapshot");
+        let mut cfg = env.config();
+        cfg.max_workers = 2;
+        let mut handle = ArbiterDaemon::start_with_policy(cfg, true).unwrap();
+        let sock = handle.client_socket().to_path_buf();
+        let mut client = UnixRpcClient::connect(&sock).unwrap();
+        client.set_timeout(Some(Duration::from_secs(10))).unwrap();
+        let open = client
+            .call(METHOD_SESSION_OPEN, json!({"session":"city"}))
+            .unwrap();
+        client
+            .call(
+                METHOD_SCENE_APPLY_IR,
+                json!({"session":"city","ops":[{"name":"base"}]}),
+            )
+            .unwrap();
+        let barrier = env.dir.join("snapshot");
+        let gate = barrier.clone();
+        let render_socket = sock.clone();
+        let render = thread::spawn(move || {
+            let mut rc = UnixRpcClient::connect(render_socket).unwrap();
+            rc.set_timeout(Some(Duration::from_secs(12))).unwrap();
+            rc.call(
+                METHOD_RENDER,
+                json!({
+                    "session":"city","agent_id":"final","job_id":"frame",
+                    "yield_every_samples":2,"isolate_render":true,
+                    "test_barrier":gate,"output_path":"frame.png"
+                }),
+            )
+            .unwrap()
+        });
+        wait_for_barrier(&barrier);
+        let credits = client.call("arbiter.credits", json!({})).unwrap();
+        assert_eq!(credits["active_client"], "agent:final");
+        let mut edits = vec![];
+        for idx in 0..16 {
+            let socket = sock.clone();
+            edits.push(thread::spawn(move || {
+                let mut ec=UnixRpcClient::connect(socket).unwrap();
+                ec.set_timeout(Some(Duration::from_secs(6))).unwrap();
+                ec.call(METHOD_SCENE_APPLY_IR,json!({
+                    "session":"city","agent_id":format!("editor{idx}"),"ops":[{"name":format!("object{idx}")}]
+                })).unwrap()
+            }));
+        }
+        for edit in edits {
+            let response = edit.join().unwrap();
+            assert_eq!(response["worker_pid"], open["worker_pid"]);
+            assert_eq!(response["applied"], 1);
+        }
+        let inspect = client
+            .call(
+                METHOD_SCENE_INSPECT,
+                json!({"session":"city","bypass_cache":true}),
+            )
+            .unwrap();
+        assert_eq!(inspect["edits"].as_array().unwrap().len(), 17);
+        assert!(!render.is_finished());
+        fs::write(barrier.with_extension("release"), []).unwrap();
+        let result = render.join().unwrap();
+        assert_eq!(result["snapshot_edits"], json!([{"name":"base"}]));
+        assert_eq!(result["isolate_render"], true);
+        assert_ne!(result["worker_pid"], open["worker_pid"]);
+        assert_eq!(handle.worker_pids().len(), 1);
+        assert_eq!(handle.pool.memory_reservations.current_reserved_bytes(), 0);
+        let ledger = client.call("arbiter.credits", json!({})).unwrap();
+        assert_eq!(ledger["clients"]["agent:final"]["dispatches"], 1);
+        assert!(ledger["active_client"].is_null());
+        drop(client);
         handle.shutdown();
     }
 
