@@ -1,9 +1,10 @@
 # Albedo — Engineering Ledger
 
-## Current Status
-**Milestone 4: COMPLETE (Verified live on Apple M3, 8 GB Unified Memory, Blender 5.2.1 LTS + macOS 27.0.1 MetalFX + PyOpenColorIO 2.5.0).**
+## Current status
 
-Pushed all 6 Apple Silicon roofline regimes simultaneously: ARM64 NEON + GPU analytical motion + hardware `33×33×33` `PyOpenColorIO` 3D LUT + ImageIO PNG + Knuth double-float GPU `solve_gram` in `albedo-metalfx`, temporal path-traced orbits (`render.sequence`), persistent Metal `GPUOffScreen` EEVEE-Next lookdev (`render.lookdev`), 8 GB RAM capacity optimizer (`scene.memory_audit` / `scene.compress`), $O(1)$-step differentiable blind-target inverse solver (`solve.differentiable`), FastCDC + `XXH3-128` TCP remote-GPU delta sync (`crates/albedo-sync`), **27** typed MCP tools (`55/55` Rust tests across 5 crates), and Wave-3 deep C++/Metal Blender 5.2 core patches (`0014`–`0018`) bringing the verified upstream patch queue to **18/18** (`0001`–`0018`). All 10 adversarial P1 review findings triaged and fixed prior to final verification.
+Wave 9 builds on `19079da`, the Wave 8 comparison point for Blender 5.2.6 at `7ff2de0bb2c1`. That baseline has 38 patches and 29 MCP tools. The recorded Wave 8 Rust suite had 92 tests. Wave 9 adds `0039`–`0043` for 43 patches in all. Run the current checks with an explicit upstream source and read their actual totals. Earlier milestone counts and timing tables below describe their own revisions, hardware state and quality settings.
+
+[Current operating guide](README.md) · [RPC and MCP reference](PROTOCOL.md) · [Wave 9 experiments](docs/wave9.md)
 
 ## Standing Rules
 - Every number reported must come from a live measured run on real hardware.
@@ -262,6 +263,10 @@ Measured live on the same 8 GB Apple M3 MacBook (`Blender 5.2.6 LTS` @ `7ff2de0b
   - Expanded `ReadOnlyCache` to all 5 pure read methods (`scene.skeleton`, `scene.inspect`, `scene.impact`, `scene.memory_audit`, `verify`), fixed read-only `render` engine flags not to trigger mutation invalidation, and added RAII `heavy_in_flight` tracking + `< soft_watermark - 10%` memory-gated spillover onto Worker 1 when opening concurrent sessions on a busy `.blend` worker (`--max-workers >= 2`).
   - **Live 8-Client Shared Jozi City (`285k` tris, `0` errors):** `edit_p50_ms` dropped **`4.7×` (`161.34 ms → 34.30 ms`)**, Client 3 cached audits dropped **`53×` (`8,345 ms → 157 ms`, `0.04 ms` cache hits)**, Client 4 (`jozi_cam_4`) spilled cleanly onto Worker 1 dropping **`11.5×` (`8,390 ms → 731 ms`, edits `0.23–1.76 ms`)**, daemon `exec_latency.p50 = 1.57 ms` / `p95 = 89.93 ms`, steady RAM `2.12 GiB` (`24.6%` of 8 GB).
 
-## Next Steps
-1. Upstream pure bug-fix PRs (`0001`–`0005`, `0008`, `0011`, `0013`–`0015`, `0027`, `0030`, `0032`, `0033`, `0036`) to `projects.blender.org`.
-2. Explore optional read-only mirror routing for uncached cold reads on unmodified `.blend` sessions during long same-session renders.
+## Wave 9 evaluation
+
+Preserve the Wave 8 comparison point. Replay the complete stack in order from the pinned upstream tree. The previous static check encoded an older queue length and allowed an absent checkout to skip verification. Use `BLENDER_SRC=/path/to/clean/blender ./scripts/check.sh` and verify the actual queue length in its output.
+
+Record Stock, Wave 8 and candidate runs separately. Count uncached edits through readback, use physical footprint for capacity, include the build-up cost of reusable state and inspect hard crops in addition to scalar scores. A shorter trace establishes only the interval exercised. Keep preview results distinct from full-resolution Cycles comparisons.
+
+The [experiment guide](docs/wave9.md) describes activation, test commands and scope. Hardware acceptance belongs to the run-specific audit manifest, including binary hashes and failed observations. No earlier row in this ledger serves as a Wave 9 measurement.
