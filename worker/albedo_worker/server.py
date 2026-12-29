@@ -17,6 +17,7 @@ from typing import Any
 import bpy
 
 from . import lookdev_render
+from .yield_control import RenderCancelled, render_controlled
 from .branch import BranchStore
 from .diff_solver import solve_differentiable
 from .inverse_gn import solve_constraints
@@ -871,8 +872,7 @@ class AlbedoWorkerServer:
             render_scene,
             {"seed": int(raw_seed)} if raw_seed is not None else {},
         )
-        res = render_scene(
-            sc,
+        render_args = dict(
             camera=params.get("camera"),
             res=params.get("res") or (960, 720),
             samples=int(params.get("samples", 64)),
@@ -885,6 +885,15 @@ class AlbedoWorkerServer:
             inprocess_metalfx=bool(raw_inproc) if raw_inproc is not None else None,
             **render_extra,
         )
+        if "_yield_control" in params or params.get("yield_every_samples") is not None:
+            try:
+                res = render_controlled(render_scene, sc, params, **render_args)
+            except RenderCancelled as exc:
+                raise _RpcError(-32800, str(exc)) from exc
+            except ValueError as exc:
+                raise _RpcError(-32602, str(exc)) from exc
+        else:
+            res = render_scene(sc, **render_args)
         res["scene_revision"] = sess.scene_revision
         return res
 
@@ -1012,6 +1021,7 @@ class AlbedoWorkerServer:
             color_pipeline=str(params.get("color_pipeline") or "fast_agx"),
             curve_shape=str(params.get("curve_shape") or "RIBBONS"),
             start_frame_idx=int(raw_start) if raw_start is not None else 0,
+            timeline_start=int(params["timeline_start"]) if params.get("timeline_start") is not None else None,
             max_frames=int(raw_max_frames) if raw_max_frames is not None else None,
             checkpoint_frames=int(raw_ckpt) if raw_ckpt is not None else None,
             sequence_id=str(raw_seq_id) if raw_seq_id is not None else None,
