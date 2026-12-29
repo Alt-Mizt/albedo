@@ -201,10 +201,14 @@ def _timeline_cut(
     """Check explicit cuts, camera replacement and discontinuous view changes."""
     world = cam.matrix_world
     position = world.translation.copy()
-    forward = world.to_quaternion() @ Vector((0.0, 0.0, -1.0))
-    projection = (cam.data.type, cam.data.lens, cam.data.shift_x, cam.data.shift_y,
-                  cam.data.clip_start, cam.data.clip_end, cam.data.ortho_scale)
-    state = (cam.name, position, forward, projection)
+    orientation = world.to_quaternion().normalized()
+    data = cam.data
+    projection = (
+        data.type, data.lens, data.shift_x, data.shift_y, data.clip_start,
+        data.clip_end, data.ortho_scale, data.sensor_width, data.sensor_height,
+        data.sensor_fit, scene.render.pixel_aspect_x, scene.render.pixel_aspect_y,
+    )
+    state = (cam.name, position, orientation, projection)
     frame = scene.frame_current
     marked = frame in scene.get("cut_frames", ()) or any(
         marker.frame == frame and marker.name.upper().startswith("CUT")
@@ -214,12 +218,15 @@ def _timeline_cut(
         return "cut_marker", state
     if previous is None:
         return "start_or_resume", state
-    name, prev_pos, prev_forward, prev_projection = previous
+    name, prev_pos, prev_orientation, prev_projection = previous
     if name != cam.name:
         return "camera_switch", state
     if projection != prev_projection:
         return "projection_change", state
-    if forward.dot(prev_forward) < 0.95 or (position - prev_pos).length > 5.0:
+    # cos(angle) from the quaternion dot product includes roll and is
+    # invariant to opposite quaternion signs for the same camera pose.
+    cos_angle = 2.0 * orientation.dot(prev_orientation) ** 2 - 1.0
+    if cos_angle < 0.95 or (position - prev_pos).length > 5.0:
         return "camera_jump", state
     return None, state
 
@@ -836,6 +843,7 @@ def render_sequence(
                             shm_out=shm_out,
                             color_pipeline_req=color_pipeline_req,
                             session_id=seq_session_id,
+                            history_out=frame_meta if timeline else None,
                         )
                     )
                     if f_out_shm_path is not None:

@@ -2982,11 +2982,11 @@ static int run_denoised(
                 }
 
                 if (reactive) {
-                    // Reuse only after this frame has completed successfully.
+                    // Advance within this batch, keeping the cache invalid for
+                    // subsequent requests until every requested output succeeds.
                     id<MTLTexture> old = entry->previous_tex;
                     entry->previous_tex = entry->current_tex;
                     entry->current_tex = old;
-                    entry->valid_history = true;
                 }
                 total_gpu_ms +=
                     command_buffer_gpu_ms(cb, elapsed_ms(t_gpu_wall_start, t_gpu_wall_end));
@@ -3018,6 +3018,9 @@ static int run_denoised(
             encode_ms = elapsed_ms(t_enc_start, std::chrono::steady_clock::now());
         }
 
+        if (reactive) {
+            entry->valid_history = true;
+        }
         const auto t_total_end = std::chrono::steady_clock::now();
 
         std::printf(

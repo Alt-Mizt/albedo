@@ -53,6 +53,11 @@ def main():
                 assert Path(frame["output_path"]).is_file()
                 if args.external:
                     assert frame["motion"] == "cycles_vector" and frame["reveal_mask"]
+                    expected_history = frame["reset_reason"] is None
+                    assert frame.get("history_preserved") is expected_history, (
+                        f"Unexpected helper history at frame {frame['timeline_frame']} "
+                        f"(expected {expected_history}, got {frame.get('history_preserved')})"
+                    )
                 else:
                     assert frame["backend"] == "inprocess_metalfx"
             if args.external and name == "travel":

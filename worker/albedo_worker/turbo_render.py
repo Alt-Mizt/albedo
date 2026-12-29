@@ -1580,6 +1580,7 @@ def _invoke_metalfx_denoised(
     shm_out: bool,
     color_pipeline_req: str,
     session_id: str | None = None,
+    history_out: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, int, float, float]:
     """Run MetalFX temporal denoised scaler with fast_agx + analytical motion graceful fallbacks.
 
@@ -1605,6 +1606,8 @@ def _invoke_metalfx_denoised(
         t0 = time.perf_counter()
         try:
             resp = _METALFX_SERVER.call(metalfx_bin, req)
+            if history_out is not None:
+                history_out["history_preserved"] = resp.get("history_preserved")
             return resp, (time.perf_counter() - t0) * 1000.0
         except RuntimeError as exc:
             err_l = str(exc).lower()
@@ -1618,6 +1621,8 @@ def _invoke_metalfx_denoised(
                 _write_manifest_file(manifest_path, active_manifest)
                 t1 = time.perf_counter()
                 resp = _METALFX_SERVER.call(metalfx_bin, req)
+                if history_out is not None:
+                    history_out["history_preserved"] = resp.get("history_preserved")
                 return resp, (time.perf_counter() - t1) * 1000.0
             raise
 
