@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import stat
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -33,6 +34,42 @@ def _check_control(fd: int) -> None:
         raise ValueError("render control must be unused")
     if initial[0:1] == b"C":
         raise RenderCancelled("Render cancelled before submission")
+
+
+def _terminal_status(fd: int) -> bytes:
+    import fcntl
+
+    # Pair with the arbiter's exclusive lock. Its last command may have to
+    # roll back if Cycles finished between the command read and write.
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    try:
+        return os.pread(fd, 11, 0)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _preserve_scene_settings(scene: Any):
+    """Undo per-render overrides before publication, including on cancellation."""
+    from .render_engine import _LAST_RENDER_SIG
+
+    # render_scene restores the camera, border, output path, format and seed.
+    # Its resolution and device overrides normally persist across requests.
+    # A cooperative render is read-only with respect to the project revision.
+    with ExitStack() as restore:
+        restore.callback(_LAST_RENDER_SIG.pop, scene.name, None)
+        for owner, fields in (
+            (scene.render, ("engine", "use_persistent_data", "resolution_x",
+                            "resolution_y", "resolution_percentage")),
+            (scene.render.image_settings, ("color_mode",)),
+            (scene.cycles, ("device", "samples", "auto_scrambling_distance",
+                            "scrambling_distance")),
+            (getattr(scene, "cycles_curves", None), ("shape",)),
+        ):
+            for field in fields:
+                if hasattr(owner, field):
+                    restore.callback(setattr, owner, field, getattr(owner, field))
+        yield
 
 
 def render_controlled(
@@ -76,7 +113,7 @@ def render_controlled(
             kwargs["output_path"] = str(staged)
             # A worker handles only one request at a time. Restore the environment
             # even if Blender aborts the operator or throws during cancellation.
-            with _scoped_env({
+            with _preserve_scene_settings(scene), _scoped_env({
                 "ALBEDO_YIELD_EVERY_SAMPLES": str(interval),
                 "ALBEDO_YIELD_CONTROL": control,
                 "CYCLES_ALBEDO_SHM_OUT": None,
@@ -85,7 +122,7 @@ def render_controlled(
                 try:
                     result = render(scene, **kwargs)
                 finally:
-                    status = os.pread(fd, 11, 0)
+                    status = _terminal_status(fd)
                     if status[1:2] == b"C" or status[0:1] == b"C":
                         raise RenderCancelled("Render cancelled at sample boundary")
             if (

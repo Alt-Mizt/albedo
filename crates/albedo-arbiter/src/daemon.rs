@@ -798,14 +798,14 @@ struct ReadCacheState {
 /// (`scene.skeleton`, `scene.inspect`, `scene.impact`, `scene.memory_audit`, `verify`).
 struct ReadOnlyCache {
     inner: Mutex<ReadCacheState>,
-    share_inspections: bool,
+    share_inspections: AtomicBool,
 }
 
 impl ReadOnlyCache {
     fn new(share_inspections: bool) -> Self {
         Self {
             inner: Mutex::new(ReadCacheState::default()),
-            share_inspections,
+            share_inspections: AtomicBool::new(share_inspections),
         }
     }
 
@@ -833,8 +833,12 @@ impl ReadOnlyCache {
         method: &str,
         params: &Value,
     ) -> Option<Value> {
-        let (params_hash, canonical_params) =
-            canonical_params_key(session_id, method, params, self.share_inspections);
+        let (params_hash, canonical_params) = canonical_params_key(
+            session_id,
+            method,
+            params,
+            self.share_inspections.load(Ordering::Acquire),
+        );
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.pending_global > 0
             || guard
@@ -875,8 +879,12 @@ impl ReadOnlyCache {
         method: &str,
         params: &Value,
     ) -> Option<Value> {
-        let (params_hash, canonical_params) =
-            canonical_params_key(session_id, method, params, self.share_inspections);
+        let (params_hash, canonical_params) = canonical_params_key(
+            session_id,
+            method,
+            params,
+            self.share_inspections.load(Ordering::Acquire),
+        );
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let rev = Self::current_revision_locked(&guard, worker_id, session_id);
         let key = ReadCacheKey {
@@ -903,8 +911,12 @@ impl ReadOnlyCache {
         params: &Value,
         response: Value,
     ) {
-        let (params_hash, canonical_params) =
-            canonical_params_key(session_id, method, params, self.share_inspections);
+        let (params_hash, canonical_params) = canonical_params_key(
+            session_id,
+            method,
+            params,
+            self.share_inspections.load(Ordering::Acquire),
+        );
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let current_rev = Self::current_revision_locked(&guard, worker_id, session_id);
         if current_rev != expected_revision {
@@ -4215,7 +4227,14 @@ fn handle_client_connection(
     {
         match read_ndjson::<_, RpcRequest>(&mut reader) {
             Ok(Some(req)) => {
-                if let Err(err) = req.validate() {
+                if let Err(err) = req.validate().and_then(|()| {
+                    // A JSON number would route to "default" here and be
+                    // stringified to a different worker session by Python.
+                    if !matches!(req.params["session"], Value::Null | Value::String(_)) {
+                        return Err(RpcError::invalid_params("session must be a string or null"));
+                    }
+                    Ok(())
+                }) {
                     if let Some(id) = req.id {
                         let resp = RpcResponse::err(id, err);
                         if write_ndjson(reader.get_mut(), &resp).is_err() {
@@ -5616,6 +5635,15 @@ impl WorkerSupervisor {
                         match client.call(METHOD_PING, json!({})) {
                             Ok(val) => {
                                 if val.get("ok").and_then(Value::as_bool) == Some(true) {
+                                    // A custom worker directory may supply a different
+                                    // inspection contract. Fail closed for the daemon
+                                    // if any worker lacks this explicit capability.
+                                    if val["share_scene_inspect"] != true {
+                                        self.shared
+                                            .read_cache
+                                            .share_inspections
+                                            .store(false, Ordering::Release);
+                                    }
                                     let _ = client.set_timeout(Some(self.request_timeout));
                                     self.initial_sessions = val
                                         .get("sessions")
@@ -6129,6 +6157,8 @@ def dispatch(method, params):
                 return {"error_code": -32000, "error_message": str(params.get("mock_fail_msg") or "mock session.open failure")}
             sess = params.get("session", "default")
             bp = params.get("blend_path")
+            if params.get("_snapshot") and params.get("scene_name") != f"albedo_sess_{sess}":
+                return {"error_code": -32602, "error_message": "snapshot source scene not pinned"}
             edits = []
             if bp and os.path.isfile(str(bp)):
                 try:
@@ -6337,6 +6367,8 @@ def dispatch(method, params):
             with open(out_path, "wb") as f:
                 f.write(payload)
             return {
+                "scene_name": f"albedo_sess_{sess}",
+                "scene_revision": len(st.get("edits", [])),
                 "output_path": os.path.abspath(out_path),
                 "format": fmt,
                 "bytes": len(payload),

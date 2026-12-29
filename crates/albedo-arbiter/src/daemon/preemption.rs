@@ -12,6 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 const MIB: u64 = 1024 * 1024;
+const MAX_ACCOUNTS: usize = 1024;
 
 fn io_error(err: std::io::Error) -> RpcError {
     RpcError::internal(format!("render control: {err}"))
@@ -49,6 +50,34 @@ impl ControlFile {
             .write_all_at(b"R               ", 0)
             .map_err(io_error)?;
         Ok(control)
+    }
+
+    // Serialize with the worker's terminal read (flock on a separate file
+    // description). Cycles itself writes D without blocking at the last batch.
+    fn send_command(&self, cmd: u8) -> Result<[u8; 16], RpcError> {
+        self.file.lock().map_err(io_error)?;
+        let result = self
+            .read()
+            .and_then(|before| self.update_command(cmd, before));
+        self.file.unlock().map_err(io_error)?;
+        result
+    }
+
+    fn update_command(&self, cmd: u8, before: [u8; 16]) -> Result<[u8; 16], RpcError> {
+        if before[10] == b'D' || (before[0] == b'C' && cmd != b'C') {
+            return Err(RpcError::invalid_params(
+                "tracing finished or cancellation already requested",
+            ));
+        }
+        self.file.write_all_at(&[cmd], 0).map_err(io_error)?;
+        let after = self.read()?;
+        if after[10] == b'D' {
+            // D raced this command. Roll back before the worker can decide
+            // whether to publish the staged file. Preserve any previous C.
+            self.file.write_all_at(&before[..1], 0).map_err(io_error)?;
+            return Err(RpcError::invalid_params("tracing already finished"));
+        }
+        Ok(after)
     }
 
     fn read(&self) -> Result<[u8; 16], RpcError> {
@@ -106,8 +135,10 @@ impl Jobs {
         &self,
         req: &mut RpcRequest,
     ) -> Result<Option<Registration<'_>>, RpcError> {
-        if req.params.get("_yield_control").is_some() {
-            return Err(RpcError::invalid_params("_yield_control is reserved"));
+        if req.params.get("_yield_control").is_some() || req.params.get("_snapshot").is_some() {
+            return Err(RpcError::invalid_params(
+                "_yield_control and _snapshot are reserved",
+            ));
         }
         if req.method != METHOD_RENDER {
             return Ok(None);
@@ -163,7 +194,6 @@ impl Jobs {
         let job = jobs.get(&key).ok_or_else(|| {
             RpcError::invalid_params("no active render for this session, agent and job")
         })?;
-        let mut bytes = job.read()?;
         let command = match method {
             METHOD_RENDER_PAUSE => Some(b'P'),
             METHOD_RENDER_RESUME => Some(b'R'),
@@ -171,17 +201,15 @@ impl Jobs {
             METHOD_RENDER_PROGRESS => None,
             _ => return Err(RpcError::method_not_found(method)),
         };
-        if let Some(cmd) = command {
-            if bytes[10] == b'D' || (bytes[0] == b'C' && cmd != b'C') {
-                return Err(RpcError::invalid_params(
-                    "render finished or cancellation already requested",
-                ));
-            }
-            job.file.write_all_at(&[cmd], 0).map_err(io_error)?;
-            bytes = job.read()?;
-        }
+        let bytes = match command {
+            Some(cmd) => job.send_command(cmd)?,
+            None => job.read()?,
+        };
+        // D means tracing finished. Only the original render response confirms
+        // that the file was published. Pending cancellation takes precedence.
         let state = match bytes[1] {
             b'C' => "cancelled",
+            _ if bytes[0] == b'C' && bytes[10] == b'D' => "cancelling",
             _ if bytes[10] == b'D' => "done",
             b'P' => "paused",
             b'R' => "running",
@@ -197,7 +225,7 @@ impl Jobs {
 
     pub(super) fn cancel_all(&self) {
         for job in self.0.lock().unwrap_or_else(|p| p.into_inner()).values() {
-            let _ = job.file.write_all_at(b"C", 0);
+            let _ = job.send_command(b'C');
         }
     }
 }
@@ -215,11 +243,22 @@ pub(super) fn is_control(method: &str) -> bool {
 
 fn owner(req: &RpcRequest) -> String {
     let agent = extract_caller_agent_id(&req.params);
-    if agent == crate::lease::ANONYMOUS_AGENT_ID {
-        format!("session:{}", extract_session_id(&req.params))
+    let (prefix, id) = if agent == crate::lease::ANONYMOUS_AGENT_ID {
+        (
+            "session",
+            req.params["session"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_SESSION),
+        )
     } else {
-        format!("agent:{agent}")
+        ("agent", agent)
+    };
+    if id.len() > 256 {
+        return "other:long_identifier".to_owned();
     }
+    format!("{prefix}:{id}")
 }
 
 /// Estimated bytes are admission charges. Device timestamps are not exposed by
@@ -227,6 +266,8 @@ fn owner(req: &RpcRequest) -> String {
 #[derive(Default)]
 pub(super) struct Ledger {
     clients: BTreeMap<String, RenderCredits>,
+    recent: VecDeque<String>,
+    retired: u64,
     active: Option<String>,
     waiters: VecDeque<usize>,
 }
@@ -243,8 +284,27 @@ impl Ledger {
         self.active.is_none() && self.waiters.front() == Some(&worker_id)
     }
 
+    fn reserve(&mut self, owner: &str, bytes: u64) {
+        // One device owner at a time. Only inactive accounts can be retired.
+        debug_assert!(self.active.is_none());
+        self.recent.retain(|key| key != owner);
+        if self.recent.len() >= MAX_ACCOUNTS
+            && let Some(old) = self.recent.pop_front()
+        {
+            self.clients.remove(&old);
+            self.retired = self.retired.saturating_add(1);
+        }
+        self.recent.push_back(owner.to_owned());
+        self.active = Some(owner.to_owned());
+        self.clients
+            .entry(owner.to_owned())
+            .or_default()
+            .reserved_bytes = bytes;
+    }
+
     pub(super) fn snapshot(&self) -> Value {
-        json!({"active_client":self.active, "clients":self.clients, "accounting":"occupied_wall_us_and_estimated_bytes"})
+        json!({"active_client":self.active, "clients":self.clients, "retired_clients":self.retired,
+               "max_clients":MAX_ACCOUNTS, "accounting":"occupied_wall_us_and_estimated_bytes"})
     }
 
     fn debt(&self, req: &RpcRequest) -> u64 {
@@ -277,7 +337,10 @@ impl Drop for Charge {
 
 pub(super) fn gpu(req: &RpcRequest) -> bool {
     is_heavy_render_or_solver_method(&req.method)
-        || (req.method == METHOD_VERIFY && req.params["radiance_probe"].as_bool() == Some(true))
+        // Python coerces arbitrary JSON values to bool. Every non-null,
+        // non-false parameter must reserve the device conservatively.
+        || (req.method == METHOD_VERIFY
+            && !matches!(req.params["radiance_probe"], Value::Null | Value::Bool(false)))
 }
 
 // Acquire the device before dispatch. Other workers can still dequeue CPU-only
@@ -302,12 +365,7 @@ pub(super) fn pop(
         let owner = owner(&job.request);
         let bytes = estimate_request_extra_bytes(&job.request.method, &job.request.params);
         ledger.waiters.pop_front();
-        ledger.active = Some(owner.clone());
-        ledger
-            .clients
-            .entry(owner.clone())
-            .or_default()
-            .reserved_bytes = bytes;
+        ledger.reserve(&owner, bytes);
         Some(Charge {
             owner,
             bytes,
@@ -367,7 +425,7 @@ impl WorkerDispatcher {
             1,
             METHOD_EXPORT,
             json!({
-                "session":session, "format":"blend", "output_path":snapshot
+                "session":session, "format":"blend", "output_path":snapshot, "_snapshot":true
             }),
         );
         let reservation = self.enforce_memory_admission(METHOD_RENDER, params)?;
@@ -425,6 +483,13 @@ impl WorkerDispatcher {
         let metadata = exported
             .result
             .ok_or_else(|| RpcError::internal("snapshot export returned no metadata"))?;
+        if metadata["scene_name"].as_str().is_none_or(str::is_empty)
+            || !metadata["scene_revision"].is_u64()
+        {
+            return Err(RpcError::internal(
+                "snapshot export missing source scene or revision",
+            ));
+        }
         let size = fs::metadata(&snapshot).map_err(io_error)?.len();
         if size == 0 || metadata["bytes"].as_u64() != Some(size) {
             return Err(RpcError::internal("snapshot export incomplete"));
@@ -489,7 +554,8 @@ impl WorkerDispatcher {
                     client
                         .call(
                             METHOD_SESSION_OPEN,
-                            json!({"session":session,"blend_path":snapshot,"reset":true}),
+                            json!({"session":session,"blend_path":snapshot,"reset":true,
+                                "_snapshot":true, "scene_name":metadata["scene_name"]}),
                         )
                         .map_err(|err| match err {
                             ProtoError::Rpc(e) => e,
@@ -543,5 +609,73 @@ impl WorkerDispatcher {
         slot.thread = Some(handle);
         slot_guard.disarm();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_rejects_late_control_and_rolls_back_racing_command() {
+        for command in [b'C', b'P', b'R'] {
+            let file = ControlFile::create().unwrap();
+            file.file.lock().unwrap();
+            // Complete tracing between the initial status read and command write.
+            let before = file.read().unwrap();
+            file.file.write_all_at(b"R00000064D", 1).unwrap();
+            assert!(file.update_command(command, before).is_err());
+            file.file.unlock().unwrap();
+            assert_eq!(&file.read().unwrap()[..11], b"RR00000064D");
+            assert!(file.send_command(command).is_err());
+            assert_eq!(&file.read().unwrap()[..11], b"RR00000064D");
+        }
+    }
+
+    #[test]
+    fn probe_classification_covers_truthy_non_boolean_input() {
+        for probe in [
+            json!(true),
+            json!(1),
+            json!("true"),
+            json!([1]),
+            json!({"mode":"lit"}),
+        ] {
+            assert!(gpu(&RpcRequest::new(
+                1,
+                METHOD_VERIFY,
+                json!({"radiance_probe":probe})
+            )));
+        }
+        assert!(!gpu(&RpcRequest::new(1, METHOD_VERIFY, json!({}))));
+        assert!(!gpu(&RpcRequest::new(
+            1,
+            METHOD_VERIFY,
+            json!({"radiance_probe":false})
+        )));
+    }
+
+    #[test]
+    fn ledger_bounds_recent_accounts_and_long_names() {
+        let mut ledger = Ledger::default();
+        for n in 0..MAX_ACCOUNTS {
+            ledger.reserve(&format!("agent:{n}"), 1);
+            ledger.active = None;
+        }
+        ledger.reserve("agent:0", 2);
+        ledger.active = None;
+        ledger.reserve("agent:new", 3);
+        assert_eq!(ledger.clients.len(), MAX_ACCOUNTS);
+        assert!(ledger.clients.contains_key("agent:0"));
+        assert!(!ledger.clients.contains_key("agent:1"));
+        assert_eq!(ledger.retired, 1);
+        assert_eq!(
+            owner(&RpcRequest::new(
+                1,
+                METHOD_RENDER,
+                json!({"agent_id":"x".repeat(257)})
+            )),
+            "other:long_identifier"
+        );
     }
 }

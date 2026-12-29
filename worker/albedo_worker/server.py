@@ -287,6 +287,7 @@ class AlbedoWorkerServer:
     def _handle_ping(self, _params: dict[str, Any]) -> dict[str, Any]:
         return {
             "ok": True,
+            "share_scene_inspect": True,
             "blender_version": list(bpy.app.version),
             "metalrt": is_metalrt_active(),
             "pid": os.getpid(),
@@ -425,6 +426,8 @@ class AlbedoWorkerServer:
         sid: str,
         abs_path: str,
         req_scene_name: str | None = None,
+        *,
+        snapshot: bool = False,
     ) -> bpy.types.Scene:
         """Append one scene and its reachable datablocks from `abs_path` without disturbing other sessions."""
         prev_scenes = set(bpy.data.scenes)
@@ -434,6 +437,8 @@ class AlbedoWorkerServer:
             available_scenes = list(data_from.scenes)
             if not available_scenes:
                 raise ValueError(f"Blend file contains no scenes: {abs_path}")
+            if snapshot and req_scene_name not in available_scenes:
+                raise ValueError("The exported scene is missing from the render snapshot")
             src_mat_names = set(data_from.materials)
             src_scene_name = (
                 req_scene_name
@@ -446,7 +451,12 @@ class AlbedoWorkerServer:
             with bpy.data.libraries.load(abs_path, link=False) as (_df, data_to):
                 data_to.scenes = [src_scene_name]
 
-        sc = next((s for s in bpy.data.scenes if s not in prev_scenes), None)
+        # Additional scenes can arrive through compositor dependencies. The
+        # library loader gives us the actual requested ID even after renaming.
+        if snapshot:
+            sc = data_to.scenes[0]
+        else:
+            sc = next((s for s in bpy.data.scenes if s not in prev_scenes), None)
         if sc is None:
             raise RuntimeError(f"Failed to append scene '{src_scene_name}' from {abs_path}")
 
@@ -483,6 +493,9 @@ class AlbedoWorkerServer:
         reset = bool(params.get("reset", True))
         reset_all = bool(params.get("reset_all", False))
         req_scene_name = str(params["scene_name"]) if params.get("scene_name") else None
+        snapshot = params.get("_snapshot") is True
+        if snapshot and (not blend_path or not req_scene_name or not reset or reset_all):
+            raise ValueError("A render snapshot requires an isolated reopen of a named scene")
 
         if not blend_path:
             # Blank isolated scene inside the shared persistent MetalRT worker.
@@ -651,7 +664,9 @@ class AlbedoWorkerServer:
         existing = self._sessions.get(sid)
         old_scene_name = existing.scene_name if existing is not None else None
         target_name = f"albedo_sess_{sid}"
-        sc = self._load_blend_isolated(sid, abs_path, req_scene_name=req_scene_name)
+        sc = self._load_blend_isolated(
+            sid, abs_path, req_scene_name=req_scene_name, snapshot=snapshot
+        )
 
         if existing is not None:
             existing.branch_store.clear()
@@ -1206,6 +1221,8 @@ class AlbedoWorkerServer:
             output_path=str(params.get("output_path") or ""),
         )
         res["scene_revision"] = sess.scene_revision
+        if params.get("_snapshot") is True:
+            res["scene_name"] = sc.name
         return res
 
     def _handle_render_relight_batch(self, params: dict[str, Any]) -> dict[str, Any]:
