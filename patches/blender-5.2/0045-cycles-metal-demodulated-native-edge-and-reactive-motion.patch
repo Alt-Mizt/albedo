@@ -68,7 +68,7 @@ index c2ae469f..31652f38 100644
                 void * /*mtl_render_buffer*/,
                 const AlbedoMetalFXDenoiseParams & /*params*/,
 diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
-index ffd8004e..a35d2d84 100644
+index ffd8004e..d23881d6 100644
 --- a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
 +++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
 @@ -93,14 +93,51 @@
@@ -684,7 +684,7 @@ index ffd8004e..a35d2d84 100644
          if (!isfinite(native_z) || native_z >= f * 0.999f) {
            native_is_sky = true;
          }
-@@ -630,89 +1084,347 @@ kernel void albedo_metalfx_pack(
+@@ -630,89 +1084,356 @@ kernel void albedo_metalfx_pack(
                        nat_scale;
        nat_bg = select(float3(0.0f), max(nat_bg, float3(0.0f)), isfinite(nat_bg));
        rgb = nat_bg;
@@ -755,11 +755,18 @@ index ffd8004e..a35d2d84 100644
 +        }
 +      }
 +
++      bool nat_deferred_specular = false;
 +      float nat_rough = 0.5f;
 +      if (params.native_pass_roughness >= 0) {
 +        const float rr = nat_px[params.native_pass_roughness] * nat_scale;
++        if (isfinite(rr) && rr < -0.5f) {
++          nat_deferred_specular = true;
++        }
 +        nat_rough = isfinite(rr) ? clamp(rr, 0.04f, 1.0f) : 0.5f;
 +      }
++      const float nat_spec_max = max(nat_spec.x, max(nat_spec.y, nat_spec.z));
++      const bool nat_skip_remod =
++          nat_deferred_specular || (nat_rough < 0.18f && nat_spec_max > 0.02f);
 +
 +      const float2 low_pos = (float2(gid) + 0.5f) *
 +                                 float2(float(params.in_width), float(params.in_height)) /
@@ -836,10 +843,10 @@ index ffd8004e..a35d2d84 100644
 +                                float3(0.0f));
 +          b_acc += (bd + bs) * lbw[bi];
 +          b_wsum += lbw[bi];
-         }
++        }
 +        if (b_wsum > 1e-4f) {
 +          low_alb_bilin = b_acc / b_wsum;
-+        }
+         }
 +      }
 +
 +      float3 low_nrm = select(float3(0.0f), float3(low_normal_tex.read(lc_u).rgb),
@@ -876,7 +883,7 @@ index ffd8004e..a35d2d84 100644
 +      const float edge_strength = max(max(w_edge_z, w_edge_n),
 +                                      max(max(w_edge_a, w_edge_r), w_edge_bg));
 +
-+      if (edge_strength > 0.001f) {
++      if (!nat_skip_remod && edge_strength > 0.001f) {
 +        constexpr sampler kLinearClamp(
 +            coord::normalized, address::clamp_to_edge, filter::linear);
 +        const float2 inv_in_res =
@@ -922,19 +929,6 @@ index ffd8004e..a35d2d84 100644
 +            const float q_z = decode_metal_ndc_depth(
 +                low_depth_tex.read(q).x, n, f, is_ortho, depth_rev, q_sky);
 +            if (q_sky) {
-+              continue;
-+            }
-+
-+            const float3 q_diff = max(select(float3(0.0f), float3(low_diffuse_tex.read(q).rgb),
-+                                             isfinite(float3(low_diffuse_tex.read(q).rgb))),
-+                                      float3(0.0f));
-+            const float3 q_spec = max(select(float3(0.0f), float3(low_specular_tex.read(q).rgb),
-+                                             isfinite(float3(low_specular_tex.read(q).rgb))),
-+                                      float3(0.0f));
-+            const float3 q_alb = q_diff + q_spec;
-+            const float q_alb_max = max(q_alb.x, max(q_alb.y, q_alb.z));
-+            const float refl_w = nat_has_refl ? smoothstep(0.008f, 0.045f, q_alb_max) : 1.0f;
-+            if (refl_w <= 1e-4f) {
                continue;
              }
 -            const float dz = fabs(native_z - nl_z) / max(native_z, 1e-3f);
@@ -956,13 +950,32 @@ index ffd8004e..a35d2d84 100644
 -              const float3 dalb = center_alb - tap_alb;
 -              albedo_w = exp(-dot(dalb, dalb) / 0.125f);
 +
++            const float3 q_diff = max(select(float3(0.0f), float3(low_diffuse_tex.read(q).rgb),
++                                             isfinite(float3(low_diffuse_tex.read(q).rgb))),
++                                      float3(0.0f));
++            const float3 q_spec = max(select(float3(0.0f), float3(low_specular_tex.read(q).rgb),
++                                             isfinite(float3(low_specular_tex.read(q).rgb))),
++                                      float3(0.0f));
++            const float3 q_alb = q_diff + q_spec;
++            const float q_alb_max = max(q_alb.x, max(q_alb.y, q_alb.z));
++            const float refl_w = nat_has_refl ? smoothstep(0.008f, 0.045f, q_alb_max) : 1.0f;
++            if (refl_w <= 1e-4f) {
++              continue;
++            }
++
 +            float3 q_nrm = select(float3(0.0f), float3(low_normal_tex.read(q).rgb),
 +                                  isfinite(float3(low_normal_tex.read(q).rgb)));
 +            const float q_nrm_len_sq = dot(q_nrm, q_nrm);
 +            const bool has_q_nrm = (q_nrm_len_sq > 1e-6f);
 +            if (has_q_nrm) {
 +              q_nrm *= rsqrt(q_nrm_len_sq);
-+            }
+             }
+-            const float w = spatial_w * depth_w * albedo_w;
+-            if (w > 1e-4f) {
+-              float3 tap = float3(out_tex.read(uint2(uint(nx), uint(ny))).rgb);
+-              tap = select(float3(0.0f), max(tap, float3(0.0f)), isfinite(tap));
+-              acc_rgb += tap * w;
+-              w_sum += w;
 +
 +            const float q_rough_raw = float(low_roughness_tex.read(q).x);
 +            const float q_rough = isfinite(q_rough_raw) ? clamp(q_rough_raw, 0.04f, 1.0f) : 0.5f;
@@ -997,13 +1010,7 @@ index ffd8004e..a35d2d84 100644
 +              num_L += L_q * w_full;
 +              den_rho += q_alb * w_full;
 +              w_sum += w_full;
-             }
--            const float w = spatial_w * depth_w * albedo_w;
--            if (w > 1e-4f) {
--              float3 tap = float3(out_tex.read(uint2(uint(nx), uint(ny))).rgb);
--              tap = select(float3(0.0f), max(tap, float3(0.0f)), isfinite(tap));
--              acc_rgb += tap * w;
--              w_sum += w;
++            }
 +            if (w_geom > 1e-5f) {
 +              fb_num_L += L_q * w_geom;
 +              fb_den_rho += q_alb * w_geom;
@@ -1019,8 +1026,8 @@ index ffd8004e..a35d2d84 100644
 +          const float3 avg_L = ((w_sum > 1e-4f) ? num_L : fb_num_L) / use_w;
 +          const float3 avg_rho = ((w_sum > 1e-4f) ? den_rho : fb_den_rho) / use_w;
 +          if (has_nat_albedo) {
-+            const float3 eps = float3(0.005f);
-+            const float max_gain = nat_is_mirror ? 1.6f : 4.0f;
++            const float3 eps = float3(0.012f);
++            const float max_gain = nat_is_mirror ? 1.5f : 2.5f;
 +            const float3 gain = clamp((nat_alb + eps) / (avg_rho + eps),
 +                                      float3(0.0f),
 +                                      float3(max_gain));
@@ -1041,7 +1048,9 @@ index ffd8004e..a35d2d84 100644
 +
 +      /* Opt-in native direct-light shadow-edge detail refinement (ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT=1):
 +       * extracts conservative high-frequency luminance ratio from 2x2 native direct-light block. */
-+      if (params.has_native_direct != 0u && params.native_pass_combined >= 0) {
++      if (!nat_skip_remod && params.has_native_direct != 0u &&
++          params.native_pass_combined >= 0)
++      {
 +        const float3 luma_w = float3(0.2126f, 0.7152f, 0.0722f);
 +        float3 d_nat = float3(nat_px[params.native_pass_combined + 0],
 +                              nat_px[params.native_pass_combined + 1],
@@ -1099,7 +1108,7 @@ index ffd8004e..a35d2d84 100644
        rgb = max(rgb, float3(0.0f)) + nat_emiss;
      }
    }
-@@ -884,8 +1596,9 @@ static bool camera_has_large_cut(const simd_double4x4 &curr_w2v, const simd_doub
+@@ -884,8 +1605,9 @@ static bool camera_has_large_cut(const simd_double4x4 &curr_w2v, const simd_doub
                                                    prev_v2w.columns[2][1],
                                                    prev_v2w.columns[2][2]));
  
@@ -1111,7 +1120,7 @@ index ffd8004e..a35d2d84 100644
      return true;
    }
  
-@@ -1027,7 +1740,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+@@ -1027,7 +1749,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
        !check_pass(params.pass_denoising_normal, 3, "denoising_normal") ||
        !check_pass(params.pass_denoising_roughness, 1, "denoising_roughness") ||
        !check_pass(params.pass_denoising_depth, 1, "denoising_depth") ||
@@ -1120,7 +1129,7 @@ index ffd8004e..a35d2d84 100644
        !check_pass(params.pass_motion_weight, 1, "motion_weight") ||
        !check_pass(params.pass_emission, 3, "emission"))
    {
-@@ -1072,12 +1785,13 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+@@ -1072,12 +1794,13 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
    AlbedoMetalFXMode mode = AlbedoMetalFXMode::Disabled;
    uint64_t session_tag = 0;
    bool auto_exposure = false;
@@ -1135,7 +1144,7 @@ index ffd8004e..a35d2d84 100644
    }
  };
  
-@@ -1094,6 +1808,18 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+@@ -1094,6 +1817,18 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
    id<MTLTexture> trans_tex = nil;
    id<MTLTexture> sample_scale_tex = nil;
    id<MTLTexture> out_tex = nil;
@@ -1154,7 +1163,7 @@ index ffd8004e..a35d2d84 100644
    bool has_run = false;
    uint32_t history_length = 0;
    bool has_prev_camera = false;
-@@ -1128,6 +1854,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+@@ -1128,6 +1863,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
        trans_tex = other.trans_tex;
        sample_scale_tex = other.sample_scale_tex;
        out_tex = other.out_tex;
@@ -1172,7 +1181,7 @@ index ffd8004e..a35d2d84 100644
        has_run = other.has_run;
        history_length = other.history_length;
        has_prev_camera = other.has_prev_camera;
-@@ -1148,6 +1885,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+@@ -1148,6 +1894,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
        other.trans_tex = nil;
        other.sample_scale_tex = nil;
        other.out_tex = nil;
@@ -1190,7 +1199,7 @@ index ffd8004e..a35d2d84 100644
        other.has_run = false;
        other.history_length = 0;
        other.has_prev_camera = false;
-@@ -1178,6 +1926,17 @@ void release()
+@@ -1178,6 +1935,17 @@ void release()
      ALBEDO_RELEASE(trans_tex);
      ALBEDO_RELEASE(sample_scale_tex);
      ALBEDO_RELEASE(out_tex);
@@ -1208,7 +1217,7 @@ index ffd8004e..a35d2d84 100644
      has_run = false;
      history_length = 0;
      has_prev_camera = false;
-@@ -1197,8 +1956,12 @@ void release()
+@@ -1197,8 +1965,12 @@ void release()
    id<MTLLibrary> library = nil;
    id<MTLComputePipelineState> pso_unpack_denoised = nil;
    id<MTLComputePipelineState> pso_unpack_spatial = nil;
@@ -1221,7 +1230,7 @@ index ffd8004e..a35d2d84 100644
    std::deque<CacheEntry> cache;
  
    ~Impl()
-@@ -1211,8 +1974,12 @@ void clear()
+@@ -1211,8 +1983,12 @@ void clear()
      @autoreleasepool {
        cache.clear();
        ALBEDO_RELEASE(dummy_r32f_tex);
@@ -1234,7 +1243,7 @@ index ffd8004e..a35d2d84 100644
        ALBEDO_RELEASE(pso_pack);
        ALBEDO_RELEASE(library);
        ALBEDO_RELEASE(device);
-@@ -1221,7 +1988,9 @@ void clear()
+@@ -1221,7 +1997,9 @@ void clear()
  
    bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
    {
@@ -1245,7 +1254,7 @@ index ffd8004e..a35d2d84 100644
        return true;
      }
  
-@@ -1261,6 +2030,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1261,6 +2039,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
  
      pso_unpack_denoised = build_pso(@"albedo_metalfx_unpack_denoised");
      pso_unpack_spatial = build_pso(@"albedo_metalfx_unpack_spatial");
@@ -1254,7 +1263,7 @@ index ffd8004e..a35d2d84 100644
      pso_pack = build_pso(@"albedo_metalfx_pack");
      dummy_r32f_tex = make_private_texture_2d(
          device,
-@@ -1268,7 +2039,22 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1268,7 +2048,22 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
          1u,
          1u,
          MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
@@ -1278,7 +1287,7 @@ index ffd8004e..a35d2d84 100644
        if (err.empty()) {
          err = "Failed to initialize Albedo MetalFX pipelines or dummy textures";
        }
-@@ -1333,6 +2119,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1333,6 +2128,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      desc.outputHeight = key.out_h;
      desc.autoExposureEnabled = key.auto_exposure ? YES : NO;
      desc.requiresSynchronousInitialization = YES;
@@ -1289,7 +1298,7 @@ index ffd8004e..a35d2d84 100644
  
      id<MTLFXTemporalDenoisedScaler> scaler = [desc newTemporalDenoisedScalerWithDevice:device];
      ALBEDO_RELEASE(desc);
-@@ -1360,58 +2150,69 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1360,58 +2159,69 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      CacheEntry entry;
      entry.key = key;
      entry.scaler_obj = scaler;
@@ -1407,7 +1416,7 @@ index ffd8004e..a35d2d84 100644
  
      if (!entry.color_tex || !entry.depth_tex || !entry.motion_tex || !entry.diffuse_tex ||
          !entry.specular_tex || !entry.normal_tex || !entry.roughness_tex || !entry.trans_tex ||
-@@ -1650,16 +2451,37 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1650,14 +2460,35 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
  {
    const char *env = std::getenv("ALBEDO_NATIVE_PRIMARY_EDGE_SPP");
    if (!env || env[0] == '\0') {
@@ -1420,9 +1429,10 @@ index ffd8004e..a35d2d84 100644
 -    return 2;
 +    return 4;
    }
-   return static_cast<int>(std::clamp<long>(parsed, 1, 4));
- }
- 
+-  return static_cast<int>(std::clamp<long>(parsed, 1, 4));
++  return static_cast<int>(std::clamp<long>(parsed, 1, 16));
++}
++
 +bool AlbedoMetalFXDenoiser::configured_native_primary_edge_direct()
 +{
 +  return parse_bool_env("ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT");
@@ -1442,12 +1452,10 @@ index ffd8004e..a35d2d84 100644
 +    return false;
 +  }
 +  return true;
-+}
-+
+ }
+ 
  void AlbedoMetalFXDenoiser::clear_cache()
- {
-   if (!impl_) {
-@@ -1730,6 +2552,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1730,6 +2561,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      CacheEntry *entry = nullptr;
  
      const bool auto_exposure = configured_auto_exposure();
@@ -1455,7 +1463,7 @@ index ffd8004e..a35d2d84 100644
      if (requested_mode == AlbedoMetalFXMode::Denoised || requested_mode == AlbedoMetalFXMode::Auto) {
  #    if defined(MAC_OS_VERSION_26_0)
        if (@available(macOS 26.0, *)) {
-@@ -1739,7 +2562,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1739,7 +2571,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
                             out_h,
                             AlbedoMetalFXMode::Denoised,
                             params.session_tag,
@@ -1465,7 +1473,7 @@ index ffd8004e..a35d2d84 100644
          std::string denoised_err;
          entry = impl_->get_or_create_denoised(key, local_result.cache_hit, denoised_err);
          if (entry) {
-@@ -1768,7 +2592,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1768,7 +2601,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
  #    if defined(MAC_OS_VERSION_13_0)
        if (@available(macOS 13.0, *)) {
          const CacheKey key{
@@ -1474,7 +1482,7 @@ index ffd8004e..a35d2d84 100644
          std::string spatial_err;
          entry = impl_->get_or_create_spatial(key, local_result.cache_hit, spatial_err);
          if (entry) {
-@@ -1821,7 +2645,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1821,7 +2654,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      const simd_double4x4 curr_vp_d =
          params.has_camera_matrices ? simd_mul(curr_v2c_d, curr_w2v_d) : mat4d_identity();
  
@@ -1485,7 +1493,7 @@ index ffd8004e..a35d2d84 100644
      if (!should_reset && use_denoised) {
        if (params.has_camera_matrices != entry->has_prev_camera) {
          should_reset = true;
-@@ -1840,32 +2666,41 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1840,32 +2675,41 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      }
  
      bool use_analytical_motion = false;
@@ -1549,7 +1557,7 @@ index ffd8004e..a35d2d84 100644
        }
      }
  
-@@ -1943,7 +2778,13 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1943,7 +2787,13 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
              (params.native_pass_depth < 0 ||
               params.native_pass_depth + 1 <= params.native_pass_stride) &&
              (params.native_pass_albedo < 0 ||
@@ -1564,7 +1572,7 @@ index ffd8004e..a35d2d84 100644
          if (offsets_ok && nat_bytes <= params.native_edge_buffer_length) {
            use_native_edge = true;
            native_buf = ALBEDO_BRIDGE_ID(id<MTLBuffer>, params.native_edge_mtl_buffer);
-@@ -1955,6 +2796,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1955,6 +2805,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      const bool subtract_low_emission =
          (params.pass_emission >= 0) &&
          (separate_emission || (params.skip_pack && params.subtract_emission_for_native_edge));
@@ -1574,7 +1582,7 @@ index ffd8004e..a35d2d84 100644
  
      UnpackParamsHost unpack_params{};
      unpack_params.in_width = in_w;
-@@ -1989,6 +2833,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -1989,6 +2842,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
      unpack_params.write_sample_scale = need_sample_scale_tex ? 1u : 0u;
      unpack_params.pass_emission = params.pass_emission;
      unpack_params.subtract_low_emission = subtract_low_emission ? 1u : 0u;
@@ -1585,7 +1593,7 @@ index ffd8004e..a35d2d84 100644
      unpack_params.proj_ray_params = proj_ray_params;
      unpack_params.cam_to_world_col0 = cam_to_world_col0;
      unpack_params.cam_to_world_col1 = cam_to_world_col1;
-@@ -2033,8 +2881,16 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2033,8 +2890,16 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
              params.native_sample_scale :
              1.0f;
      pack_params.native_depth_is_accumulated = params.native_depth_is_accumulated ? 1u : 0u;
@@ -1604,7 +1612,7 @@ index ffd8004e..a35d2d84 100644
  
      id<MTLCommandBuffer> cb = [queue commandBuffer];
      if (!cb) {
-@@ -2064,6 +2920,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2064,6 +2929,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
          [ce setTexture:entry->roughness_tex atIndex:6];
          [ce setTexture:entry->trans_tex atIndex:7];
          [ce setTexture:active_sample_scale_tex atIndex:8];
@@ -1612,7 +1620,7 @@ index ffd8004e..a35d2d84 100644
          dispatch_2d(ce, impl_->pso_unpack_denoised, in_w, in_h);
        } else {
          [ce setComputePipelineState:impl_->pso_unpack_spatial];
-@@ -2075,6 +2932,76 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2075,6 +2941,76 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
        [ce endEncoding];
      }
  
@@ -1689,7 +1697,7 @@ index ffd8004e..a35d2d84 100644
      /* Stage 2: Encode MetalFX denoiser/scaler into the exact same command buffer. */
      if (use_denoised) {
  #    if defined(MAC_OS_VERSION_26_0)
-@@ -2084,6 +3011,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2084,6 +3020,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
          scaler.colorTexture = entry->color_tex;
          scaler.depthTexture = entry->depth_tex;
          scaler.motionTexture = entry->motion_tex;
@@ -1699,7 +1707,7 @@ index ffd8004e..a35d2d84 100644
          scaler.diffuseAlbedoTexture = entry->diffuse_tex;
          scaler.specularAlbedoTexture = entry->specular_tex;
          scaler.normalTexture = entry->normal_tex;
-@@ -2142,6 +3072,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2142,6 +3081,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
        [pe setTexture:entry->trans_tex atIndex:1];
        [pe setTexture:active_sample_scale_tex atIndex:2];
        [pe setTexture:(use_denoised ? entry->depth_tex : impl_->dummy_r32f_tex) atIndex:3];
@@ -1710,7 +1718,7 @@ index ffd8004e..a35d2d84 100644
        dispatch_2d(pe, impl_->pso_pack, out_w, out_h);
        [pe endEncoding];
      }
-@@ -2158,8 +3092,21 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+@@ -2158,8 +3101,21 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
        return finish(false);
      }
  
@@ -1792,28 +1800,48 @@ index 9e33befd..7ae274c5 100644
                << ", jitter=(" << fx_params.jitter_x << "," << fx_params.jitter_y << ")"
                << ", auto_exp=" << AlbedoMetalFXDenoiser::configured_auto_exposure()
 diff --git a/intern/cycles/integrator/path_trace.cpp b/intern/cycles/integrator/path_trace.cpp
-index af50e4f4..75b9b966 100644
+index af50e4f4..36e77772 100644
 --- a/intern/cycles/integrator/path_trace.cpp
 +++ b/intern/cycles/integrator/path_trace.cpp
-@@ -92,11 +92,13 @@ static float2 albedo_native_edge_subpixel_jitter(const int sample_idx, const int
-     };
-     return kOffsets3[sample_idx % 3];
-   }
-+  /* 4x Rotated-Grid Supersampling (RGSS): exact zero-mean with 4 distinct X and 4 distinct Y
-+   * sample projections to eliminate stair-stepping on thin horizontal slabs & vertical mullions. */
-   static const float2 kOffsets4[4] = {
+@@ -69,37 +69,6 @@ static float2 albedo_metalfx_subframe_jitter(const int subframe_idx, const int t
+   return make_float2(albedo_radical_inverse(subframe_idx + 1, 2) - 0.5f,
+                      albedo_radical_inverse(subframe_idx + 1, 3) - 0.5f);
+ }
+-
+-/* Centered zero-mean subpixel offsets for anti-aliased native-resolution primary edge &
+- * direct-emission guide rendering (1..4 spp via ALBEDO_NATIVE_PRIMARY_EDGE_SPP, default 2). */
+-static float2 albedo_native_edge_subpixel_jitter(const int sample_idx, const int edge_spp)
+-{
+-  if (edge_spp <= 1) {
+-    return zero_float2();
+-  }
+-  if (edge_spp == 2) {
+-    static const float2 kOffsets2[2] = {
+-        make_float2(-0.25f, -0.25f),
+-        make_float2(+0.25f, +0.25f),
+-    };
+-    return kOffsets2[sample_idx & 1];
+-  }
+-  if (edge_spp == 3) {
+-    static const float2 kOffsets3[3] = {
+-        make_float2(-0.25f, -1.0f / 6.0f),
+-        make_float2(+0.25f, -1.0f / 6.0f),
+-        make_float2(0.0f, +1.0f / 3.0f),
+-    };
+-    return kOffsets3[sample_idx % 3];
+-  }
+-  static const float2 kOffsets4[4] = {
 -      make_float2(-0.25f, -0.25f),
 -      make_float2(+0.25f, +0.25f),
 -      make_float2(-0.25f, +0.25f),
 -      make_float2(+0.25f, -0.25f),
-+      make_float2(-0.375f, -0.125f),
-+      make_float2(+0.125f, -0.375f),
-+      make_float2(-0.125f, +0.375f),
-+      make_float2(+0.375f, +0.125f),
-   };
-   return kOffsets4[sample_idx & 3];
- }
-@@ -1007,7 +1009,8 @@ int PathTrace::render_native_primary_edge_guide(PathTraceWork *path_trace_work,
+-  };
+-  return kOffsets4[sample_idx & 3];
+-}
+ #endif
+ 
+ PathTrace::PathTrace(Device *device,
+@@ -1007,7 +976,8 @@ int PathTrace::render_native_primary_edge_guide(PathTraceWork *path_trace_work,
    cam.dx *= sx;
    cam.dy *= sy;
  
@@ -1823,11 +1851,38 @@ index af50e4f4..75b9b966 100644
  
    path_trace_work->swap_render_buffers(native_edge_buffers_);
    const auto restore_state = make_scoped_defer([&]() {
+@@ -1024,16 +994,17 @@ int PathTrace::render_native_primary_edge_guide(PathTraceWork *path_trace_work,
+       native_params, native_params, native_params, native_params);
+   path_trace_work->zero_render_buffers();
+ 
+-  for (int k = 0; k < edge_spp; ++k) {
+-    if (render_cancel_.is_requested || work_device->have_error()) {
+-      return 0;
+-    }
+-    device_scene_->data.integrator.pixel_jitter = albedo_native_edge_subpixel_jitter(k, edge_spp);
+-    device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
+-
+-    PathTraceWork::RenderStatistics stats;
+-    path_trace_work->render_samples(stats, k, 1, 0);
++  if (render_cancel_.is_requested || work_device->have_error()) {
++    return 0;
+   }
++
++  /* Use Cycles' full Sobol + Blackman-Harris pixel filter in one batched GPU launch instead of
++   * discrete 4-point jitter so thin architectural ribs and mullions anti-alias smoothly. */
++  device_scene_->data.integrator.pixel_jitter = make_float2(FLT_MAX);
++  device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++
++  PathTraceWork::RenderStatistics stats;
++  path_trace_work->render_samples(stats, 0, edge_spp, 0);
+   return (!render_cancel_.is_requested && !work_device->have_error()) ? edge_spp : 0;
+ }
+ #endif
 diff --git a/intern/cycles/kernel/film/denoising_passes.h b/intern/cycles/kernel/film/denoising_passes.h
-index 07837671..d1e9eea0 100644
+index 07837671..77c0307f 100644
 --- a/intern/cycles/kernel/film/denoising_passes.h
 +++ b/intern/cycles/kernel/film/denoising_passes.h
-@@ -281,9 +281,16 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+@@ -281,14 +281,33 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
    }
  
    if (is_first_bounce && kernel_data.film.pass_denoising_backward_motion != PASS_UNUSED) {
@@ -1847,6 +1902,24 @@ index 07837671..d1e9eea0 100644
    }
  
    /* Portion deferred to the next bounce. Specularity uses the feature weight, transparent
+    * always passes through. */
+-  const Spectrum deferred_albedo = specular_albedo * (1.0f - feature_weight) + transparent_albedo;
++  const Spectrum deferred_specular = specular_albedo * (1.0f - feature_weight);
++  const Spectrum deferred_albedo = deferred_specular + transparent_albedo;
++
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NATIVE_EDGE)
++  if (kernel_data.integrator.albedo_native_primary_only != 0 &&
++      kernel_data.film.pass_denoising_roughness != PASS_UNUSED &&
++      reduce_max(fabs(deferred_specular)) > 1e-4f)
++  {
++    /* Flag pixels whose primary glossy/mirror/glass bounce defers denoising albedo to bounce >= 1
++     * so native-edge packing preserves MetalFX's denoised reflections without dark cutouts. */
++    film_write_pass_float(buffer + kernel_data.film.pass_denoising_roughness, -100.0f);
++  }
++#endif
+ 
+   if (reduce_max(fabs(deferred_albedo)) > 1e-4f) {
+     INTEGRATOR_STATE_WRITE(state, path, denoising_feature_throughput) *= deferred_albedo;
 diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
 index c85ee0b1..f74c0da7 100644
 --- a/intern/cycles/kernel/integrator/shade_surface.h
@@ -1952,3 +2025,18 @@ index c85ee0b1..f74c0da7 100644
      continue_path_label = integrate_surface_bsdf_bssrdf_bounce(kg, state, &sd, &rng_state);
  #ifdef __VOLUME__
    }
+diff --git a/intern/cycles/scene/film.cpp b/intern/cycles/scene/film.cpp
+index 1e5cf229..2987a207 100644
+--- a/intern/cycles/scene/film.cpp
++++ b/intern/cycles/scene/film.cpp
+@@ -486,6 +486,10 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
+       device && (device->info.type == DEVICE_METAL) && AlbedoMetalFXDenoiser::is_enabled() &&
+       AlbedoMetalFXDenoiser::uses_guide_passes())
+   {
++    /* MTLFXTemporalDenoisedScaler expects primary-hit deferred G-buffers (diffuse/specular
++     * albedo, roughness, normal, and minimum camera-Z depth) rather than OIDN's bounce-1
++     * reflected albedo/normal, which injects stochastic noise into wet puddles and glass. */
++    kfilm->denoising_pass_options_flag &= ~DENOISING_PASS_FOLLOW_REFLECTIONS;
+     kfilm->denoising_pass_options_flag |= DENOISING_PASS_ALBEDO_MIN_DEPTH;
+   }
+ #endif
