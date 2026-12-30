@@ -183,14 +183,26 @@ def _unlink_paths(paths: list[str]) -> None:
 
 
 def _backward_vectors(
-    vector: np.ndarray | None, width: int, height: int
+    vector: np.ndarray | None,
+    width: int,
+    height: int,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, str | None]:
-    """Cycles XY is pre minus center in bottom-up pixel units. Flip Y once for Metal."""
+    """Cycles XY is pre minus center in bottom-up pixel units. Flip Y once for Metal.
+
+    Sanitizes sky pixels (valid_mask == False) and Blender's PASS_VECTOR_MAX (10000.0)
+    uninitialized sentinel so bogus huge vectors never leak into MetalFX.
+    """
     if vector is None or vector.ndim != 3 or vector.shape[:2] != (height, width) or vector.shape[2] < 2:
         return None, "missing_vector"
     xy = np.array(vector[..., :2], dtype=np.float32, order="C", copy=True)
     if not np.isfinite(xy).all() or np.max(np.abs(xy)) > 65504.0:
         return None, "invalid_vector"
+    sentinel_mask = (np.abs(xy[..., 0]) >= 9999.0) | (np.abs(xy[..., 1]) >= 9999.0)
+    if np.any(sentinel_mask):
+        xy[sentinel_mask] = 0.0
+    if valid_mask is not None and valid_mask.shape == (height, width):
+        xy[~valid_mask] = 0.0
     xy[..., 1] *= -1.0
     return xy, None
 
@@ -444,6 +456,8 @@ def render_sequence(
     orig_denoiser = getattr(scene.cycles, "denoiser", None)
     orig_denoise_gpu = getattr(scene.cycles, "denoising_use_gpu", None)
     orig_denoise_qual = getattr(scene.cycles, "denoising_quality", None)
+    orig_denoise_input_passes = getattr(scene.cycles, "denoising_input_passes", None)
+    orig_vl_denoise = getattr(vl.cycles, "use_denoising", None) if hasattr(vl, "cycles") else None
     orig_curve_shape = getattr(scene.cycles_curves, "shape", None) if hasattr(scene, "cycles_curves") else None
 
     orig_shift_x = float(cam.data.shift_x)
@@ -529,9 +543,25 @@ def render_sequence(
         # One-time setup outside the frame loop so Cycles MetalRT BVH stays hot.
         motion_shm_path = ""
         if native_motion:
-            # 0037 works on the in-process buffer. Let render_turbo own its
-            # per-frame output and report when a stock build falls back.
+            # 0037/0045 work on the in-process Cycles GPU denoiser buffer. Pre-configure
+            # resolution, OIDN/denoising passes, and compositor state ONCE outside the
+            # frame loop so render_turbo's finally-restore does not toggle use_denoising
+            # off between frames and tear down DenoiserGPU / MetalFX temporal history.
             scene.render.resolution_x, scene.render.resolution_y = out_w, out_h
+            _enable_cycles_oidn(scene, metalrt)
+            if hasattr(scene.cycles, "denoising_input_passes"):
+                try:
+                    scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+                except Exception:
+                    pass
+            if hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
+                try:
+                    vl.cycles.use_denoising = True
+                except Exception:
+                    pass
+            scene.compositing_node_group = None
+            scene.render.use_compositing = False
+            scene.render.use_file_extension = False
         elif selected_mode == "metalfx_denoised":
             assert metalfx_bin is not None
             scene.render.resolution_x = eff_in_w
@@ -626,17 +656,27 @@ def render_sequence(
 
             try:
                 if native_motion:
+                    # Patch 0045 wires per-pixel GPU G-buffer disocclusion + moving-boundary
+                    # reactiveMaskTexture directly inside Cycles MetalFX, so animated timelines
+                    # preserve temporal accumulation without hard-resetting every frame.
+                    # Explicit cut markers / camera switches / projection changes still hard-reset.
+                    # Set CYCLES_ALBEDO_METALFX_REACTIVE=0 to force Wave 9's conservative full-frame reset.
+                    inproc_reactive = os.getenv("CYCLES_ALBEDO_METALFX_REACTIVE", "1").strip().lower() not in (
+                        "0", "false", "off", "no", "none"
+                    )
                     if native_fallback:
                         reset_reason = "unpatched_backend"
-                    elif reset_reason is None and _needs_reveal_reset(scene):
+                    elif reset_reason is None and (not inproc_reactive) and _needs_reveal_reset(scene):
                         reset_reason = "animated_scene"
                     # The native denoising pass carries backward motion and
                     # depth delta. Avoid also allocating the raw XYZW pass.
                     vl.use_pass_vector = False
                     scene.cycles.seed = base_seed
+                    edge_spp_env = os.environ.get("ALBEDO_NATIVE_PRIMARY_EDGE_SPP", "4")
                     with _scoped_env({
-                        "ALBEDO_NATIVE_PRIMARY_EDGE_SPP": "2",
+                        "ALBEDO_NATIVE_PRIMARY_EDGE_SPP": edge_spp_env,
                         "CYCLES_ALBEDO_METALFX_MOTION": "1",
+                        "CYCLES_ALBEDO_METALFX_REACTIVE": "1" if inproc_reactive else "0",
                     }):
                         rendered = render_turbo(
                             scene, camera=cam.name, res=(out_w, out_h), samples=frame_spp,
@@ -663,7 +703,8 @@ def render_sequence(
                     frame_meta.update(
                         backend=rendered["backend_used"],
                         motion="fallback" if native_fallback else "cycles_backward_requested",
-                        native_edge_spp_requested=2,
+                        reactive_mask=bool(inproc_reactive and not native_fallback),
+                        native_edge_spp_requested=int(edge_spp_env) if edge_spp_env.isdigit() else 4,
                     )
                 elif selected_mode == "cycles_fallback":
                     file_fmt, depth, color_mode = _infer_image_format(frame_out_path)
@@ -773,8 +814,11 @@ def render_sequence(
 
                     frame_motion = motion_shm_path
                     if timeline:
-                        motion, problem = _backward_vectors(gbuf_pipe.motion, eff_in_w, eff_in_h)
+                        motion, problem = _backward_vectors(
+                            gbuf_pipe.motion, eff_in_w, eff_in_h, valid_mask=gbuf_pipe.valid_mask
+                        )
                         gbuf_pipe.motion = None
+                        gbuf_pipe.valid_mask = None
                         if problem:
                             reset_reason = problem
                             frame_meta["motion"] = "fallback"
@@ -967,7 +1011,8 @@ def render_sequence(
         if gbuf_pipe is not None:
             gbuf_pipe.cleanup()
 
-        scene.render.engine = orig_engine
+        if scene.render.engine != orig_engine:
+            scene.render.engine = orig_engine
         scene.camera = orig_cam
         scene.render.resolution_x = orig_rx
         scene.render.resolution_y = orig_ry
@@ -995,6 +1040,16 @@ def render_sequence(
         if orig_denoise_qual is not None and hasattr(scene.cycles, "denoising_quality"):
             try:
                 scene.cycles.denoising_quality = orig_denoise_qual
+            except Exception:
+                pass
+        if orig_denoise_input_passes is not None and hasattr(scene.cycles, "denoising_input_passes"):
+            try:
+                scene.cycles.denoising_input_passes = orig_denoise_input_passes
+            except Exception:
+                pass
+        if orig_vl_denoise is not None and hasattr(vl, "cycles") and hasattr(vl.cycles, "use_denoising"):
+            try:
+                vl.cycles.use_denoising = orig_vl_denoise
             except Exception:
                 pass
         if orig_curve_shape is not None and hasattr(scene, "cycles_curves"):

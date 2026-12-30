@@ -118,8 +118,10 @@ def configure_cycles_metalrt(scene: bpy.types.Scene, force_refresh: bool = False
     """Enable Cycles MetalRT GPU backend, persistent data, and scrambling distance."""
     global _METALRT_CONFIGURED, _METALRT_ACTIVE
 
-    scene.render.engine = "CYCLES"
-    scene.render.use_persistent_data = True
+    if scene.render.engine != "CYCLES":
+        scene.render.engine = "CYCLES"
+    if not scene.render.use_persistent_data:
+        scene.render.use_persistent_data = True
     if hasattr(scene.cycles, "auto_scrambling_distance"):
         scene.cycles.auto_scrambling_distance = True
     if hasattr(scene.cycles, "scrambling_distance"):

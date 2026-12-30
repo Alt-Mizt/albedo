@@ -207,40 +207,346 @@ kernel void compute_analytical_motion(
     motion_tex.write(half4(half(delta.x), half(delta.y), 0.0h, 0.0h), gid);
 }
 
-// Keep an independent history of *inputs*. Feeding back filtered output here
-// can turn a stale reflection into its own evidence for reuse. The depth channel
-// is float32 NDC so thin, distant silhouettes survive comparisons.
-kernel void reveal_mask(
+struct RevealDetectParams {
+    float4x4 inv_curr_view_to_clip;
+    float4x4 prev_view_from_curr_view;
+    float4x4 prev_clip_from_curr_view;
+    uint width;
+    uint height;
+    uint depth_reversed;
+    uint should_reset;
+    uint has_camera_matrices;
+    uint has_prev_camera;
+    float motion_scale_x;
+    float motion_scale_y;
+};
+
+struct RevealDilateParams {
+    uint width;
+    uint height;
+    uint should_reset;
+    uint _pad0;
+};
+
+static inline float3 reveal_perceptual_tm(float3 c) {
+    float3 pos = max(select(float3(0.0f), c, isfinite(c)), float3(0.0f));
+    float lum = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
+    return pos / (1.0f + lum);
+}
+
+static inline float reveal_decode_linear_z(
+    float d,
+    uint2 gid,
+    uint width,
+    uint height,
+    uint depth_reversed,
+    uint has_camera_matrices,
+    float4x4 inv_v2c,
+    thread bool& out_is_sky,
+    thread float3& out_view_pos) {
+    // Match _cycles_depth_to_ndc(): exact 1.0 (or <= 0.0 when depth_reversed) is reserved
+    // for sky while valid distant geometry is clamped strictly below 1.0 (nextafter(1.0f, 0.0f)).
+    out_is_sky = !isfinite(d) || (depth_reversed != 0u ? (d <= 0.0f) : (d >= 1.0f));
+    out_view_pos = float3(0.0f);
+    if (out_is_sky) {
+        return 0.0f;
+    }
+    if (has_camera_matrices != 0u) {
+        float ndc_x = ((float(gid.x) + 0.5f) / float(width)) * 2.0f - 1.0f;
+        float ndc_y = 1.0f - ((float(gid.y) + 0.5f) / float(height)) * 2.0f;
+        float4 vh = inv_v2c * float4(ndc_x, ndc_y, d, 1.0f);
+        if (isfinite(vh.w) && fabs(vh.w) > 1e-7f) {
+            float3 vp = vh.xyz / vh.w;
+            if (all(isfinite(vp)) && (-vp.z) > 1e-5f) {
+                out_view_pos = vp;
+                return -vp.z;
+            }
+        }
+    }
+    float inv_z = depth_reversed != 0u ? d : (1.0f - d);
+    return 1.0f / max(inv_z, 1e-7f);
+}
+
+// Stage 1: Independent input-history G-buffer disocclusion + moving-boundary reactive detector.
+// Checks linear view-space depth (camera-motion compensated), world normal, total albedo,
+// roughness class, 3x3 motion gradients (moving silhouettes), and 3x3 depth/normal-guided
+// perceptual radiance changes (moving reflections / shadows / animated lights).
+kernel void reveal_mask_detect(
     texture2d<float, access::read> depth [[texture(0)]],
     texture2d<half, access::read> color [[texture(1)]],
     texture2d<half, access::read> motion [[texture(2)]],
-    texture2d<float, access::read> previous [[texture(3)]],
-    texture2d<float, access::write> current [[texture(4)]],
-    texture2d<float, access::write> mask [[texture(5)]],
-    constant float4& params [[buffer(0)]],
+    texture2d<half, access::read> diffuse_alb [[texture(3)]],
+    texture2d<half, access::read> specular_alb [[texture(4)]],
+    texture2d<half, access::read> normal_tex [[texture(5)]],
+    texture2d<half, access::read> roughness_tex [[texture(6)]],
+    texture2d<float, access::read> prev_depth_nrm [[texture(7)]],
+    texture2d<half, access::read> prev_alb_rough [[texture(8)]],
+    texture2d<half, access::read> prev_tm_col [[texture(9)]],
+    texture2d<float, access::write> curr_depth_nrm [[texture(10)]],
+    texture2d<half, access::write> curr_alb_rough [[texture(11)]],
+    texture2d<half, access::write> curr_tm_col [[texture(12)]],
+    texture2d<float, access::write> raw_mask [[texture(13)]],
+    constant RevealDetectParams& params [[buffer(0)]],
+    device atomic_uint* disocc_counter [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]) {
-    uint2 size = uint2(depth.get_width(), depth.get_height());
-    if (any(gid >= size)) return;
-    float d = depth.read(gid).r;
-    float z = params.z > 0.0f ? d : 1.0f - d;
-    float3 rgb = float3(color.read(gid).rgb);
-    current.write(float4(rgb, z), gid);
-    float2 p = float2(gid) + float2(motion.read(gid).xy) * params.xy;
-    bool valid = params.w == 0.0f && isfinite(z) && z > 0.0f && all(isfinite(rgb)) &&
-                 all(isfinite(p)) && all(p >= 0.0f) && all(p < float2(size - 1u));
-    // Reject the entire footprint at a silhouette. A moving reflector or
-    // emissive reveal may change radiance without any change in depth.
-    if (valid) {
-        uint2 base = uint2(p);
-        for (uint i = 0; i < 4; ++i) {
-            float4 old = previous.read(base + uint2(i & 1u, i >> 1u));
-            float3 gate = 0.035f + 0.45f * max(abs(old.rgb), abs(rgb));
-            valid = valid && all(isfinite(old)) && old.a > 0.0f &&
-                    abs(old.a - z) <= 0.02f * max(old.a, z) &&
-                    all(abs(rgb - old.rgb) <= gate);
+    const bool in_bounds = (gid.x < params.width && gid.y < params.height);
+    uint hard_disocc_flag = 0u;
+
+    if (in_bounds) {
+        bool is_sky = false;
+        float3 curr_view_pos = float3(0.0f);
+        float curr_z = reveal_decode_linear_z(
+            depth.read(gid).r,
+            gid,
+            params.width,
+            params.height,
+            params.depth_reversed,
+            params.has_camera_matrices,
+            params.inv_curr_view_to_clip,
+            is_sky,
+            curr_view_pos);
+
+        float3 curr_nrm = select(float3(0.0f), float3(normal_tex.read(gid).rgb),
+                                 isfinite(float3(normal_tex.read(gid).rgb)));
+        float nrm_len_sq = dot(curr_nrm, curr_nrm);
+        bool has_curr_nrm = (!is_sky && nrm_len_sq > 1e-6f);
+        curr_nrm = has_curr_nrm ? (curr_nrm * rsqrt(nrm_len_sq)) : float3(0.0f);
+
+        float3 curr_diff = max(select(float3(0.0f), float3(diffuse_alb.read(gid).rgb),
+                                      isfinite(float3(diffuse_alb.read(gid).rgb))),
+                               float3(0.0f));
+        float3 curr_spec = max(select(float3(0.0f), float3(specular_alb.read(gid).rgb),
+                                      isfinite(float3(specular_alb.read(gid).rgb))),
+                               float3(0.0f));
+        float3 curr_alb = clamp(curr_diff + curr_spec, float3(0.0f), float3(2.0f));
+        float curr_rough_raw = float(roughness_tex.read(gid).r);
+        float curr_rough = isfinite(curr_rough_raw) ? clamp(curr_rough_raw, 0.0f, 1.0f) : 0.5f;
+
+        float3 curr_tm_px = reveal_perceptual_tm(float3(color.read(gid).rgb));
+        float3 tm_sum = curr_tm_px;
+        float tm_w_sum = 1.0f;
+        float tm_max_luma = dot(curr_tm_px, float3(0.2126f, 0.7152f, 0.0722f));
+
+        float2 mv_scale = float2(params.motion_scale_x, params.motion_scale_y);
+        float2 mv_raw = float2(motion.read(gid).xy);
+        bool mv_finite = all(isfinite(mv_raw));
+        float2 mv = mv_finite ? (mv_raw * mv_scale) : float2(0.0f);
+        float max_mv_diff = 0.0f;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+                int ny = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+                uint2 nb = uint2(uint(nx), uint(ny));
+
+                float2 nb_mv_raw = float2(motion.read(nb).xy);
+                if (all(isfinite(nb_mv_raw))) {
+                    max_mv_diff = max(max_mv_diff, length(nb_mv_raw * mv_scale - mv));
+                }
+
+                bool nb_sky = false;
+                float3 nb_vp = float3(0.0f);
+                float nb_z = reveal_decode_linear_z(
+                    depth.read(nb).r,
+                    nb,
+                    params.width,
+                    params.height,
+                    params.depth_reversed,
+                    params.has_camera_matrices,
+                    params.inv_curr_view_to_clip,
+                    nb_sky,
+                    nb_vp);
+                if (nb_sky != is_sky) continue;
+                if (!is_sky) {
+                    if (fabs(nb_z - curr_z) > 0.08f * max(nb_z, curr_z)) continue;
+                    if (has_curr_nrm) {
+                        float3 nb_n = select(float3(0.0f), float3(normal_tex.read(nb).rgb),
+                                             isfinite(float3(normal_tex.read(nb).rgb)));
+                        float nl2 = dot(nb_n, nb_n);
+                        if (nl2 > 1e-6f && dot(curr_nrm, nb_n * rsqrt(nl2)) < 0.70f) continue;
+                    }
+                }
+                float3 nb_tm = reveal_perceptual_tm(float3(color.read(nb).rgb));
+                tm_sum += nb_tm;
+                tm_w_sum += 1.0f;
+                tm_max_luma = max(tm_max_luma, dot(nb_tm, float3(0.2126f, 0.7152f, 0.0722f)));
+            }
+        }
+        float3 curr_tm_mean = tm_sum / tm_w_sum;
+
+        curr_depth_nrm.write(float4(curr_nrm.x, curr_nrm.y, curr_nrm.z, curr_z), gid);
+        curr_alb_rough.write(
+            half4(half(curr_alb.x), half(curr_alb.y), half(curr_alb.z), half(curr_rough)), gid);
+        curr_tm_col.write(
+            half4(half(curr_tm_mean.x), half(curr_tm_mean.y), half(curr_tm_mean.z), half(tm_max_luma)),
+            gid);
+
+        if (params.should_reset != 0u) {
+            raw_mask.write(float4(1.0f, 0.0f, 0.0f, 0.0f), gid);
+        } else {
+            bool hard_disocc = !mv_finite;
+            bool is_motion_boundary = (max_mv_diff > 1.25f);
+            float soft_reactive = 0.0f;
+
+            float2 p = float2(gid) + mv;
+            if (!all(isfinite(p)) || p.x < -0.5f || p.y < -0.5f ||
+                p.x > float(params.width) - 0.5f || p.y > float(params.height) - 0.5f) {
+                hard_disocc = true;
+            }
+
+            if (!hard_disocc) {
+                float expected_prev_z = curr_z;
+                float depth_tol = 0.06f;
+                if (!is_sky && params.has_camera_matrices != 0u && params.has_prev_camera != 0u) {
+                    float4 prev_view = params.prev_view_from_curr_view * float4(curr_view_pos, 1.0f);
+                    if (isfinite(prev_view.z) && (-prev_view.z) > 1e-5f) {
+                        expected_prev_z = -prev_view.z;
+                    }
+                    float4 prev_clip = params.prev_clip_from_curr_view * float4(curr_view_pos, 1.0f);
+                    if (isfinite(prev_clip.w) && prev_clip.w > 1e-6f) {
+                        float2 prev_ndc = prev_clip.xy / prev_clip.w;
+                        float2 curr_px = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
+                        float2 cam_mv = float2(
+                            (prev_ndc.x * 0.5f + 0.5f) * float(params.width) - curr_px.x,
+                            (0.5f - prev_ndc.y * 0.5f) * float(params.height) - curr_px.y);
+                        float dyn_mag = length(mv - cam_mv);
+                        depth_tol = (dyn_mag > 0.75f)
+                                        ? clamp(0.08f + 0.006f * dyn_mag, 0.08f, 0.20f)
+                                        : 0.045f;
+                    }
+                }
+
+                float2 p_clamped = clamp(
+                    p, float2(0.0f), float2(float(params.width - 1u), float(params.height - 1u)));
+                float2 pf = floor(p_clamped);
+                float2 frac = p_clamped - pf;
+                int2 base = int2(pf);
+                float bw[4] = {
+                    (1.0f - frac.x) * (1.0f - frac.y),
+                    frac.x * (1.0f - frac.y),
+                    (1.0f - frac.x) * frac.y,
+                    frac.x * frac.y,
+                };
+
+                float3 prev_tm_acc = float3(0.0f);
+                float prev_tm_max_luma = 0.0f;
+                float prev_tm_w = 0.0f;
+
+                for (uint i = 0u; i < 4u; ++i) {
+                    if (bw[i] <= 0.05f) continue;
+                    int2 tq = clamp(
+                        base + int2(int(i & 1u), int(i >> 1u)),
+                        int2(0),
+                        int2(int(params.width) - 1, int(params.height) - 1));
+                    float4 old_dn = prev_depth_nrm.read(uint2(tq));
+                    float4 old_ar = float4(prev_alb_rough.read(uint2(tq)));
+                    float4 old_tm = float4(prev_tm_col.read(uint2(tq)));
+                    if (!all(isfinite(old_dn)) || !all(isfinite(old_ar)) || !all(isfinite(old_tm))) {
+                        hard_disocc = true;
+                        break;
+                    }
+                    float old_z = old_dn.w;
+                    bool old_is_sky = (old_z <= 0.0f);
+                    if (old_is_sky != is_sky) {
+                        hard_disocc = true;
+                        break;
+                    }
+                    if (!is_sky) {
+                        float rel_dz = fabs(old_z - expected_prev_z) / max(old_z, expected_prev_z);
+                        if (rel_dz > depth_tol) {
+                            hard_disocc = true;
+                            break;
+                        }
+                        float3 old_n = old_dn.xyz;
+                        float old_n_len_sq = dot(old_n, old_n);
+                        if (has_curr_nrm && old_n_len_sq > 1e-4f) {
+                            if (dot(curr_nrm, old_n * rsqrt(old_n_len_sq)) < 0.80f) {
+                                hard_disocc = true;
+                                break;
+                            }
+                        }
+                        float3 old_alb = old_ar.rgb;
+                        float dalb = length(curr_alb - old_alb);
+                        float alb_tol = 0.14f + 0.20f * max(length(curr_alb), length(old_alb));
+                        if (dalb > alb_tol) {
+                            hard_disocc = true;
+                            break;
+                        }
+                        if (fabs(curr_rough - old_ar.a) > 0.35f) {
+                            hard_disocc = true;
+                            break;
+                        }
+                    }
+                    prev_tm_acc += old_tm.rgb * bw[i];
+                    prev_tm_max_luma = max(prev_tm_max_luma, old_tm.a);
+                    prev_tm_w += bw[i];
+                }
+
+                if (!hard_disocc && prev_tm_w > 1e-4f) {
+                    float3 prev_tm_mean = prev_tm_acc / prev_tm_w;
+                    float3 tm_diff = fabs(curr_tm_mean - prev_tm_mean);
+                    float max_tm_diff = max(tm_diff.x, max(tm_diff.y, tm_diff.z));
+                    bool is_glossy =
+                        (curr_rough < 0.25f) ||
+                        (max(curr_spec.x, max(curr_spec.y, curr_spec.z)) > 0.15f);
+                    soft_reactive = is_glossy ? smoothstep(0.06f, 0.16f, max_tm_diff)
+                                              : smoothstep(0.11f, 0.26f, max_tm_diff);
+                    float curr_px_luma = dot(curr_tm_px, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (curr_px_luma > 0.55f && fabs(curr_px_luma - prev_tm_max_luma) > 0.25f) {
+                        soft_reactive = 1.0f;
+                    }
+                }
+            }
+
+            hard_disocc_flag = hard_disocc ? 1u : 0u;
+            bool structural = hard_disocc || is_motion_boundary;
+            float total_r = structural ? 1.0f : soft_reactive;
+            raw_mask.write(float4(total_r, structural ? 1.0f : 0.0f, 0.0f, 0.0f), gid);
         }
     }
-    mask.write(float4(valid ? 0.0f : 1.0f), gid);
+
+    uint sg_disocc = simd_sum(hard_disocc_flag);
+    if (simd_is_first() && sg_disocc > 0u) {
+        atomic_fetch_add_explicit(disocc_counter, sg_disocc, memory_order_relaxed);
+    }
+}
+
+// Stage 2: 5x5 rounded-disk dilation of structural disocclusions & moving silhouettes
+// (plus 3x3 dilation of soft reflection/shadow reactivity) and >60% scene-cut promotion.
+kernel void reveal_mask_dilate(
+    texture2d<float, access::read> raw_mask [[texture(0)]],
+    texture2d<float, access::write> reactive_mask [[texture(1)]],
+    device const uint* disocc_counter [[buffer(0)]],
+    constant RevealDilateParams& params [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= params.width || gid.y >= params.height) return;
+    uint total_px = params.width * params.height;
+    if (params.should_reset != 0u ||
+        (total_px > 0u && float(disocc_counter[0]) > 0.60f * float(total_px))) {
+        reactive_mask.write(float4(1.0f, 0.0f, 0.0f, 0.0f), gid);
+        return;
+    }
+
+    float out_r = raw_mask.read(gid).x;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 > 5) continue;
+            int nx = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+            int ny = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+            float2 raw = raw_mask.read(uint2(uint(nx), uint(ny))).xy;
+            if (raw.y > 0.5f) {
+                out_r = 1.0f;
+                break;
+            }
+            if (d2 <= 2) {
+                out_r = max(out_r, raw.x * ((d2 == 0) ? 1.0f : 0.85f));
+            }
+        }
+        if (out_r >= 1.0f) break;
+    }
+    reactive_mask.write(float4(clamp(out_r, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f), gid);
 }
 
 kernel void clear_motion_zero(
@@ -1480,6 +1786,70 @@ struct MotionParamsHost {
     uint32_t _pad;
 };
 
+struct RevealDetectParamsHost {
+    simd_float4x4 inv_curr_view_to_clip;
+    simd_float4x4 prev_view_from_curr_view;
+    simd_float4x4 prev_clip_from_curr_view;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth_reversed;
+    uint32_t should_reset;
+    uint32_t has_camera_matrices;
+    uint32_t has_prev_camera;
+    float motion_scale_x;
+    float motion_scale_y;
+};
+static_assert(sizeof(RevealDetectParamsHost) == 224,
+              "RevealDetectParamsHost must match MSL layout (224 bytes)");
+
+struct RevealDilateParamsHost {
+    uint32_t width;
+    uint32_t height;
+    uint32_t should_reset;
+    uint32_t _pad0;
+};
+static_assert(sizeof(RevealDilateParamsHost) == 16,
+              "RevealDilateParamsHost must match MSL layout (16 bytes)");
+
+static simd_double4x4 mat4d_identity_fx() {
+    return simd_matrix(
+        simd_make_double4(1.0, 0.0, 0.0, 0.0),
+        simd_make_double4(0.0, 1.0, 0.0, 0.0),
+        simd_make_double4(0.0, 0.0, 1.0, 0.0),
+        simd_make_double4(0.0, 0.0, 0.0, 1.0));
+}
+
+static simd_double4x4 mat4d_from_float4x4(const simd_float4x4& m) {
+    return simd_matrix(
+        simd_make_double4(m.columns[0][0], m.columns[0][1], m.columns[0][2], m.columns[0][3]),
+        simd_make_double4(m.columns[1][0], m.columns[1][1], m.columns[1][2], m.columns[1][3]),
+        simd_make_double4(m.columns[2][0], m.columns[2][1], m.columns[2][2], m.columns[2][3]),
+        simd_make_double4(m.columns[3][0], m.columns[3][1], m.columns[3][2], m.columns[3][3]));
+}
+
+static simd_float4x4 mat4f_from_double4x4(const simd_double4x4& m) {
+    return simd_matrix(
+        simd_make_float4(static_cast<float>(m.columns[0][0]), static_cast<float>(m.columns[0][1]),
+                         static_cast<float>(m.columns[0][2]), static_cast<float>(m.columns[0][3])),
+        simd_make_float4(static_cast<float>(m.columns[1][0]), static_cast<float>(m.columns[1][1]),
+                         static_cast<float>(m.columns[1][2]), static_cast<float>(m.columns[1][3])),
+        simd_make_float4(static_cast<float>(m.columns[2][0]), static_cast<float>(m.columns[2][1]),
+                         static_cast<float>(m.columns[2][2]), static_cast<float>(m.columns[2][3])),
+        simd_make_float4(static_cast<float>(m.columns[3][0]), static_cast<float>(m.columns[3][1]),
+                         static_cast<float>(m.columns[3][2]), static_cast<float>(m.columns[3][3])));
+}
+
+static bool mat4d_all_finite(const simd_double4x4& m) {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            if (!std::isfinite(m.columns[c][r])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 struct GramMaxParamsHost {
     uint32_t num_pixels;
     uint32_t num_lights;
@@ -1552,9 +1922,19 @@ struct DenoisedCacheEntry {
     id<MTLTexture> depth_tex = nil;
     id<MTLTexture> motion_tex = nil;
     id<MTLTexture> reactive_tex = nil;
-    id<MTLTexture> previous_tex = nil;
-    id<MTLTexture> current_tex = nil;
+    id<MTLTexture> raw_reactive_tex = nil;
+    id<MTLTexture> prev_depth_nrm_tex = nil;
+    id<MTLTexture> curr_depth_nrm_tex = nil;
+    id<MTLTexture> prev_alb_rough_tex = nil;
+    id<MTLTexture> curr_alb_rough_tex = nil;
+    id<MTLTexture> prev_tm_col_tex = nil;
+    id<MTLTexture> curr_tm_col_tex = nil;
+    id<MTLBuffer> disocc_counter_buf = nil;
     bool valid_history = false;
+    bool has_prev_camera = false;
+    simd_double4x4 prev_world_to_view = mat4d_identity_fx();
+    simd_double4x4 prev_view_to_clip = mat4d_identity_fx();
+    simd_double4x4 prev_view_proj = mat4d_identity_fx();
     id<MTLTexture> diffuse_tex = nil;
     id<MTLTexture> specular_tex = nil;
     id<MTLTexture> normal_tex = nil;
@@ -1574,7 +1954,8 @@ struct MetalFXContext {
     id<MTLComputePipelineState> pso_ocio_lut_tonemap = nil;
     id<MTLComputePipelineState> pso_analytical_motion = nil;
     id<MTLComputePipelineState> pso_clear_motion = nil;
-    id<MTLComputePipelineState> pso_reveal_mask = nil;
+    id<MTLComputePipelineState> pso_reveal_detect = nil;
+    id<MTLComputePipelineState> pso_reveal_dilate = nil;
     id<MTLComputePipelineState> pso_gram_max = nil;
     id<MTLComputePipelineState> pso_gram_weights = nil;
     id<MTLComputePipelineState> pso_gram_reduce = nil;
@@ -1936,16 +2317,24 @@ struct MetalFXContext {
         desc.motionTextureFormat = MTLPixelFormatRG16Float;
         if (key.reactive) {
             // Defer motion-only pipeline compilation until explicitly requested.
-            if (!pso_reveal_mask) {
-                id<MTLFunction> fn = [shader_lib newFunctionWithName:@"reveal_mask"];
+            auto ensure_reveal_pso = [&](NSString* fn_name,
+                                         __strong id<MTLComputePipelineState>& pso_slot) -> bool {
+                if (pso_slot) return true;
+                id<MTLFunction> fn = [shader_lib newFunctionWithName:fn_name];
                 NSError* p_err = nil;
                 if (fn) {
-                    pso_reveal_mask = [dev newComputePipelineStateWithFunction:fn error:&p_err];
+                    pso_slot = [dev newComputePipelineStateWithFunction:fn error:&p_err];
                 }
-                if (!pso_reveal_mask) {
-                    err = p_err ? [[p_err localizedDescription] UTF8String] : "Missing reveal_mask";
-                    return nullptr;
+                if (!pso_slot) {
+                    err = p_err ? [[p_err localizedDescription] UTF8String]
+                                : (std::string("Missing ") + [fn_name UTF8String]);
+                    return false;
                 }
+                return true;
+            };
+            if (!ensure_reveal_pso(@"reveal_mask_detect", pso_reveal_detect) ||
+                !ensure_reveal_pso(@"reveal_mask_dilate", pso_reveal_dilate)) {
+                return nullptr;
             }
             desc.reactiveMaskTextureEnabled = YES;
             desc.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
@@ -2013,11 +2402,27 @@ struct MetalFXContext {
                 dev, MTLPixelFormatR8Unorm, key.in_w, key.in_h, MTLStorageModePrivate,
                 scaler.reactiveTextureUsage | MTLTextureUsageShaderWrite);
             const auto usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-            entry.previous_tex = make_texture_2d(
+            entry.raw_reactive_tex = make_texture_2d(
+                dev, MTLPixelFormatRG8Unorm, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.prev_depth_nrm_tex = make_texture_2d(
                 dev, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
-            entry.current_tex = make_texture_2d(
+            entry.curr_depth_nrm_tex = make_texture_2d(
                 dev, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
-            if (!entry.reactive_tex || !entry.previous_tex || !entry.current_tex) {
+            entry.prev_alb_rough_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.curr_alb_rough_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.prev_tm_col_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.curr_tm_col_tex = make_texture_2d(
+                dev, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, MTLStorageModePrivate, usage);
+            entry.disocc_counter_buf =
+                [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            if (!entry.reactive_tex || !entry.raw_reactive_tex ||
+                !entry.prev_depth_nrm_tex || !entry.curr_depth_nrm_tex ||
+                !entry.prev_alb_rough_tex || !entry.curr_alb_rough_tex ||
+                !entry.prev_tm_col_tex || !entry.curr_tm_col_tex ||
+                !entry.disocc_counter_buf) {
                 err = "Failed to allocate temporal reveal textures";
                 return nullptr;
             }
@@ -2596,6 +3001,7 @@ struct DenoisedFrameSpec {
     float motion_scale_y = 1.0f;
     bool has_reset_override = false;
     bool reset_override = false;
+    bool has_camera_matrices = false;
     simd_float4x4 world_to_view = matrix_identity_float4x4;
     simd_float4x4 view_to_clip = matrix_identity_float4x4;
     bool has_prev_view_proj = false;
@@ -2733,6 +3139,7 @@ static int run_denoised(
                 print_error_json("frames[" + std::to_string(i) + "]: " + err);
                 return 1;
             }
+            spec.has_camera_matrices = dummy_w2v && dummy_v2c;
             if (spec.motion_mode != "shm" && spec.motion_mode != "analytical") {
                 print_error_json("frames[" + std::to_string(i) + "]: invalid motion_mode '" +
                                  spec.motion_mode + "' (expected 'shm' or 'analytical')");
@@ -2800,6 +3207,7 @@ static int run_denoised(
 
         double total_gpu_ms = 0.0;
         bool history_preserved = false;
+        float last_disocclusion_ratio = 0.0f;
 
         for (size_t i = 0; i < frames.size(); ++i) {
             @autoreleasepool {
@@ -2917,27 +3325,109 @@ static int run_denoised(
                     [ce endEncoding];
                 }
 
+                const simd_double4x4 curr_w2v_d = f.has_camera_matrices
+                                                      ? mat4d_from_float4x4(f.world_to_view)
+                                                      : mat4d_identity_fx();
+                const simd_double4x4 curr_v2c_d = f.has_camera_matrices
+                                                      ? mat4d_from_float4x4(f.view_to_clip)
+                                                      : mat4d_identity_fx();
+                const simd_double4x4 curr_vp_d = f.has_camera_matrices
+                                                     ? simd_mul(curr_v2c_d, curr_w2v_d)
+                                                     : mat4d_identity_fx();
+
                 if (reactive) {
                     scaler.reactiveMaskTexture = entry->reactive_tex;
-                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-                    if (!ce) {
-                        print_error_json("Failed to create reveal mask encoder");
-                        return 1;
+                    std::memset([entry->disocc_counter_buf contents], 0, 16);
+
+                    simd_float4x4 inv_curr_v2c_f = matrix_identity_float4x4;
+                    simd_float4x4 prev_v_from_curr_v_f = matrix_identity_float4x4;
+                    simd_float4x4 prev_c_from_curr_v_f = matrix_identity_float4x4;
+                    bool has_inv_v2c = false;
+                    bool has_prev_reproj = false;
+                    if (f.has_camera_matrices) {
+                        const simd_double4x4 inv_v2c_d = simd_inverse(curr_v2c_d);
+                        if (mat4d_all_finite(inv_v2c_d)) {
+                            inv_curr_v2c_f = mat4f_from_double4x4(inv_v2c_d);
+                            has_inv_v2c = true;
+                        }
+                        if (!should_reset && entry->has_prev_camera) {
+                            const simd_double4x4 curr_v2w_d = simd_inverse(curr_w2v_d);
+                            const simd_double4x4 pv_cv_d = simd_mul(entry->prev_world_to_view, curr_v2w_d);
+                            const simd_double4x4 pc_cv_d = simd_mul(entry->prev_view_proj, curr_v2w_d);
+                            if (mat4d_all_finite(curr_v2w_d) && mat4d_all_finite(pv_cv_d) &&
+                                mat4d_all_finite(pc_cv_d)) {
+                                prev_v_from_curr_v_f = mat4f_from_double4x4(pv_cv_d);
+                                prev_c_from_curr_v_f = mat4f_from_double4x4(pc_cv_d);
+                                has_prev_reproj = true;
+                            }
+                        }
                     }
-                    [ce setComputePipelineState:ctx.pso_reveal_mask];
-                    [ce setTexture:entry->depth_tex atIndex:0];
-                    [ce setTexture:entry->color_tex atIndex:1];
-                    [ce setTexture:entry->motion_tex atIndex:2];
-                    [ce setTexture:entry->previous_tex atIndex:3];
-                    [ce setTexture:entry->current_tex atIndex:4];
-                    [ce setTexture:entry->reactive_tex atIndex:5];
-                    const simd_float4 params = {f.motion_scale_x, f.motion_scale_y,
-                                                depth_reversed ? 1.0f : 0.0f,
-                                                should_reset ? 1.0f : 0.0f};
-                    [ce setBytes:&params length:sizeof(params) atIndex:0];
-                    [ce dispatchThreads:MTLSizeMake(in_width, in_height, 1)
-                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                    [ce endEncoding];
+
+                    const MTLSize tg = MTLSizeMake(16, 16, 1);
+                    const MTLSize tg_grid = MTLSizeMake((in_width + 15u) / 16u,
+                                                        (in_height + 15u) / 16u,
+                                                        1u);
+
+                    RevealDetectParamsHost dparams{
+                        inv_curr_v2c_f,
+                        prev_v_from_curr_v_f,
+                        prev_c_from_curr_v_f,
+                        in_width,
+                        in_height,
+                        depth_reversed ? 1u : 0u,
+                        should_reset ? 1u : 0u,
+                        has_inv_v2c ? 1u : 0u,
+                        has_prev_reproj ? 1u : 0u,
+                        f.motion_scale_x,
+                        f.motion_scale_y,
+                    };
+                    {
+                        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                        if (!ce) {
+                            print_error_json("Failed to create reveal detect encoder");
+                            return 1;
+                        }
+                        [ce setComputePipelineState:ctx.pso_reveal_detect];
+                        [ce setTexture:entry->depth_tex atIndex:0];
+                        [ce setTexture:entry->color_tex atIndex:1];
+                        [ce setTexture:entry->motion_tex atIndex:2];
+                        [ce setTexture:entry->diffuse_tex atIndex:3];
+                        [ce setTexture:entry->specular_tex atIndex:4];
+                        [ce setTexture:entry->normal_tex atIndex:5];
+                        [ce setTexture:entry->roughness_tex atIndex:6];
+                        [ce setTexture:entry->prev_depth_nrm_tex atIndex:7];
+                        [ce setTexture:entry->prev_alb_rough_tex atIndex:8];
+                        [ce setTexture:entry->prev_tm_col_tex atIndex:9];
+                        [ce setTexture:entry->curr_depth_nrm_tex atIndex:10];
+                        [ce setTexture:entry->curr_alb_rough_tex atIndex:11];
+                        [ce setTexture:entry->curr_tm_col_tex atIndex:12];
+                        [ce setTexture:entry->raw_reactive_tex atIndex:13];
+                        [ce setBytes:&dparams length:sizeof(dparams) atIndex:0];
+                        [ce setBuffer:entry->disocc_counter_buf offset:0 atIndex:1];
+                        [ce dispatchThreadgroups:tg_grid threadsPerThreadgroup:tg];
+                        [ce endEncoding];
+                    }
+
+                    RevealDilateParamsHost dil_params{
+                        in_width,
+                        in_height,
+                        should_reset ? 1u : 0u,
+                        0u,
+                    };
+                    {
+                        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                        if (!ce) {
+                            print_error_json("Failed to create reveal dilate encoder");
+                            return 1;
+                        }
+                        [ce setComputePipelineState:ctx.pso_reveal_dilate];
+                        [ce setTexture:entry->raw_reactive_tex atIndex:0];
+                        [ce setTexture:entry->reactive_tex atIndex:1];
+                        [ce setBuffer:entry->disocc_counter_buf offset:0 atIndex:0];
+                        [ce setBytes:&dil_params length:sizeof(dil_params) atIndex:1];
+                        [ce dispatchThreadgroups:tg_grid threadsPerThreadgroup:tg];
+                        [ce endEncoding];
+                    }
                     entry->valid_history = false;
                 }
                 [scaler encodeToCommandBuffer:cb];
@@ -2984,9 +3474,24 @@ static int run_denoised(
                 if (reactive) {
                     // Advance within this batch, keeping the cache invalid for
                     // subsequent requests until every requested output succeeds.
-                    id<MTLTexture> old = entry->previous_tex;
-                    entry->previous_tex = entry->current_tex;
-                    entry->current_tex = old;
+                    std::swap(entry->prev_depth_nrm_tex, entry->curr_depth_nrm_tex);
+                    std::swap(entry->prev_alb_rough_tex, entry->curr_alb_rough_tex);
+                    std::swap(entry->prev_tm_col_tex, entry->curr_tm_col_tex);
+                    if (f.has_camera_matrices) {
+                        entry->has_prev_camera = true;
+                        entry->prev_world_to_view = curr_w2v_d;
+                        entry->prev_view_to_clip = curr_v2c_d;
+                        entry->prev_view_proj = curr_vp_d;
+                    } else {
+                        entry->has_prev_camera = false;
+                    }
+                    const uint32_t disocc_px =
+                        *static_cast<const uint32_t*>([entry->disocc_counter_buf contents]);
+                    const uint64_t total_px = static_cast<uint64_t>(in_width) * in_height;
+                    last_disocclusion_ratio =
+                        total_px > 0u
+                            ? static_cast<float>(disocc_px) / static_cast<float>(total_px)
+                            : 0.0f;
                 }
                 total_gpu_ms +=
                     command_buffer_gpu_ms(cb, elapsed_ms(t_gpu_wall_start, t_gpu_wall_end));
@@ -3025,12 +3530,14 @@ static int run_denoised(
 
         std::printf(
             "{\"ok\": true, \"mode\": \"denoised\", \"cached\": %s, \"history_preserved\": %s, "
+            "\"disocclusion_ratio\": %.5f, "
             "\"session_id\": \"%s\", \"frames\": %zu, \"device\": \"%s\", "
             "\"in_res\": [%u, %u], \"out_res\": [%u, %u], "
             "\"init_ms\": %.3f, \"gpu_ms\": %.3f, \"encode_ms\": %.3f, \"total_ms\": %.3f, "
             "\"out_path\": \"%s\", \"png_out\": \"%s\"}\n",
             cache_hit ? "true" : "false",
             history_preserved ? "true" : "false",
+            static_cast<double>(last_disocclusion_ratio),
             json_escape(effective_session_id).c_str(),
             frames.size(),
             json_escape(ctx.dev_name).c_str(),

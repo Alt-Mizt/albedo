@@ -1,8 +1,11 @@
 # Blender 5.2 patch queue
 
-The 43 patches target `blender-v5.2-release` at `7ff2de0bb2c1`. Patches `0001`–`0023`
-apply to that revision independently. Patches `0024`–`0043` build on the earlier stack.
-Use numeric order for the full build. Wave 9 adds five opt-in experiments.
+The 47 patches target `blender-v5.2-release` at `7ff2de0bb2c1`. Patches `0001`–`0023`
+apply to that revision independently. Patches `0024`–`0047` build on the earlier stack.
+Use numeric order for the full build. Wave 9 adds five opt-in experiments (`0039`–`0043`).
+Wave 10 adds `0044`–`0047` (default-on strict `E0` Metal PSO specialization & fast shaders,
+albedo-demodulated `4× RGSS` native edge reconstruction + reactive dynamic motion, GPU-side
+correlated residual control variate, and opt-in unbiased spatiotemporal ReSTIR GI).
 `E0` preserves computation or scene semantics. `E1` preserves the unbiased
 light-transport integral. Treat `0017` and `0021` as precision changes.
 `P0` marks a preview targeting perceptual parity. Certification requires
@@ -54,6 +57,10 @@ The class column records design targets.
 | [0041](0041-cycles-metal-local-material-sort.patch) | `device/metal/queue.mm` | Test smaller M3 shader sort windows when the scene and queue qualify. | Opt-in |
 | [0042](0042-cycles-metal-indirect-guiding.patch) | `kernel/integrator/{albedo_restir_guide,shade_surface}.h`, `kernel/CMakeLists.txt`, `device/metal/device_impl.mm`, `integrator/path_trace_work_gpu.cpp`, `scene/integrator.cpp` | Pilot diffuse directions and reweight later paths in 16 × 16 pixel regions. | Opt-in |
 | [0043](0043-cycles-metal-sparse-atlas.patch) | `blender/python.cpp`, `device/metal/{albedo_sparse.h,device_impl.mm}` | Allocate an explicit sparse RGBA8 texture atlas for the worker pager. | Opt-in |
+| [0044](0044-cycles-metal-e0-pso-strip-and-fast-shaders.patch) | `kernel/device/gpu/kernel.h`, `device/metal/device_impl.mm`, `kernel/integrator/{shade_surface,surface_shader,intersect_shadow,shade_shadow}.h`, `kernel/closure/{bsdf,bsdf_microfacet}.h`, `kernel/light/{sample,tree,triangle}.h`, `kernel/geom/triangle*.h` | Default-on strict `E0` Apple M3 Metal specialization: compile-time opt-in feature stripping (`WITH_ALBEDO_*`) on default `PSO_SPECIALIZED_SHADE` / `INTERSECT`, split intersect-only/shade-only Metal archives, extended constant-opaque Principled fast-path, and M3 hot-kernel register/instruction pruning. | E0 |
+| [0045](0045-cycles-metal-demodulated-native-edge-and-reactive-motion.patch) | `device/metal/albedo_metalfx_denoiser.{h,mm}`, `integrator/{denoiser_gpu.*,path_trace.cpp}`, `kernel/film/denoising_passes.h`, `kernel/integrator/shade_surface.h` | Albedo-demodulated joint bilateral native-edge reconstruction (`4× RGSS` default, deterministic transparent pass-through for glazing) and 5×5 dilated G-buffer disocclusion + moving-boundary reactive mask (`reactiveMaskTexture`) with >60% GPU cut auto-promotion. | E0 off, P0 on |
+| [0046](0046-cycles-metal-gpu-residual-control-variate.patch) | `device/metal/albedo_residual_gpu.{h,mm}`, `device/CMakeLists.txt`, `integrator/{path_trace.*,path_trace_work.h,path_trace_work_gpu.{h,cpp}}`, `blender/python.cpp` | Zero-copy Metal GPU correlated residual control-variate buffer cache (`ALBEDO_GPU_RESIDUAL=1`): single-pass base film + paired block + G-buffer capture directly in `MTLBuffer`s and GPU-side signed residual accumulation with OIDN GPU denoising. | Opt-in / E1 |
+| [0047](0047-cycles-metal-spatiotemporal-restir-gi.patch) | `kernel/integrator/{albedo_restir_gi.h,albedo_restir_gi_pass.h,shade_surface.h,state.h}`, `integrator/{albedo_restir_gi_host.cpp,path_trace_work_gpu.{h,cpp}}`, `device/metal/{device_impl.mm,kernel.mm}`, `kernel/{types,data_template,features,device/gpu/kernel}.h`, `scene/integrator.cpp` | Opt-in (`CYCLES_ALBEDO_RESTIR_GI=1`, compile-guarded `WITH_ALBEDO_RESTIR_GI`) unbiased bounce-1 spatiotemporal ReSTIR GI with Pairwise MIS, symmetric geometric Jacobians, MetalRT shadow-ray visibility validation, and zero default `E0` overhead. | E0 off, E1 on |
 
 ## Check the queue
 

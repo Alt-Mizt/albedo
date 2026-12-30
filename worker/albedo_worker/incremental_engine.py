@@ -55,12 +55,13 @@ except Exception:
     _OCIO = None
 
 from .scene_ir import apply_ir as _default_apply_ir
-from .shm import write_shm_frame
+from .shm import read_shm_frame, write_shm_frame
 from .utils import (
     activate_scene,
     assign_object_material,
     compute_object_world_aabb,
     configure_cycles_metalrt,
+    ensure_scene_owner_tag,
     ensure_writable_session_material,
     get_material_logical_name,
     get_process_memory_bytes,
@@ -69,8 +70,10 @@ from .utils import (
     is_metalrt_active,
     list_gn_inputs,
     load_image_rgba_f32,
+    make_scoped_material_name,
     resolve_camera,
     resolve_scene_material,
+    resolve_scene_object,
     set_scene_mat_map,
 )
 
@@ -112,6 +115,196 @@ _OCIO_CONFIG_CACHE: Any = None
 _OCIO_PROC_CACHE: OrderedDict[tuple[str, str, str, float, float], Any] = OrderedDict()
 _OCIO_LUT_CACHE: OrderedDict[tuple[str, str, str, float, float], np.ndarray] = OrderedDict()
 _DISK_CACHE_DIRS: set[str] = set()
+_GPU_CACHE_CLEAR_PENDING: bool = False
+
+# Wave 10 GPU-resident correlated residual protocol (matches albedo_residual_gpu.h).
+_NATIVE_MAGIC_V1 = 0x41524231
+_NATIVE_MAGIC_V2 = 0x41524232
+_NATIVE_HEADER = struct.Struct("=13i")
+_NATIVE_V2_HEADER = struct.Struct("<I12i3IQQ2IQ")
+assert _NATIVE_V2_HEADER.size == 96
+
+_RES_FLAG_SAVE_GBUFFERS = 1 << 0
+_RES_FLAG_ALLOW_ADAPTIVE = 1 << 1
+_RES_FLAG_ALLOW_LIGHTGROUPS = 1 << 2
+_RES_FLAG_PERSIST_SHM_COPY = 1 << 3
+_RES_FLAG_CLEAR_GPU_CACHE = 1 << 4
+
+_RES_STATUS_FINALIZED = 1 << 0
+_RES_STATUS_GPU_RESIDENT = 1 << 1
+_RES_STATUS_GBUF_ACTIVE = 1 << 2
+_RES_STATUS_ADAPTIVE_ACTIVE = 1 << 3
+_RES_STATUS_LIGHTGROUP_SCALED = 1 << 4
+_RES_STATUS_CACHE_HIT = 1 << 5
+_RES_STATUS_EARLY_CONVERGED = 1 << 6
+_RES_STATUS_CACHE_MISS = 1 << 7
+
+_NATIVE_DEFAULT_HALO_PAD = 0.025
+_NATIVE_ROI_ALIGN_PX = 8
+_VALID_DENOISERS = frozenset({"auto", "oidn", "metalfx"})
+_OPAQUE_REPAINT_KEYS = frozenset(
+    {"op", "type", "material", "object", "base_color", "roughness", "metallic", "coat_weight", "specular_ior_level", "ior"}
+)
+
+
+class _NativeGpuCacheMissError(RuntimeError):
+    """Recoverable device-side GPU residual VRAM cache miss."""
+
+
+def _canonical_clamp_f32(val: float) -> float:
+    """Canonicalize a Cycles clamp parameter to its exact effective float32 in [0.0, 1e8] (-0.0 -> 0.0)."""
+    v = float(val)
+    if not math.isfinite(v):
+        raise ValueError(f"Non-finite Cycles sample clamp value: {val!r}")
+    clamped = min(max(v, 0.0), 1e8)
+    f32 = float(np.float32(clamped))
+    return 0.0 if f32 == 0.0 else f32
+
+
+def _canonical_f32(val: float) -> float:
+    """Canonicalize a Cycles float parameter to its exact IEEE-754 float32 (-0.0 -> 0.0)."""
+    v = float(val)
+    if not math.isfinite(v):
+        raise ValueError(f"Non-finite Cycles float parameter: {val!r}")
+    f32 = float(np.float32(v))
+    return 0.0 if f32 == 0.0 else f32
+
+
+def _f32_bits_hex(val: float) -> str:
+    """Encode a float32 value as its exact 8-char IEEE-754 big-endian hex bit pattern (-0.0 -> 0.0)."""
+    f32 = float(np.float32(val))
+    if f32 == 0.0:
+        f32 = 0.0
+    return struct.pack("!f", f32).hex()
+
+
+@dataclass(frozen=True)
+class _GpuAnchorIdentity:
+    """Canonical render-affecting identity for a GPU-resident residual anchor."""
+
+    session_id: str
+    camera_digest: str
+    frame_number: float
+    res_x: int
+    res_y: int
+    base_samples: int
+    bg_samples: int
+    seed_base: int
+    device: str
+    denoised: bool
+    denoiser_backend: str
+    denoising_store_passes: bool
+    adaptive_sampling: bool
+    adaptive_threshold: float
+    adaptive_min_samples: int
+    clamp_direct: float
+    clamp_indirect: float
+    sampling_pattern: str
+    film_exposure: float
+    pixel_aspect: tuple[float, float]
+
+
+def _build_gpu_anchor_identity(
+    *,
+    session_id: str,
+    camera_digest: str,
+    frame_number: float,
+    res_x: int,
+    res_y: int,
+    base_samples: int,
+    bg_samples: int,
+    seed_base: int,
+    device: str,
+    denoised: bool,
+    denoiser_backend: str,
+    denoising_store_passes: bool = False,
+    adaptive_sampling: bool,
+    adaptive_threshold: float,
+    adaptive_min_samples: int,
+    clamp_direct: float,
+    clamp_indirect: float,
+    sampling_pattern: str,
+    film_exposure: float,
+    pixel_aspect: tuple[float, float],
+) -> _GpuAnchorIdentity:
+    use_adapt = bool(adaptive_sampling)
+    return _GpuAnchorIdentity(
+        session_id=str(session_id),
+        camera_digest=str(camera_digest),
+        frame_number=round(float(frame_number), 6),
+        res_x=int(res_x),
+        res_y=int(res_y),
+        base_samples=int(base_samples),
+        bg_samples=int(bg_samples),
+        seed_base=int(seed_base),
+        device=str(device),
+        denoised=bool(denoised),
+        denoiser_backend=str(denoiser_backend),
+        denoising_store_passes=bool(denoising_store_passes),
+        adaptive_sampling=use_adapt,
+        adaptive_threshold=round(float(adaptive_threshold), 6) if use_adapt else 0.0,
+        adaptive_min_samples=int(adaptive_min_samples) if use_adapt else 0,
+        clamp_direct=_canonical_clamp_f32(clamp_direct),
+        clamp_indirect=_canonical_clamp_f32(clamp_indirect),
+        sampling_pattern=str(sampling_pattern),
+        film_exposure=_canonical_f32(film_exposure),
+        pixel_aspect=(_canonical_f32(pixel_aspect[0]), _canonical_f32(pixel_aspect[1])),
+    )
+
+
+def _make_gpu_anchor_keys(
+    identity: _GpuAnchorIdentity,
+    *,
+    scene_digest: str,
+    scene_revision: int,
+    block_first: int,
+) -> tuple[str, int, int]:
+    key_tuple = (
+        "gpu-v2",
+        identity.session_id,
+        str(scene_digest),
+        int(scene_revision),
+        identity.camera_digest,
+        identity.frame_number,
+        identity.res_x,
+        identity.res_y,
+        identity.base_samples,
+        identity.bg_samples,
+        identity.seed_base,
+        identity.device,
+        int(block_first),
+        identity.denoised,
+        identity.denoiser_backend,
+        identity.denoising_store_passes,
+        identity.adaptive_sampling,
+        identity.adaptive_threshold,
+        identity.adaptive_min_samples,
+        _f32_bits_hex(identity.clamp_direct),
+        _f32_bits_hex(identity.clamp_indirect),
+        identity.sampling_pattern,
+        _f32_bits_hex(identity.film_exposure),
+        (_f32_bits_hex(identity.pixel_aspect[0]), _f32_bits_hex(identity.pixel_aspect[1])),
+    )
+    key_repr = repr(key_tuple)
+    cache_key = hashlib.blake2b(key_repr.encode("utf-8"), digest_size=20).hexdigest()
+    key_lo, key_hi = _make_gpu_cache_key_128(key_repr)
+    return cache_key, key_lo, key_hi
+
+
+def _has_valid_persisted_control(
+    entry: _BaseFrameEntry | None,
+    height: int,
+    width: int,
+) -> bool:
+    if entry is None or entry.control is None:
+        return False
+    ctrl = entry.control
+    return (
+        isinstance(ctrl, np.ndarray)
+        and ctrl.dtype == np.float32
+        and ctrl.shape == (int(height), int(width), 4)
+        and bool(np.isfinite(ctrl).all())
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +360,118 @@ class _BaseFrameEntry:
     control: np.ndarray | None = None
     block_first: int = 0
     block_seed: int = 0
+    gpu_resident: bool = False
+    gpu_cache_key_lo: int = 0
+    gpu_cache_key_hi: int = 0
+    gpu_vram_kb: int = 0
+    denoised: bool = False
+    denoiser_backend: str = "none"
+    denoising_store_passes: bool = False
+    adaptive_sampling: bool = False
+    adaptive_threshold: float = 0.0
+    adaptive_min_samples: int = 0
+    clamp_direct: float = 0.0
+    clamp_indirect: float = 0.0
+    scene_revision: int = 0
+    last_scene_revision: int = 0
+    bg_samples: int = 0
+    frame_number: float = 1.0
+    sampling_pattern: str = ""
+    film_exposure: float = 1.0
+    pixel_aspect: tuple[float, float] = (1.0, 1.0)
+    last_scene_digest: str = ""
+    last_linear_rgb: np.ndarray | None = None
+    anchor_bounds: dict[str, list[tuple[list[float], list[float]]]] = field(default_factory=dict)
+    mutated_objects: set[str] = field(default_factory=set)
+    anchor_edit_count: int = 0
+    anchor_has_geom_edit: bool = False
+
+    def gpu_anchor_identity(self) -> _GpuAnchorIdentity:
+        return _build_gpu_anchor_identity(
+            session_id=self.session_id,
+            camera_digest=self.camera_digest,
+            frame_number=self.frame_number,
+            res_x=self.res_x,
+            res_y=self.res_y,
+            base_samples=self.base_samples,
+            bg_samples=self.bg_samples,
+            seed_base=self.seed_base,
+            device=self.device,
+            denoised=self.denoised,
+            denoiser_backend=self.denoiser_backend,
+            denoising_store_passes=self.denoising_store_passes,
+            adaptive_sampling=self.adaptive_sampling,
+            adaptive_threshold=self.adaptive_threshold,
+            adaptive_min_samples=self.adaptive_min_samples,
+            clamp_direct=self.clamp_direct,
+            clamp_indirect=self.clamp_indirect,
+            sampling_pattern=self.sampling_pattern,
+            film_exposure=self.film_exposure,
+            pixel_aspect=self.pixel_aspect,
+        )
 
     def compute_nbytes(self) -> int:
         self.nbytes = int(self.linear_rgb.nbytes)
         if self.control is not None:
             self.nbytes += int(self.control.nbytes)
+        if self.last_linear_rgb is not None and self.last_linear_rgb is not self.linear_rgb:
+            self.nbytes += int(self.last_linear_rgb.nbytes)
         return self.nbytes
+
+
+def _make_gpu_base_entry(
+    identity: _GpuAnchorIdentity,
+    *,
+    cache_key: str,
+    scene_digest: str,
+    scene_revision: int,
+    committed_revision: int,
+    linear_rgb: np.ndarray,
+    orig_render_ms: float,
+    control: np.ndarray | None,
+    block_first: int,
+    block_seed: int,
+    key_lo: int,
+    key_hi: int,
+    gpu_vram_kb: int,
+) -> _BaseFrameEntry:
+    return _BaseFrameEntry(
+        cache_key=cache_key,
+        session_id=identity.session_id,
+        scene_digest=scene_digest,
+        camera_digest=identity.camera_digest,
+        res_x=identity.res_x,
+        res_y=identity.res_y,
+        base_samples=identity.base_samples,
+        seed_base=identity.seed_base,
+        device=identity.device,
+        linear_rgb=linear_rgb,
+        orig_render_ms=orig_render_ms,
+        control=control,
+        block_first=int(block_first),
+        block_seed=int(block_seed),
+        gpu_resident=True,
+        gpu_cache_key_lo=int(key_lo),
+        gpu_cache_key_hi=int(key_hi),
+        gpu_vram_kb=int(gpu_vram_kb),
+        denoised=identity.denoised,
+        denoiser_backend=identity.denoiser_backend,
+        denoising_store_passes=identity.denoising_store_passes,
+        adaptive_sampling=identity.adaptive_sampling,
+        adaptive_threshold=identity.adaptive_threshold,
+        adaptive_min_samples=identity.adaptive_min_samples,
+        clamp_direct=identity.clamp_direct,
+        clamp_indirect=identity.clamp_indirect,
+        scene_revision=int(scene_revision),
+        last_scene_revision=int(committed_revision),
+        bg_samples=identity.bg_samples,
+        frame_number=identity.frame_number,
+        sampling_pattern=identity.sampling_pattern,
+        film_exposure=identity.film_exposure,
+        pixel_aspect=identity.pixel_aspect,
+        last_scene_digest=scene_digest,
+        last_linear_rgb=linear_rgb,
+    )
 
 
 class _IncrementalCacheStore:
@@ -314,6 +613,7 @@ class _IncrementalCacheStore:
                 and entry.res_x == res_x
                 and entry.res_y == res_y
                 and entry.control is None
+                and not entry.gpu_resident
                 and entry.base_samples >= base_samples
                 and entry.device == device
             ):
@@ -322,6 +622,102 @@ class _IncrementalCacheStore:
                 return entry
         self._base_misses += 1
         return None
+
+    def find_gpu_anchor(
+        self,
+        *,
+        identity: _GpuAnchorIdentity | None = None,
+        session_id: str = "",
+        scene_digest: str = "",
+        scene_revision: int = 0,
+        camera_digest: str = "",
+        res_x: int = 0,
+        res_y: int = 0,
+        base_samples: int = 0,
+        bg_samples: int = 0,
+        seed_base: int = 0,
+        device: str = "",
+        denoised: bool = False,
+        denoiser_backend: str = "none",
+        denoising_store_passes: bool = False,
+        adaptive_sampling: bool = False,
+        adaptive_threshold: float = 0.0,
+        adaptive_min_samples: int = 0,
+        clamp_direct: float = 0.0,
+        clamp_indirect: float = 0.0,
+        frame_number: float = 1.0,
+        sampling_pattern: str = "",
+        film_exposure: float = 1.0,
+        pixel_aspect: tuple[float, float] = (1.0, 1.0),
+        block_first: int | None = None,
+    ) -> _BaseFrameEntry | None:
+        """Locate a live GPU-resident control-variate anchor matching the current scene state.
+
+        Matches either the exact unedited capture digest (`scene_digest`) or the latest committed
+        scene digest (`last_scene_digest`) AND the last committed `scene_revision` anchored to the
+        same GPU base so sequential internal edits stay warm while out-of-band mutations and
+        render-setting changes (clamping, adaptive minimum, etc.) always miss cleanly.
+        """
+        target_id = identity or _build_gpu_anchor_identity(
+            session_id=session_id,
+            camera_digest=camera_digest,
+            frame_number=frame_number,
+            res_x=res_x,
+            res_y=res_y,
+            base_samples=base_samples,
+            bg_samples=bg_samples,
+            seed_base=seed_base,
+            device=device,
+            denoised=denoised,
+            denoiser_backend=denoiser_backend,
+            denoising_store_passes=denoising_store_passes,
+            adaptive_sampling=adaptive_sampling,
+            adaptive_threshold=adaptive_threshold,
+            adaptive_min_samples=adaptive_min_samples,
+            clamp_direct=clamp_direct,
+            clamp_indirect=clamp_indirect,
+            sampling_pattern=sampling_pattern,
+            film_exposure=film_exposure,
+            pixel_aspect=pixel_aspect,
+        )
+        req_rev = int(scene_revision)
+        for k in reversed(list(self._frames.keys())):
+            entry = self._frames[k]
+            if not entry.gpu_resident:
+                continue
+            current_digest = entry.last_scene_digest or entry.scene_digest
+            if (
+                current_digest == scene_digest
+                and int(entry.last_scene_revision) == req_rev
+                and entry.gpu_anchor_identity() == target_id
+                and (block_first is None or entry.block_first == block_first)
+                and (
+                    not target_id.adaptive_sampling
+                    or target_id.adaptive_min_samples <= 0
+                    or entry.block_first < target_id.adaptive_min_samples
+                )
+            ):
+                self._frames.move_to_end(k)
+                self._base_hits += 1
+                return entry
+        self._base_misses += 1
+        return None
+
+    def remove_frame(self, key: str) -> bool:
+        ev = self._frames.pop(key, None)
+        if ev is None:
+            return False
+        self._total_bytes = max(0, self._total_bytes - ev.nbytes)
+        _unlink_silent(ev.exr_path)
+        return True
+
+    def sync_session_gpu_revision(self, session_id: str, expected_rev: int, new_rev: int) -> None:
+        sid = str(session_id)
+        exp = int(expected_rev)
+        tgt = int(new_rev)
+        for entry in self._frames.values():
+            if entry.gpu_resident and entry.session_id == sid and int(entry.last_scene_revision) == exp:
+                entry.last_scene_revision = tgt
 
     def put_frame(self, entry: _BaseFrameEntry) -> bool:
         size = entry.compute_nbytes()
@@ -335,6 +731,16 @@ class _IncrementalCacheStore:
                 _unlink_silent(old.exr_path)
         self._frames[entry.cache_key] = entry
         self._total_bytes += size
+        if entry.gpu_resident:
+            # Mirror the C++ Metal LRU cap (kMaxEntries = 4) so host entries never outlive GPU VRAM.
+            gpu_keys = [k for k, v in self._frames.items() if v.gpu_resident]
+            while len(gpu_keys) > 4:
+                evict_k = gpu_keys.pop(0)
+                ev = self._frames.pop(evict_k, None)
+                if ev is not None:
+                    self._total_bytes = max(0, self._total_bytes - ev.nbytes)
+                    _unlink_silent(ev.exr_path)
+                    self._evictions += 1
         self._evict_if_needed()
         return True
 
@@ -392,7 +798,9 @@ _CACHE = _IncrementalCacheStore()
 
 def clear_incremental_cache(session_id: str | None = None) -> None:
     """Clear cached light-group basis tensors and residual base frames."""
+    global _GPU_CACHE_CLEAR_PENDING
     _CACHE.clear(session_id)
+    _GPU_CACHE_CLEAR_PENDING = True
     if session_id is None:
         _OCIO_PROC_CACHE.clear()
         _OCIO_LUT_CACHE.clear()
@@ -748,7 +1156,8 @@ def _normalize_device(device: str | None) -> str:
 
 def _configure_cycles_device(scene: bpy.types.Scene, device_mode: str) -> str:
     """Configure Cycles for MetalRT or CPU while keeping persistent data enabled."""
-    scene.render.engine = "CYCLES"
+    if scene.render.engine != "CYCLES":
+        scene.render.engine = "CYCLES"
     scene.render.use_persistent_data = True
     if device_mode == "cpu":
         scene.cycles.device = "CPU"
@@ -761,6 +1170,21 @@ def _configure_cycles_device(scene: bpy.types.Scene, device_mode: str) -> str:
     return "cpu"
 
 
+def _encode_socket_default(dv: Any) -> tuple[bool, Any]:
+    if dv is None:
+        return False, None
+    if isinstance(dv, (int, float, bool)):
+        return True, round(float(dv), 6)
+    if isinstance(dv, str):
+        return True, dv
+    if hasattr(dv, "__len__"):
+        try:
+            return True, _round_floats(dv, 6)
+        except Exception:
+            return False, None
+    return False, None
+
+
 def _node_tree_fingerprint(nt: Any) -> Any:
     if nt is None:
         return None
@@ -771,18 +1195,29 @@ def _node_tree_fingerprint(nt: Any) -> Any:
             if getattr(inp, "is_linked", False):
                 in_vals.append((str(inp.name), "L"))
                 continue
-            dv = getattr(inp, "default_value", None)
-            if dv is None:
-                continue
-            if isinstance(dv, (int, float, bool)):
-                in_vals.append((str(inp.name), round(float(dv), 6)))
-            elif isinstance(dv, str):
-                in_vals.append((str(inp.name), dv))
-            elif hasattr(dv, "__len__"):
-                try:
-                    in_vals.append((str(inp.name), _round_floats(dv, 6)))
-                except Exception:
-                    pass
+            ok, encoded = _encode_socket_default(getattr(inp, "default_value", None))
+            if ok:
+                in_vals.append((str(inp.name), encoded))
+        # Capture value-bearing shader node outputs (e.g., ShaderNodeValue, ShaderNodeRGB).
+        out_vals = []
+        for out in getattr(node, "outputs", ()):
+            ok, encoded = _encode_socket_default(getattr(out, "default_value", None))
+            if ok:
+                out_vals.append((str(out.name), encoded))
+        ramp = getattr(node, "color_ramp", None)
+        ramp_desc = None
+        if ramp is not None and hasattr(ramp, "elements"):
+            try:
+                ramp_desc = (
+                    str(getattr(ramp, "color_mode", "")),
+                    str(getattr(ramp, "interpolation", "")),
+                    [
+                        (round(float(el.position), 6), _round_floats(el.color, 6))
+                        for el in ramp.elements
+                    ],
+                )
+            except Exception:
+                ramp_desc = None
         img = getattr(node, "image", None)
         img_desc = None
         if img is not None:
@@ -800,6 +1235,8 @@ def _node_tree_fingerprint(nt: Any) -> Any:
                 str(getattr(node, "type", "")),
                 bool(getattr(node, "mute", False)),
                 in_vals,
+                out_vals,
+                ramp_desc,
                 img_desc,
             )
         )
@@ -1178,7 +1615,12 @@ def _snapshot_cycles_state(scene: bpy.types.Scene) -> dict[str, Any]:
         "seed": cyc.seed,
         "use_animated_seed": getattr(cyc, "use_animated_seed", False),
         "use_adaptive": cyc.use_adaptive_sampling,
+        "adaptive_threshold": getattr(cyc, "adaptive_threshold", 0.01),
+        "adaptive_min_samples": getattr(cyc, "adaptive_min_samples", 0),
         "use_denoising": cyc.use_denoising,
+        "denoiser": getattr(cyc, "denoiser", "OPENIMAGEDENOISE"),
+        "denoising_use_gpu": getattr(cyc, "denoising_use_gpu", True),
+        "denoising_input_passes": getattr(cyc, "denoising_input_passes", "RGB_ALBEDO_NORMAL"),
         "clamp_d": cyc.sample_clamp_direct,
         "clamp_i": cyc.sample_clamp_indirect,
         "use_light_tree": getattr(cyc, "use_light_tree", True),
@@ -1189,7 +1631,8 @@ def _snapshot_cycles_state(scene: bpy.types.Scene) -> dict[str, Any]:
 def _restore_cycles_state(scene: bpy.types.Scene, state: dict[str, Any]) -> None:
     cyc = scene.cycles
     ims = scene.render.image_settings
-    scene.render.engine = state["engine"]
+    if scene.render.engine != state["engine"]:
+        scene.render.engine = state["engine"]
     scene.camera = state["camera"]
     scene.render.resolution_x = state["res_x"]
     scene.render.resolution_y = state["res_y"]
@@ -1215,7 +1658,26 @@ def _restore_cycles_state(scene: bpy.types.Scene, state: dict[str, Any]) -> None
     if hasattr(cyc, "use_animated_seed"):
         cyc.use_animated_seed = state["use_animated_seed"]
     cyc.use_adaptive_sampling = state["use_adaptive"]
+    if hasattr(cyc, "adaptive_threshold"):
+        cyc.adaptive_threshold = state["adaptive_threshold"]
+    if hasattr(cyc, "adaptive_min_samples"):
+        cyc.adaptive_min_samples = state["adaptive_min_samples"]
     cyc.use_denoising = state["use_denoising"]
+    if hasattr(cyc, "denoiser"):
+        try:
+            cyc.denoiser = state["denoiser"]
+        except Exception:
+            pass
+    if hasattr(cyc, "denoising_use_gpu"):
+        try:
+            cyc.denoising_use_gpu = state["denoising_use_gpu"]
+        except Exception:
+            pass
+    if hasattr(cyc, "denoising_input_passes"):
+        try:
+            cyc.denoising_input_passes = state["denoising_input_passes"]
+        except Exception:
+            pass
     cyc.sample_clamp_direct = state["clamp_d"]
     cyc.sample_clamp_indirect = state["clamp_i"]
     if hasattr(cyc, "use_light_tree"):
@@ -1233,6 +1695,12 @@ def _configure_unbiased_cycles(
     device_mode: str,
     *,
     light_tree: bool = True,
+    use_denoising: bool = False,
+    use_adaptive: bool = False,
+    adaptive_threshold: float = 0.01,
+    adaptive_min_samples: int = 0,
+    clamp_direct: float = 0.0,
+    clamp_indirect: float = 0.0,
 ) -> str:
     dev = _configure_cycles_device(scene, device_mode)
     scene.camera = cam
@@ -1243,13 +1711,91 @@ def _configure_unbiased_cycles(
     scene.cycles.seed = int(seed)
     if hasattr(scene.cycles, "use_animated_seed"):
         scene.cycles.use_animated_seed = False
-    scene.cycles.use_adaptive_sampling = False
-    scene.cycles.use_denoising = False
-    scene.cycles.sample_clamp_direct = 0.0
-    scene.cycles.sample_clamp_indirect = 0.0
+    scene.cycles.use_adaptive_sampling = bool(use_adaptive)
+    if use_adaptive:
+        if hasattr(scene.cycles, "adaptive_threshold"):
+            scene.cycles.adaptive_threshold = max(1e-4, float(adaptive_threshold))
+        if hasattr(scene.cycles, "adaptive_min_samples"):
+            scene.cycles.adaptive_min_samples = max(0, int(adaptive_min_samples))
+    scene.cycles.use_denoising = bool(use_denoising)
+    if use_denoising:
+        if hasattr(scene.cycles, "denoiser"):
+            try:
+                scene.cycles.denoiser = "OPENIMAGEDENOISE"
+            except Exception:
+                pass
+        if hasattr(scene.cycles, "denoising_use_gpu"):
+            try:
+                scene.cycles.denoising_use_gpu = (dev == "metal")
+            except Exception:
+                pass
+        if hasattr(scene.cycles, "denoising_input_passes"):
+            try:
+                scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+            except Exception:
+                pass
+    scene.cycles.sample_clamp_direct = _canonical_clamp_f32(clamp_direct)
+    scene.cycles.sample_clamp_indirect = _canonical_clamp_f32(clamp_indirect)
     if hasattr(scene.cycles, "use_light_tree"):
         scene.cycles.use_light_tree = bool(light_tree)
     return dev
+
+
+def _render_linear_via_shm(
+    scene: bpy.types.Scene,
+    tmpdir: str,
+    fallback_exr_path: str,
+    *,
+    allow_rerender_fallback: bool = True,
+) -> tuple[np.ndarray, float]:
+    """Render full-frame linear float32 RGB using patch 0016 direct ALBEDO01 mmap (no EXR disk I/O).
+
+    Falls back to saving the already-rendered Render Result (when `allow_rerender_fallback=False`)
+    or `_render_linear_exr` if patch 0016 SHM export is unavailable.
+    """
+    scene.compositing_node_group = None
+    scene.render.use_border = False
+    scene.render.use_crop_to_border = False
+    shm_path = os.path.join(tmpdir, f"direct_{secrets.token_hex(4)}.shm")
+    prev_shm = os.environ.get("CYCLES_ALBEDO_SHM_OUT")
+    os.environ["CYCLES_ALBEDO_SHM_OUT"] = shm_path
+    try:
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=False, scene=scene.name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        if prev_shm is None:
+            os.environ.pop("CYCLES_ALBEDO_SHM_OUT", None)
+        else:
+            os.environ["CYCLES_ALBEDO_SHM_OUT"] = prev_shm
+
+    if os.path.isfile(shm_path):
+        try:
+            _meta, arr = read_shm_frame(shm_path)
+            rgb = np.ascontiguousarray(arr[..., :3], dtype=np.float32).copy()
+            return rgb, elapsed_ms
+        finally:
+            _unlink_silent(shm_path)
+    if not allow_rerender_fallback:
+        rr = bpy.data.images.get("Render Result")
+        if rr is not None:
+            img_s = scene.render.image_settings
+            prev_fmt = img_s.file_format
+            prev_depth = img_s.color_depth
+            prev_codec = img_s.exr_codec
+            try:
+                img_s.file_format = "OPEN_EXR"
+                img_s.color_depth = "32"
+                img_s.exr_codec = "NONE"
+                rr.save_render(fallback_exr_path, scene=scene)
+                return _read_exr_rgb_f32(fallback_exr_path), elapsed_ms
+            finally:
+                img_s.file_format = prev_fmt
+                img_s.color_depth = prev_depth
+                img_s.exr_codec = prev_codec
+                _unlink_silent(fallback_exr_path)
+        raise RuntimeError("Direct SHM frame export missing and Render Result unavailable")
+    return _render_linear_exr(scene, fallback_exr_path)
 
 
 def _render_linear_exr(
@@ -2170,12 +2716,14 @@ def _classify_ops(
             raise ValueError("Each op in 'ops' must be a JSON object")
         op_name = str(op.get("op") or op.get("type") or "").strip()
         if op_name == "set_camera":
-            cam_name = str(op.get("object", active_cam.name))
-            target_cam = scene.objects.get(cam_name)
+            cam_name = str(op.get("object", "Camera"))
+            target_cam = resolve_scene_object(scene, cam_name)
             if target_cam is None or target_cam != active_cam:
                 has_camera_op = True
             else:
                 changed = False
+                if bool(op.get("active", False)) and target_cam != scene.camera:
+                    changed = True
                 if op.get("location") is not None:
                     d = (Vector(tuple(float(v) for v in op["location"])) - active_cam.location).length
                     if d > 1e-4:
@@ -2212,21 +2760,24 @@ def _classify_ops(
 
         if op_name == "set_light":
             lname = str(op.get("object", ""))
-            lobj = scene.objects.get(lname)
+            lobj = resolve_scene_object(scene, lname)
+            phys_lname = lobj.name if lobj is not None else lname
             if lobj is not None and lobj.type == "LIGHT" and set(op.keys()).issubset(_PURE_LIGHT_ALLOWED_KEYS):
-                if lname not in modified_lights:
-                    modified_lights.append(lname)
+                if phys_lname not in modified_lights:
+                    modified_lights.append(phys_lname)
             else:
                 only_pure_lights = False
-                if lname and lname not in affected_objs:
-                    affected_objs.append(lname)
+                if phys_lname and phys_lname not in affected_objs:
+                    affected_objs.append(phys_lname)
             continue
 
         only_pure_lights = False
         if op_name in ("set_transform", "delete_object", "set_fcurve_bulk"):
             oname = str(op.get("object", ""))
-            if oname and oname not in affected_objs:
-                affected_objs.append(oname)
+            obj = resolve_scene_object(scene, oname)
+            phys_oname = obj.name if obj is not None else oname
+            if phys_oname and phys_oname not in affected_objs:
+                affected_objs.append(phys_oname)
         elif op_name in ("create_primitive", "create_mesh_bulk"):
             oname = str(op.get("name", ""))
             if oname and oname not in affected_objs:
@@ -2234,7 +2785,9 @@ def _classify_ops(
         elif op_name == "set_material_pbr":
             mname = str(op.get("material", ""))
             if op.get("object"):
-                oname = str(op["object"])
+                raw_oname = str(op["object"])
+                obj = resolve_scene_object(scene, raw_oname)
+                oname = obj.name if obj is not None else raw_oname
                 if oname not in affected_objs:
                     affected_objs.append(oname)
             if mname:
@@ -2266,19 +2819,55 @@ class _SceneUndoState:
     mesh_backups: dict[str, bpy.types.Mesh] = field(default_factory=dict)
     shared_mesh_refs: dict[str, bpy.types.Mesh] = field(default_factory=dict)
     created_object_names: list[str] = field(default_factory=list)
-    material_inputs: list[tuple[bpy.types.Material, str, list[tuple[str, str, Any]]]] = field(
+    material_inputs: list[tuple[bpy.types.Material, str, list[tuple[str, int, str, Any]]]] = field(
         default_factory=list
     )
+    material_isolation_targets: list[tuple[bpy.types.Material, str, str]] = field(default_factory=list)
+    shadow_materials: list[tuple[bpy.types.Material, bpy.types.Material]] = field(default_factory=list)
+    prior_shadow_materials: list[tuple[bpy.types.Material, bpy.types.Material]] = field(default_factory=list)
+    isolated_orig_ptrs: set[int] = field(default_factory=set)
     orig_mat_map: dict[str, str] = field(default_factory=dict)
+    had_scene_owner_tag: bool = False
+    orig_scene_owner_tag: Any = None
     pre_scene_obj_ptrs: set[int] = field(default_factory=set)
     pre_material_ptrs: set[int] = field(default_factory=set)
+    pre_light_data_ptrs: set[int] = field(default_factory=set)
+    pre_camera_data_ptrs: set[int] = field(default_factory=set)
     unlinked_objects: list[tuple[bpy.types.Object, list[bpy.types.Collection]]] = field(
         default_factory=list
     )
     light_props: dict[str, dict[str, Any]] = field(default_factory=dict)
+    light_data_refs: dict[str, Any] = field(default_factory=dict)
     camera_props: dict[str, dict[str, Any]] = field(default_factory=dict)
+    camera_data_refs: dict[str, Any] = field(default_factory=dict)
     orig_active_camera: bpy.types.Object | None = None
     deleted_hide_states: dict[str, tuple[bool, bool]] = field(default_factory=dict)
+
+    def commit_cleanup(self, scene: bpy.types.Scene) -> None:
+        """Finalize committed transaction: discard replaced orphan materials and unlinked deleted objects."""
+        mats_coll = getattr(bpy.data, "materials", None)
+        if mats_coll is not None and hasattr(mats_coll, "remove"):
+            for orig_mat, _shadow in list(self.shadow_materials):
+                try:
+                    if int(getattr(orig_mat, "users", 0)) == 0 and not is_material_used_by_other_scene(orig_mat, scene):
+                        mats_coll.remove(orig_mat)
+                except Exception:
+                    pass
+            for _orig_mat, old_shadow in list(self.prior_shadow_materials):
+                try:
+                    if int(getattr(old_shadow, "users", 0)) == 0:
+                        mats_coll.remove(old_shadow)
+                except Exception:
+                    pass
+        objs_coll = getattr(bpy.data, "objects", None)
+        if objs_coll is not None and hasattr(objs_coll, "remove"):
+            for obj, _cols in list(self.unlinked_objects):
+                try:
+                    if int(getattr(obj, "users", 0)) == 0:
+                        objs_coll.remove(obj, do_unlink=True)
+                except Exception:
+                    pass
+        self.cleanup()
 
     def cleanup(self) -> None:
         for mesh_copy in self.mesh_backups.values():
@@ -2290,6 +2879,12 @@ class _SceneUndoState:
         self.mesh_backups.clear()
         self.shared_mesh_refs.clear()
         self.unlinked_objects.clear()
+        self.light_data_refs.clear()
+        self.camera_data_refs.clear()
+        self.material_isolation_targets.clear()
+        self.shadow_materials.clear()
+        self.prior_shadow_materials.clear()
+        self.isolated_orig_ptrs.clear()
 
 
 def _scene_collection_ptrs(scene: bpy.types.Scene) -> set[int]:
@@ -2311,7 +2906,7 @@ def _unlink_object_reversibly(
     undo: _SceneUndoState,
 ) -> None:
     """Unlink `obj_name` from `scene` collections without destroying pre-existing objects."""
-    obj = scene.objects.get(obj_name)
+    obj = resolve_scene_object(scene, obj_name)
     if obj is None:
         return
     if scene.camera == obj:
@@ -2345,13 +2940,136 @@ def _unlink_object_reversibly(
         undo.unlinked_objects.append((obj, cols))
 
 
+def _material_has_connected_principled(mat: bpy.types.Material) -> bool:
+    """True iff `mat` already has a Principled BSDF and a Material Output with Surface linked."""
+    nt = getattr(mat, "node_tree", None)
+    if nt is None:
+        return False
+    nodes = getattr(nt, "nodes", None)
+    if nodes is None:
+        return False
+    bsdf = next((n for n in nodes if getattr(n, "type", "") == "BSDF_PRINCIPLED"), None)
+    out = next((n for n in nodes if getattr(n, "type", "") == "OUTPUT_MATERIAL"), None)
+    if bsdf is None or out is None:
+        return False
+    inps = getattr(out, "inputs", None)
+    surf = inps.get("Surface") if inps is not None and hasattr(inps, "get") else None
+    return surf is not None and bool(getattr(surf, "is_linked", False))
+
+
+def _material_is_inplace_reversible(
+    scene: bpy.types.Scene,
+    mat: bpy.types.Material,
+    logical_name: str,
+) -> bool:
+    """True iff SceneIR material ops will mutate ONLY socket defaults (no graph/name/tag/ownership edits)."""
+    if not _material_has_connected_principled(mat):
+        return False
+    if is_material_used_by_other_scene(mat, scene):
+        return False
+    owner = scene.get("_albedo_owner_tag") if hasattr(scene, "get") else None
+    if not isinstance(owner, str) or not owner:
+        return False
+    mat_owner = mat.get("_albedo_owner_tag") if hasattr(mat, "get") else None
+    mat_logical = mat.get("_albedo_logical_name") if hasattr(mat, "get") else None
+    if mat_owner != owner or mat_logical != logical_name:
+        return False
+    if not str(mat.name).startswith(f"_alb_{owner}_"):
+        return False
+    return True
+
+
+def _isolate_materials_for_undo(
+    scene: bpy.types.Scene,
+    undo: _SceneUndoState,
+) -> None:
+    """Swap non-inplace-reversible materials to temporary shadow copies before SceneIR mutates them.
+
+    Preserves original shader node graphs, links, physical names, and ownership tags 100% untouched
+    on previews (`apply_edit=False`) and failed transactions, while allowing real `.blend` edits
+    (including unconnected outputs or external materials) to commit cleanly when `apply_edit=True`.
+    """
+    if not undo.material_isolation_targets:
+        return
+    mat_map = get_scene_mat_map(scene)
+    map_dirty = False
+    for orig_mat, req_name, logical_name in undo.material_isolation_targets:
+        try:
+            mptr = int(orig_mat.as_pointer()) if hasattr(orig_mat, "as_pointer") else id(orig_mat)
+        except ReferenceError:
+            continue
+        if mptr in undo.isolated_orig_ptrs:
+            continue
+        copy_fn = getattr(orig_mat, "copy", None)
+        if not callable(copy_fn):
+            if not _material_has_connected_principled(orig_mat):
+                raise ValueError(
+                    f"Material '{logical_name}' lacks a connected Principled BSDF and cannot be "
+                    f"safely isolated for reversible edits"
+                )
+            continue
+
+        shadow = copy_fn()
+        owner_tag = ensure_scene_owner_tag(scene)
+        try:
+            shadow["_albedo_logical_name"] = logical_name
+            shadow["_albedo_owner_tag"] = owner_tag
+        except TypeError:
+            pass
+        shadow.name = make_scoped_material_name(owner_tag, logical_name)
+
+        # Redirect every slot in `scene` referencing `orig_mat` (or a prior intermediate shadow)
+        # to `shadow` without mutating mesh DATA slots shared outside or with other objects.
+        prior_shadows = {
+            old_sh for om, old_sh in undo.prior_shadow_materials if om == orig_mat
+        }
+        for obj in scene.objects:
+            for idx, slot in enumerate(obj.material_slots):
+                if slot.material == orig_mat or slot.material in prior_shadows:
+                    if slot.link == "OBJECT" or (
+                        obj.data is not None and int(getattr(obj.data, "users", 1)) > 1
+                    ):
+                        slot.link = "OBJECT"
+                        slot.material = shadow
+                    else:
+                        assign_object_material(obj, shadow, idx)
+
+        if req_name:
+            mat_map[req_name] = shadow.name
+            map_dirty = True
+        if logical_name and logical_name != req_name:
+            mat_map[logical_name] = shadow.name
+            map_dirty = True
+
+        undo.shadow_materials.append((orig_mat, shadow))
+        undo.isolated_orig_ptrs.add(mptr)
+
+    if map_dirty:
+        set_scene_mat_map(scene, mat_map)
+
+    # Drop any superseded intermediate shadows now that newly created objects point to the fresh shadow.
+    if undo.prior_shadow_materials:
+        mats_coll = getattr(bpy.data, "materials", None)
+        remaining_prior: list[tuple[bpy.types.Material, bpy.types.Material]] = []
+        for om, old_sh in undo.prior_shadow_materials:
+            if int(getattr(old_sh, "users", 0)) == 0 and mats_coll is not None and hasattr(mats_coll, "remove"):
+                try:
+                    mats_coll.remove(old_sh)
+                    continue
+                except Exception:
+                    pass
+            remaining_prior.append((om, old_sh))
+        undo.prior_shadow_materials = remaining_prior
+
+
 def _apply_ops_reversible(
     scene: bpy.types.Scene,
     ops: list[dict[str, Any]],
     do_apply: Callable[[bpy.types.Scene, list[dict[str, Any]]], dict[str, Any]],
     undo: _SceneUndoState,
 ) -> None:
-    """Apply `ops` in order while executing `delete_object` via reversible collection unlink."""
+    """Apply `ops` in order while isolating materials and executing `delete_object` via reversible unlink."""
+    _isolate_materials_for_undo(scene, undo)
     batch: list[dict[str, Any]] = []
     for op in ops:
         op_name = str(op.get("op") or op.get("type") or "").strip()
@@ -2366,19 +3084,23 @@ def _apply_ops_reversible(
         do_apply(scene, batch)
 
 
-def _snapshot_material_inputs(mat: bpy.types.Material) -> list[tuple[str, str, Any]]:
-    saved_inps: list[tuple[str, str, Any]] = []
+def _snapshot_material_inputs(mat: bpy.types.Material) -> list[tuple[str, int, str, Any]]:
+    saved_inps: list[tuple[str, int, str, Any]] = []
     if mat.node_tree is None:
         return saved_inps
     for node in mat.node_tree.nodes:
-        for inp in node.inputs:
-            if not inp.is_linked and hasattr(inp, "default_value"):
-                dv = inp.default_value
+        for idx, inp in enumerate(node.inputs):
+            if hasattr(inp, "default_value"):
+                try:
+                    dv = inp.default_value
+                except Exception:
+                    continue
+                sock_id = str(getattr(inp, "identifier", "") or "")
                 if isinstance(dv, (int, float, bool, str)):
-                    saved_inps.append((node.name, inp.name, dv))
+                    saved_inps.append((node.name, idx, sock_id, dv))
                 elif hasattr(dv, "__len__"):
                     try:
-                        saved_inps.append((node.name, inp.name, tuple(float(v) for v in dv)))
+                        saved_inps.append((node.name, idx, sock_id, tuple(float(v) for v in dv)))
                     except Exception:
                         pass
     return saved_inps
@@ -2405,26 +3127,81 @@ def _capture_undo_state(
     affected_objs: list[str],
 ) -> _SceneUndoState:
     """Capture lossless lightweight pre-edit snapshot for all targets touched by `ops`."""
+    had_owner_tag = False
+    orig_owner_tag: Any = None
+    try:
+        if "_albedo_owner_tag" in scene:
+            had_owner_tag = True
+            orig_owner_tag = scene["_albedo_owner_tag"]
+    except TypeError:
+        orig_owner_tag = scene.get("_albedo_owner_tag") if hasattr(scene, "get") else None
+        had_owner_tag = orig_owner_tag is not None
+
+    lights_data = getattr(bpy.data, "lights", ()) or ()
+    cameras_data = getattr(bpy.data, "cameras", ()) or ()
+    try:
+        pre_light_ptrs = {int(ld.as_pointer()) if hasattr(ld, "as_pointer") else id(ld) for ld in lights_data}
+    except TypeError:
+        pre_light_ptrs = set()
+    try:
+        pre_cam_ptrs = {int(cd.as_pointer()) if hasattr(cd, "as_pointer") else id(cd) for cd in cameras_data}
+    except TypeError:
+        pre_cam_ptrs = set()
+
     undo = _SceneUndoState(
         orig_active_camera=scene.camera,
         orig_mat_map=get_scene_mat_map(scene),
+        had_scene_owner_tag=had_owner_tag,
+        orig_scene_owner_tag=orig_owner_tag,
         pre_scene_obj_ptrs={
             int(o.as_pointer()) if hasattr(o, "as_pointer") else id(o) for o in scene.objects
         },
         pre_material_ptrs={
             int(m.as_pointer()) if hasattr(m, "as_pointer") else id(m) for m in bpy.data.materials
         },
+        pre_light_data_ptrs=pre_light_ptrs,
+        pre_camera_data_ptrs=pre_cam_ptrs,
     )
-    touched_objs = set(affected_objs)
+    touched_objs: set[str] = set()
     touched_mats: set[str] = set()
     touched_lights: set[str] = set()
     touched_cams: set[str] = set()
+
+    def _collect_alias_targets(raw_name: str, *, include_light: bool = False, include_cam: bool = False) -> None:
+        if not raw_name:
+            return
+        resolved_obj = resolve_scene_object(scene, raw_name)
+        if resolved_obj is not None:
+            touched_objs.add(resolved_obj.name)
+            if include_light or resolved_obj.type == "LIGHT":
+                touched_lights.add(resolved_obj.name)
+            if include_cam or resolved_obj.type == "CAMERA":
+                touched_cams.add(resolved_obj.name)
+        else:
+            touched_objs.add(raw_name)
+            if include_light:
+                touched_lights.add(raw_name)
+            if include_cam:
+                touched_cams.add(raw_name)
+        # Also snapshot numbered sibling aliases (`Name.001`, etc.) so multi-op batches
+        # that delete `Name` and subsequently edit `Name` already captured the fallback alias.
+        prefix = f"{raw_name}."
+        for cand in scene.objects:
+            if cand.name == raw_name or cand.name.startswith(prefix):
+                touched_objs.add(cand.name)
+                if include_light or cand.type == "LIGHT":
+                    touched_lights.add(cand.name)
+                if include_cam or cand.type == "CAMERA":
+                    touched_cams.add(cand.name)
+
+    for oname in affected_objs:
+        _collect_alias_targets(str(oname))
 
     for op in ops:
         op_name = str(op.get("op") or op.get("type") or "").strip()
         if op_name in ("set_transform", "delete_object", "set_fcurve_bulk"):
             if op.get("object"):
-                touched_objs.add(str(op["object"]))
+                _collect_alias_targets(str(op["object"]))
         elif op_name in ("create_primitive", "create_mesh_bulk"):
             oname = str(op.get("name", ""))
             if oname:
@@ -2444,15 +3221,15 @@ def _capture_undo_state(
             if op.get("material"):
                 touched_mats.add(str(op["material"]))
             if op.get("object"):
-                touched_objs.add(str(op["object"]))
+                _collect_alias_targets(str(op["object"]))
         elif op_name == "set_light":
             if op.get("object"):
-                touched_lights.add(str(op["object"]))
-                touched_objs.add(str(op["object"]))
+                _collect_alias_targets(str(op["object"]), include_light=True)
         elif op_name == "set_camera":
-            cname = str(op.get("object", scene.camera.name if scene.camera else "Camera"))
-            touched_cams.add(cname)
-            touched_objs.add(cname)
+            _collect_alias_targets(str(op.get("object", "Camera")), include_cam=True)
+            if "object" not in op and scene.camera is not None:
+                touched_cams.add(scene.camera.name)
+                touched_objs.add(scene.camera.name)
 
     # Resolve session-scoped physical materials for every touched logical material name
     # (never look up logical names directly in bpy.data.materials!).
@@ -2479,9 +3256,10 @@ def _capture_undo_state(
             if mptr in seen_mat_ptrs:
                 continue
             seen_mat_ptrs.add(mptr)
-            undo.material_inputs.append(
-                (mat, get_material_logical_name(mat) or mname, _snapshot_material_inputs(mat))
-            )
+            logical_name = get_material_logical_name(mat) or mname
+            undo.material_inputs.append((mat, logical_name, _snapshot_material_inputs(mat)))
+            if not _material_is_inplace_reversible(scene, mat, logical_name):
+                undo.material_isolation_targets.append((mat, mname, logical_name))
 
     for oname in touched_objs:
         obj = scene.objects.get(oname)
@@ -2495,12 +3273,18 @@ def _capture_undo_state(
             "hide_render": bool(obj.hide_render),
             "hide_viewport": bool(obj.hide_viewport),
             "material_slots": [(idx, str(s.link), s.material) for idx, s in enumerate(obj.material_slots)],
+            "data_materials": (
+                list(obj.data.materials)
+                if (obj.data is not None and hasattr(obj.data, "materials"))
+                else None
+            ),
         }
     for lname in touched_lights:
         lobj = scene.objects.get(lname)
         if lobj is not None and lobj.type == "LIGHT" and lobj.data is not None:
             ld = lobj.data
-            undo.light_props[lname] = {
+            undo.light_data_refs[lname] = ld
+            lprop: dict[str, Any] = {
                 "type": ld.type,
                 "energy": float(ld.energy),
                 "color": tuple(ld.color[:3]),
@@ -2510,17 +3294,30 @@ def _capture_undo_state(
                 "shadow_soft_size": float(getattr(ld, "shadow_soft_size", 0.0)),
                 "angle": float(getattr(ld, "angle", 0.0)),
             }
+            if hasattr(lobj, "lightgroup"):
+                lprop["lightgroup"] = str(getattr(lobj, "lightgroup", ""))
+            for extra_k in ("spot_size", "spot_blend", "spread"):
+                if hasattr(ld, extra_k):
+                    lprop[extra_k] = float(getattr(ld, extra_k))
+            undo.light_props[lname] = lprop
     for cname in touched_cams:
         cobj = scene.objects.get(cname)
         if cobj is not None and cobj.type == "CAMERA" and cobj.data is not None:
             cd = cobj.data
-            undo.camera_props[cname] = {
+            undo.camera_data_refs[cname] = cd
+            cprop: dict[str, Any] = {
                 "lens": float(cd.lens),
                 "sensor_width": float(cd.sensor_width),
                 "use_dof": bool(cd.dof.use_dof),
                 "fstop": float(cd.dof.aperture_fstop),
                 "focus_distance": float(cd.dof.focus_distance),
             }
+            for extra_k in ("shift_x", "shift_y", "clip_start", "clip_end", "ortho_scale"):
+                if hasattr(cd, extra_k):
+                    cprop[extra_k] = float(getattr(cd, extra_k))
+            if hasattr(cd, "type"):
+                cprop["type"] = str(cd.type)
+            undo.camera_props[cname] = cprop
     return undo
 
 
@@ -2607,9 +3404,9 @@ def _restore_undo_state(
         obj = scene.objects.get(oname)
         if obj is None:
             continue
-        obj.location = props["location"]
+        obj.location = Vector(props["location"])
         obj.rotation_euler = Euler(props["rotation_euler"], "XYZ")
-        obj.scale = props["scale"]
+        obj.scale = Vector(props["scale"])
         obj.parent = props["parent"]
         obj.hide_render = props["hide_render"]
         obj.hide_viewport = props["hide_viewport"]
@@ -2632,9 +3429,17 @@ def _restore_undo_state(
                 except Exception:
                     pass
         saved_slots = props["material_slots"]
+        saved_data_mats = props.get("data_materials")
         if obj.data is not None and hasattr(obj.data, "materials"):
             shared_data = int(getattr(obj.data, "users", 1)) > 1
             shared_outside = _is_object_data_shared_outside_scene(obj.data, scene) if shared_data else False
+            if saved_data_mats is not None and not shared_outside:
+                for didx, saved_dmat in enumerate(saved_data_mats):
+                    if didx < len(obj.data.materials):
+                        if obj.data.materials[didx] != saved_dmat:
+                            obj.data.materials[didx] = saved_dmat
+                    else:
+                        obj.data.materials.append(saved_dmat)
             for idx, saved_link, saved_mat in saved_slots:
                 if idx < len(obj.material_slots):
                     slot = obj.material_slots[idx]
@@ -2674,83 +3479,211 @@ def _restore_undo_state(
                             extra_slot.link = "DATA"
         obj.update_tag()
 
-    # 4. Restore light and camera datablock properties.
+    # 4. Restore light and camera datablock references and properties.
+    lights_coll = getattr(bpy.data, "lights", None)
     for lname, lprops in undo.light_props.items():
         lobj = scene.objects.get(lname)
-        if lobj is None or lobj.type != "LIGHT" or lobj.data is None:
+        if lobj is None or lobj.type != "LIGHT":
             continue
+        orig_ld = undo.light_data_refs.get(lname)
+        cur_ld = lobj.data
+        if orig_ld is not None and cur_ld is not orig_ld:
+            lobj.data = orig_ld
+            if cur_ld is not None:
+                cur_ptr = int(cur_ld.as_pointer()) if hasattr(cur_ld, "as_pointer") else id(cur_ld)
+                if (
+                    cur_ptr not in undo.pre_light_data_ptrs
+                    and int(getattr(cur_ld, "users", 0)) == 0
+                    and lights_coll is not None
+                    and hasattr(lights_coll, "remove")
+                ):
+                    try:
+                        lights_coll.remove(cur_ld)
+                    except Exception:
+                        pass
+        if "lightgroup" in lprops and hasattr(lobj, "lightgroup"):
+            lobj.lightgroup = lprops["lightgroup"]
         ld = lobj.data
-        ld.type = lprops["type"]
-        ld.energy = lprops["energy"]
-        ld.color = lprops["color"]
+        if ld is None:
+            lobj.update_tag()
+            continue
+        if ld.type != lprops["type"]:
+            ld.type = lprops["type"]
+        if float(ld.energy) != lprops["energy"]:
+            ld.energy = lprops["energy"]
+        if tuple(float(c) for c in ld.color[:3]) != tuple(float(c) for c in lprops["color"]):
+            ld.color = lprops["color"]
         if ld.type == "AREA":
-            ld.size = lprops["size"]
-            ld.shape = lprops["shape"]
-            if ld.shape == "RECTANGLE":
+            if float(getattr(ld, "size", 0.0)) != lprops["size"]:
+                ld.size = lprops["size"]
+            if str(getattr(ld, "shape", "SQUARE")) != lprops["shape"]:
+                ld.shape = lprops["shape"]
+            if ld.shape in {"RECTANGLE", "ELLIPSE"} and float(getattr(ld, "size_y", 0.0)) != lprops["size_y"]:
                 ld.size_y = lprops["size_y"]
         elif ld.type == "SUN":
-            ld.angle = lprops["angle"]
+            if float(getattr(ld, "angle", 0.0)) != lprops["angle"]:
+                ld.angle = lprops["angle"]
         elif hasattr(ld, "shadow_soft_size"):
-            ld.shadow_soft_size = lprops["shadow_soft_size"]
+            if float(getattr(ld, "shadow_soft_size", 0.0)) != lprops["shadow_soft_size"]:
+                ld.shadow_soft_size = lprops["shadow_soft_size"]
+        for extra_k in ("spot_size", "spot_blend", "spread"):
+            if extra_k in lprops and hasattr(ld, extra_k):
+                try:
+                    if float(getattr(ld, extra_k)) != lprops[extra_k]:
+                        setattr(ld, extra_k, lprops[extra_k])
+                except Exception:
+                    pass
         lobj.update_tag()
 
+    cameras_coll = getattr(bpy.data, "cameras", None)
     for cname, cprops in undo.camera_props.items():
         cobj = scene.objects.get(cname)
-        if cobj is None or cobj.type != "CAMERA" or cobj.data is None:
+        if cobj is None or cobj.type != "CAMERA":
             continue
+        orig_cd = undo.camera_data_refs.get(cname)
+        cur_cd = cobj.data
+        if orig_cd is not None and cur_cd is not orig_cd:
+            cobj.data = orig_cd
+            if cur_cd is not None:
+                cur_ptr = int(cur_cd.as_pointer()) if hasattr(cur_cd, "as_pointer") else id(cur_cd)
+                if (
+                    cur_ptr not in undo.pre_camera_data_ptrs
+                    and int(getattr(cur_cd, "users", 0)) == 0
+                    and cameras_coll is not None
+                    and hasattr(cameras_coll, "remove")
+                ):
+                    try:
+                        cameras_coll.remove(cur_cd)
+                    except Exception:
+                        pass
         cd = cobj.data
-        cd.lens = cprops["lens"]
-        cd.sensor_width = cprops["sensor_width"]
-        cd.dof.use_dof = cprops["use_dof"]
-        cd.dof.aperture_fstop = cprops["fstop"]
-        cd.dof.focus_distance = cprops["focus_distance"]
+        if cd is None:
+            cobj.update_tag()
+            continue
+        if float(cd.lens) != cprops["lens"]:
+            cd.lens = cprops["lens"]
+        if float(cd.sensor_width) != cprops["sensor_width"]:
+            cd.sensor_width = cprops["sensor_width"]
+        if bool(cd.dof.use_dof) != cprops["use_dof"]:
+            cd.dof.use_dof = cprops["use_dof"]
+        if float(cd.dof.aperture_fstop) != cprops["fstop"]:
+            cd.dof.aperture_fstop = cprops["fstop"]
+        if float(cd.dof.focus_distance) != cprops["focus_distance"]:
+            cd.dof.focus_distance = cprops["focus_distance"]
+        for extra_k in ("shift_x", "shift_y", "clip_start", "clip_end", "ortho_scale", "type"):
+            if extra_k in cprops and hasattr(cd, extra_k):
+                try:
+                    cur_v = getattr(cd, extra_k)
+                    tgt_v = cprops[extra_k]
+                    if (isinstance(tgt_v, float) and float(cur_v) != tgt_v) or (
+                        not isinstance(tgt_v, float) and str(cur_v) != str(tgt_v)
+                    ):
+                        setattr(cd, extra_k, tgt_v)
+                except Exception:
+                    pass
         cobj.update_tag()
 
-    # 5. Restore scene logical-to-physical material registry and physical material socket values.
+    # 5. Restore scene logical-to-physical material registry, owner tag, and in-place socket values.
     set_scene_mat_map(scene, undo.orig_mat_map)
-    for mat, logical_name, saved_inps in undo.material_inputs:
+    try:
+        if undo.had_scene_owner_tag:
+            scene["_albedo_owner_tag"] = undo.orig_scene_owner_tag
+        elif "_albedo_owner_tag" in scene:
+            del scene["_albedo_owner_tag"]
+    except TypeError:
+        pass
+    for mat, _logical_name, saved_inps in undo.material_inputs:
         try:
+            mptr = int(mat.as_pointer()) if hasattr(mat, "as_pointer") else id(mat)
+            if mptr in undo.isolated_orig_ptrs:
+                continue
             nt = mat.node_tree
         except ReferenceError:
             continue
         if nt is None:
             continue
         needs_write = False
-        for node_name, sock_name, val in saved_inps:
+        for node_name, sock_idx, sock_id, val in saved_inps:
             node = nt.nodes.get(node_name)
-            if node is None:
+            if node is None or sock_idx >= len(node.inputs):
                 continue
-            inp = node.inputs.get(sock_name)
-            if inp is not None and not inp.is_linked and _material_input_differs(inp.default_value, val):
+            inp = node.inputs[sock_idx]
+            if sock_id and str(getattr(inp, "identifier", "") or "") != sock_id:
+                continue
+            if hasattr(inp, "default_value") and _material_input_differs(inp.default_value, val):
                 needs_write = True
                 break
         if not needs_write:
             continue
-        target_mat = ensure_writable_session_material(scene, mat, logical_name=logical_name)
-        t_nt = target_mat.node_tree
-        if t_nt is None:
-            continue
-        for node_name, sock_name, val in saved_inps:
-            node = t_nt.nodes.get(node_name)
-            if node is None:
+        for node_name, sock_idx, sock_id, val in saved_inps:
+            node = nt.nodes.get(node_name)
+            if node is None or sock_idx >= len(node.inputs):
                 continue
-            inp = node.inputs.get(sock_name)
-            if inp is not None and not inp.is_linked:
-                inp.default_value = val
-        target_mat.update_tag()
+            inp = node.inputs[sock_idx]
+            if sock_id and str(getattr(inp, "identifier", "") or "") != sock_id:
+                continue
+            if hasattr(inp, "default_value"):
+                try:
+                    inp.default_value = val
+                except (AttributeError, TypeError):
+                    pass
+        mat.update_tag()
         for obj in scene.objects:
-            if any(s.material == target_mat for s in obj.material_slots):
+            if any(s.material == mat for s in obj.material_slots):
                 obj.update_tag()
 
-    # 6. Clean up any orphaned temporary materials minted only for this preview.
-    if remove_created:
-        for mat in list(bpy.data.materials):
-            mptr = int(mat.as_pointer()) if hasattr(mat, "as_pointer") else id(mat)
-            if mptr not in undo.pre_material_ptrs and int(getattr(mat, "users", 0)) == 0:
+    # 6. Clean up temporary shadow copies and any orphaned datablocks minted only for this transaction.
+    mats_coll = getattr(bpy.data, "materials", None)
+    if undo.shadow_materials:
+        for orig_mat, shadow_mat in list(undo.shadow_materials):
+            removed = False
+            if (
+                int(getattr(shadow_mat, "users", 0)) == 0
+                and mats_coll is not None
+                and hasattr(mats_coll, "remove")
+            ):
                 try:
-                    bpy.data.materials.remove(mat)
+                    mats_coll.remove(shadow_mat)
+                    removed = True
                 except Exception:
                     pass
+            if not removed and not remove_created:
+                undo.prior_shadow_materials.append((orig_mat, shadow_mat))
+        undo.shadow_materials.clear()
+        undo.isolated_orig_ptrs.clear()
+
+    if remove_created:
+        if mats_coll is not None and hasattr(mats_coll, "remove"):
+            for mat in list(mats_coll):
+                mptr = int(mat.as_pointer()) if hasattr(mat, "as_pointer") else id(mat)
+                if mptr not in undo.pre_material_ptrs and int(getattr(mat, "users", 0)) == 0:
+                    try:
+                        mats_coll.remove(mat)
+                    except Exception:
+                        pass
+        if lights_coll is not None and hasattr(lights_coll, "remove"):
+            try:
+                for ld in list(lights_coll):
+                    lptr = int(ld.as_pointer()) if hasattr(ld, "as_pointer") else id(ld)
+                    if lptr not in undo.pre_light_data_ptrs and int(getattr(ld, "users", 0)) == 0:
+                        try:
+                            lights_coll.remove(ld)
+                        except Exception:
+                            pass
+            except TypeError:
+                pass
+        if cameras_coll is not None and hasattr(cameras_coll, "remove"):
+            try:
+                for cd in list(cameras_coll):
+                    cptr = int(cd.as_pointer()) if hasattr(cd, "as_pointer") else id(cd)
+                    if cptr not in undo.pre_camera_data_ptrs and int(getattr(cd, "users", 0)) == 0:
+                        try:
+                            cameras_coll.remove(cd)
+                        except Exception:
+                            pass
+            except TypeError:
+                pass
+        undo.prior_shadow_materials.clear()
 
     if undo.orig_active_camera is not None:
         scene.camera = undo.orig_active_camera
@@ -2960,7 +3893,7 @@ def _check_pure_light_relight_compatibility(
     """Ensure every pure-light edit can be expressed exactly by scaling cached basis tensors."""
     for op in ops:
         lname = str(op.get("object", ""))
-        lobj = scene.objects.get(lname)
+        lobj = resolve_scene_object(scene, lname)
         if lobj is None or lobj.type != "LIGHT" or lobj.data is None:
             return False, "full_rerender_zero_light"
         ld = lobj.data
@@ -2994,9 +3927,11 @@ def _is_basis_valid_for_lights(
     op_targets: dict[str, tuple[float | None, list[float] | None]] = {}
     if ops:
         for op in ops:
-            lname = str(op.get("object", ""))
-            if not lname:
+            raw_lname = str(op.get("object", ""))
+            if not raw_lname:
                 continue
+            resolved_l = resolve_scene_object(scene, raw_lname)
+            lname = resolved_l.name if resolved_l is not None else raw_lname
             prev_e, prev_c = op_targets.get(lname, (None, None))
             new_e = float(op["energy"]) if op.get("energy") is not None else prev_e
             new_c = [float(c) for c in op["color"][:3]] if op.get("color") is not None else prev_c
@@ -3102,10 +4037,285 @@ def _store_base_cache_frame(
     )
 
 
-# Single GPU, single layer and a synchronous Blender render. The anonymous descriptor
-# carries a checked header followed by RGB32F in raw Cycles accumulation units.
-# C++ owns sample permutations, the retraced region and the signed reduction.
-_NATIVE_HEADER = struct.Struct("=13i")
+# ---------------------------------------------------------------------------
+# Wave 10 GPU-Side Correlated Residual Helpers (Patch 0046 ARB2)
+# ---------------------------------------------------------------------------
+
+
+class _ScopedEnvOverrides:
+    """Temporarily apply process environment overrides and restore exact prior values."""
+
+    def __init__(self, updates: dict[str, str | None]) -> None:
+        self._updates = updates
+        self._saved: dict[str, str | None] = {}
+
+    def __enter__(self) -> "_ScopedEnvOverrides":
+        for k, v in self._updates.items():
+            self._saved[k] = os.environ.get(k)
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        for k, prev in self._saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def _resolve_denoiser_env(
+    want_denoise: bool,
+    denoiser_mode: str,
+    actual_dev: str,
+) -> tuple[dict[str, str | None], str]:
+    """Build scoped MetalFX/OIDN environment overrides and return (env_map, backend_name)."""
+    if not want_denoise:
+        return {}, "none"
+    mode = str(denoiser_mode or "auto").strip().lower()
+    if mode not in _VALID_DENOISERS:
+        raise ValueError(f"Unsupported denoiser '{denoiser_mode}' (expected one of {sorted(_VALID_DENOISERS)})")
+    if actual_dev != "metal":
+        return {}, "oidn_cpu"
+    if mode == "oidn":
+        return {"CYCLES_ALBEDO_METALFX": "0"}, "oidn_gpu"
+    if mode == "metalfx":
+        return {
+            "CYCLES_ALBEDO_METALFX": "denoised",
+            "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
+            "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
+            "CYCLES_ALBEDO_METALFX_RESET": "1",
+        }, "metalfx"
+    cur_mfx = str(os.environ.get("CYCLES_ALBEDO_METALFX", "")).strip().lower()
+    if cur_mfx in ("1", "on", "true", "yes", "auto", "denoised", "temporal", "spatial"):
+        return {
+            "CYCLES_ALBEDO_METALFX_UPSCALE": "1.0",
+            "CYCLES_ALBEDO_METALFX_SUBFRAMES": "1",
+            "CYCLES_ALBEDO_METALFX_RESET": "1",
+        }, "metalfx"
+    return {}, "oidn_gpu"
+
+
+def _pick_native_bg_samples(base_samples: int, raw_bg: Any) -> int:
+    """Resolve a valid paired global block divisor m dividing base_samples N (1 <= m < N)."""
+    if raw_bg is not None:
+        m = int(raw_bg)
+        if not (1 <= m < base_samples <= 1048576 and base_samples % m == 0):
+            raise ValueError("Native bg_samples must be a positive proper divisor of base_samples")
+        return m
+    if base_samples < 2:
+        raise ValueError("Native residuals require base_samples >= 2")
+    # Prefer 4 (exact 50/50 Sobol class A/B balance for adaptive sampling and 16x-64x bg savings at 64-256 spp).
+    for cand in (4, 8, 2, 1):
+        if cand < base_samples and base_samples % cand == 0:
+            return cand
+    return 1
+
+
+def _make_gpu_cache_key_128(key_material: str) -> tuple[int, int]:
+    digest = hashlib.blake2b(key_material.encode("utf-8"), digest_size=16).digest()
+    lo, hi = struct.unpack("<QQ", digest)
+    return int(lo), int(hi)
+
+
+def _needs_auto_tile_disable(scene: bpy.types.Scene, width: int, height: int) -> bool:
+    """Return True only if Cycles' auto-tiling would actually split width x height into >1 tile."""
+    if not bool(getattr(scene.cycles, "use_auto_tile", False)):
+        return False
+    tile_size = max(1, int(getattr(scene.cycles, "tile_size", 2048)))
+    return (int(width) * int(height)) > (tile_size * tile_size)
+
+
+def _native_gpu_block_render(
+    scene: bpy.types.Scene,
+    tmpdir: str,
+    fallback_exr_path: str,
+    total: int,
+    block: int,
+    first: int,
+    roi: tuple[int, int, int, int],
+    *,
+    cache_key_lo: int,
+    cache_key_hi: int,
+    entry: _BaseFrameEntry | None,
+    save_gbuf: bool,
+    allow_adaptive: bool,
+    allow_lightgroups: bool = True,
+    clear_gpu_cache: bool = False,
+    persist_shm_copy: bool = False,
+) -> tuple[np.ndarray, float, dict[str, Any]]:
+    """Run Patch 0046 GPU-resident correlated residual capture or replay with zero CPU film copies.
+
+    Uses a 96-byte header-only anonymous fd (`ARB2`) for request/receipt exchange while the
+    float4 control variate and denoising G-buffers stay resident in Metal GPU VRAM.
+    """
+    global _GPU_CACHE_CLEAR_PENDING
+    width, height = int(scene.render.resolution_x), int(scene.render.resolution_y)
+    if "ALBEDO_RESIDUAL_FD" in os.environ or threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Native residuals require exclusive access to the Blender main thread")
+    if allow_adaptive:
+        raise ValueError(
+            "Native GPU correlated residuals do not support adaptive_sampling"
+        )
+    if bool(scene.render.film_transparent):
+        raise ValueError(
+            "Native GPU correlated residuals do not support film_transparent"
+        )
+    if (
+        not save_gbuf
+        and len(scene.view_layers) == 1
+        and bool(getattr(getattr(scene.view_layers[0], "cycles", None), "denoising_store_passes", False))
+    ):
+        raise ValueError(
+            "Native GPU correlated residuals require save_gbuf when denoising_store_passes is enabled"
+        )
+
+    replay = entry is not None
+    mode = 2 if replay else 1
+    # Never advertise persisted SHM control on replay unless a real, matching, finite float32 (H,W,4) exists.
+    effective_persist = (
+        bool(persist_shm_copy and _has_valid_persisted_control(entry, height, width))
+        if replay
+        else bool(persist_shm_copy)
+    )
+    req_flags = 0
+    if save_gbuf:
+        req_flags |= _RES_FLAG_SAVE_GBUFFERS
+    if allow_lightgroups:
+        req_flags |= _RES_FLAG_ALLOW_LIGHTGROUPS
+    if effective_persist:
+        req_flags |= _RES_FLAG_PERSIST_SHM_COPY
+    if not replay and (clear_gpu_cache or _GPU_CACHE_CLEAR_PENDING):
+        req_flags |= _RES_FLAG_CLEAR_GPU_CACHE
+
+    in_seed = int(entry.block_seed) if entry is not None else int(scene.cycles.seed)
+    payload_bytes = (width * height * 16) if effective_persist else 0
+
+    with tempfile.TemporaryFile(mode="w+b", buffering=0) as fd_file:
+        fd_file.truncate(_NATIVE_V2_HEADER.size + payload_bytes)
+        fd_file.write(
+            _NATIVE_V2_HEADER.pack(
+                _NATIVE_MAGIC_V2,
+                mode,
+                width,
+                height,
+                total,
+                block,
+                first,
+                int(roi[0]),
+                int(roi[1]),
+                int(roi[2]),
+                int(roi[3]),
+                0,  # progress
+                in_seed,
+                req_flags,
+                0,  # status_flags
+                0,  # gpu_kernel_us
+                cache_key_lo,
+                cache_key_hi,
+                0,  # cache_vram_kb
+                0,  # block_samples_traced
+                0,  # reserved
+            )
+        )
+        if replay and effective_persist and entry is not None and entry.control is not None:
+            np.ascontiguousarray(entry.control, dtype=np.float32).tofile(fd_file)
+
+        os.environ["ALBEDO_RESIDUAL_FD"] = str(fd_file.fileno())
+        try:
+            image, elapsed_ms = _render_linear_via_shm(
+                scene,
+                tmpdir,
+                fallback_exr_path,
+                allow_rerender_fallback=False,
+            )
+        finally:
+            os.environ.pop("ALBEDO_RESIDUAL_FD", None)
+
+        fd_file.seek(0)
+        ack = _NATIVE_V2_HEADER.unpack(fd_file.read(_NATIVE_V2_HEADER.size))
+        (
+            ack_magic,
+            ack_mode,
+            ack_w,
+            ack_h,
+            ack_total,
+            ack_block,
+            ack_first,
+            ack_x0,
+            ack_y0,
+            ack_x1,
+            ack_y1,
+            ack_progress,
+            ack_seed,
+            _ack_req_flags,
+            ack_status,
+            ack_gpu_us,
+            ack_key_lo,
+            ack_key_hi,
+            ack_vram_kb,
+            ack_traced,
+            ack_reserved,
+        ) = ack
+
+        base_header_ok = (
+            ack_magic == _NATIVE_MAGIC_V2
+            and ack_mode == mode
+            and ack_w == width
+            and ack_h == height
+            and ack_total == total
+            and ack_block == block
+            and ack_first == first
+            and (ack_x0, ack_y0, ack_x1, ack_y1) == tuple(int(v) for v in roi)
+            and ack_key_lo == cache_key_lo
+            and ack_key_hi == cache_key_hi
+            and ack_reserved == 0
+        )
+        if replay and base_header_ok and (ack_status & _RES_STATUS_CACHE_MISS) != 0:
+            raise _NativeGpuCacheMissError(
+                "GPU residual anchor missing or evicted in device VRAM cache"
+            )
+        ok_header = (
+            base_header_ok
+            and (ack_status & _RES_STATUS_CACHE_MISS) == 0
+            and (ack_status & _RES_STATUS_FINALIZED) != 0
+            and (ack_status & _RES_STATUS_GPU_RESIDENT) != 0
+        )
+        if not ok_header:
+            raise RuntimeError(
+                "GPU correlated residual incomplete. Requires patch 0046 and one Metal GPU"
+            )
+        if image.shape != (height, width, 3) or not np.isfinite(image).all():
+            raise RuntimeError("Invalid GPU residual output film")
+
+        if (req_flags & _RES_FLAG_CLEAR_GPU_CACHE) != 0:
+            _GPU_CACHE_CLEAR_PENDING = False
+
+        persisted_ctrl: np.ndarray | None = None
+        if not replay and effective_persist:
+            persisted_ctrl = np.ascontiguousarray(
+                np.fromfile(fd_file, dtype=np.float32).reshape(height, width, 4),
+                dtype=np.float32,
+            )
+            if not np.isfinite(persisted_ctrl).all():
+                raise RuntimeError("Invalid persisted GPU residual control variate")
+
+        receipt = {
+            "seed": int(ack_seed),
+            "progress": int(ack_progress),
+            "samples_traced": int(ack_traced) if ack_traced > 0 else int(ack_progress),
+            "gpu_kernel_ms": float(ack_gpu_us) / 1000.0,
+            "cache_vram_kb": int(ack_vram_kb),
+            "gbuf_active": bool(ack_status & _RES_STATUS_GBUF_ACTIVE),
+            "adaptive_active": bool(ack_status & _RES_STATUS_ADAPTIVE_ACTIVE),
+            "lightgroup_scaled": bool(ack_status & _RES_STATUS_LIGHTGROUP_SCALED),
+            "gpu_cache_hit": bool(ack_status & _RES_STATUS_CACHE_HIT),
+            "early_converged": bool(ack_status & _RES_STATUS_EARLY_CONVERGED),
+            "persisted_control": persisted_ctrl,
+        }
+        return image, elapsed_ms, receipt
 
 
 def _native_block_render(
@@ -3117,11 +4327,12 @@ def _native_block_render(
     roi: tuple[int, int, int, int],
     entry: _BaseFrameEntry | None,
 ) -> tuple[np.ndarray, float, np.ndarray | None, int]:
+    """Legacy Wave 9 ARB1 fd-payload residual path kept for backward compatibility."""
     width, height = scene.render.resolution_x, scene.render.resolution_y
     if "ALBEDO_RESIDUAL_FD" in os.environ or threading.current_thread() is not threading.main_thread():
         raise RuntimeError("Native residuals require exclusive access to the Blender main thread")
     replay = entry is not None
-    request = (0x41524231, 2 if replay else 1, width, height, total, block, first, *roi)
+    request = (_NATIVE_MAGIC_V1, 2 if replay else 1, width, height, total, block, first, *roi)
     with tempfile.TemporaryFile(mode="w+b", buffering=0) as payload:
         payload.truncate(_NATIVE_HEADER.size + width * height * 12)
         payload.write(_NATIVE_HEADER.pack(*request, 0, entry.block_seed if entry else 0))
@@ -3137,7 +4348,7 @@ def _native_block_render(
         payload.seek(0)
         ack = _NATIVE_HEADER.unpack(payload.read(_NATIVE_HEADER.size))
         if ack[:-2] != request or ack[-2] != total:
-            raise RuntimeError("Native residual render incomplete. Requires patch 0040 and one Metal GPU")
+            raise RuntimeError("Native residual render incomplete. Requires patch 0040/0046 and one Metal GPU")
         if image.shape != (height, width, 3) or not np.isfinite(image).all():
             raise RuntimeError("Invalid native residual film")
         control = None
@@ -3148,79 +4359,371 @@ def _native_block_render(
         return image, elapsed, control, ack[-1]
 
 
-def _native_bounds(scene: bpy.types.Scene, deps: Any, names: list[str]) -> list[Any]:
-    return [
-        compute_object_world_aabb(obj, deps)
-        for name in names
-        if (obj := scene.objects.get(name)) is not None and not obj.hide_render
-    ]
+def _collect_affected_hierarchy(scene: bpy.types.Scene, names: list[str]) -> list[str]:
+    """Expand edited object names to include all visible descendant objects (e.g. car wheels/headlights)."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    stack: list[bpy.types.Object] = []
+    for name in names:
+        obj = scene.objects.get(name)
+        if obj is not None:
+            stack.append(obj)
+    while stack:
+        cur = stack.pop()
+        if cur.name in seen:
+            continue
+        seen.add(cur.name)
+        if not cur.hide_render:
+            ordered.append(cur.name)
+        for child in getattr(cur, "children", ()):
+            if child is not None and child.name not in seen and scene.objects.get(child.name) is not None:
+                stack.append(child)
+    return ordered
+
+
+def _native_bounds(scene: bpy.types.Scene, deps: Any, names: list[str]) -> list[tuple[list[float], list[float]]]:
+    expanded = _collect_affected_hierarchy(scene, names)
+    out: list[tuple[list[float], list[float]]] = []
+    for name in expanded:
+        obj = scene.objects.get(name)
+        if obj is None or obj.hide_render or obj.type not in _GEOM_TYPES:
+            continue
+        try:
+            out.append(compute_object_world_aabb(obj, deps))
+        except Exception:
+            pass
+    return out
+
+
+def _native_bounds_by_object(
+    scene: bpy.types.Scene,
+    deps: Any,
+    names: list[str],
+) -> dict[str, list[tuple[list[float], list[float]]]]:
+    result: dict[str, list[tuple[list[float], list[float]]]] = {}
+    for root_name in names:
+        b = _native_bounds(scene, deps, [root_name])
+        if b:
+            result[root_name] = b
+    return result
 
 
 def _validate_native_ops(
-    scene: bpy.types.Scene, cam: bpy.types.Object, ops: list[dict[str, Any]], apply_edit: bool,
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object,
+    ops: list[dict[str, Any]],
+    apply_edit: bool,
 ) -> None:
-    """Validate the whole transaction before routing. Only reversible edits are eligible."""
+    """Validate GPU residual transactions while allowing real city-scene geometry & material edits."""
     if len(scene.view_layers) != 1 or not scene.view_layers[0].use:
         raise ValueError("Native residuals require one enabled view layer")
+    _ = (cam, apply_edit)
     for op in ops:
         if not isinstance(op, dict):
             raise ValueError("Each native edit must be an object")
         kind = str(op.get("op") or op.get("type") or "").strip()
-        keys = set(op) - {"op", "type", "object"}
-        if kind == "set_material_pbr":
-            if "object" in op or not keys <= {"material", "base_color", "roughness", "metallic"}:
-                raise ValueError("Native paint supports color, roughness and metallic without slot changes")
-            # Avoid renaming a material, changing ownership or adding shader nodes on preview.
-            name = get_scene_mat_map(scene).get(str(op.get("material", "")))
-            mat = bpy.data.materials.get(name) if name else None
-            owner = scene.get("_albedo_owner_tag")
-            if (mat is None or not owner or mat.get("_albedo_owner_tag") != owner
-                    or mat.node_tree is None or is_material_used_by_other_scene(mat, scene)):
-                raise ValueError("Native paint requires an existing session-owned material")
-            nodes = mat.node_tree.nodes
-            shader = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
-            output = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
-            if (shader is None or output is None or not output.inputs["Surface"].is_linked
-                    or output.inputs["Surface"].links[0].from_node != shader
-                    or any(shader.inputs[s].is_linked for s in ("Base Color", "Roughness", "Metallic"))):
-                raise ValueError("Native paint requires an existing directly connected, constant Principled shader")
+        if not kind:
+            raise ValueError("Each native edit must specify 'op'")
+        if kind in ("set_transform", "delete_object", "set_light"):
+            oname = str(op.get("object", ""))
+            if not oname or resolve_scene_object(scene, oname) is None:
+                raise ValueError(f"Native residual edit references missing object '{oname}'")
+        elif kind == "set_material_pbr":
+            mname = str(op.get("material", ""))
+            if not mname and not op.get("object"):
+                raise ValueError("Native material edit requires 'material' or 'object'")
+        elif kind in ("create_primitive", "create_mesh_bulk", "set_camera"):
             continue
-        obj = scene.objects.get(str(op.get("object", "")))
-        if obj is None or len(obj.users_scene) != 1:
-            raise ValueError("Native edits require an exact, scene-private object")
-        if kind == "set_transform" and obj.type == "MESH":
-            if not keys <= {"location", "rotation", "rotation_euler", "scale"}:
-                raise ValueError("Native transforms support only position, rotation and scale")
+        elif kind == "set_fcurve_bulk":
+            raise ValueError(
+                "Unsupported native residual op 'set_fcurve_bulk' (animation FCurve rollback is not supported)"
+            )
+        else:
+            raise ValueError(f"Unsupported native residual op '{kind}'")
+
+
+def _is_opaque_material_repaint_only(ops: list[dict[str, Any]]) -> bool:
+    """True when all ops only repaint opaque PBR channels (direct shadow footprint unchanged)."""
+    if not ops:
+        return False
+    for op in ops:
+        kind = str(op.get("op") or op.get("type") or "").strip()
+        if kind != "set_material_pbr":
+            return False
+        if not set(op.keys()).issubset(_OPAQUE_REPAINT_KEYS):
+            return False
+    return True
+
+
+def _detect_local_ground_z(
+    scene: bpy.types.Scene,
+    deps: Any,
+    bounds: list[tuple[list[float], list[float]]],
+    excluded_names: set[str],
+) -> float:
+    """Estimate the supporting road/floor Z directly beneath edited objects (never city-wide global min)."""
+    if not bounds:
+        return _detect_ground_z(scene, deps)
+
+    min_x = min(lo[0] for lo, _ in bounds)
+    max_x = max(hi[0] for _, hi in bounds)
+    min_y = min(lo[1] for lo, _ in bounds)
+    max_y = max(hi[1] for _, hi in bounds)
+    obj_min_z = min(lo[2] for lo, _ in bounds)
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+
+    # 1. Downward ray probes right beneath the edited objects (ignoring edited meshes themselves).
+    probe_xy = [
+        (cx, cy),
+        (min_x, min_y),
+        (max_x, min_y),
+        (min_x, max_y),
+        (max_x, max_y),
+    ]
+    ray_hits: list[float] = []
+    ray_cast = getattr(scene, "ray_cast", None)
+    if callable(ray_cast) and deps is not None:
+        down = Vector((0.0, 0.0, -1.0))
+        for px, py in probe_xy:
+            z_cur = obj_min_z + 0.08
+            rem = 8.0
+            for _hop in range(4):
+                try:
+                    hit, loc, _norm, _idx, hit_obj, _mat = ray_cast(
+                        deps, Vector((px, py, z_cur)), down, distance=rem
+                    )
+                except Exception:
+                    break
+                if not hit:
+                    break
+                hit_name = getattr(hit_obj, "name", "") if hit_obj is not None else ""
+                if hit_name not in excluded_names:
+                    if loc.z <= obj_min_z + 0.15:
+                        ray_hits.append(float(loc.z))
+                    break
+                step = max(0.02, z_cur - float(loc.z) + 0.02)
+                z_cur -= step
+                rem -= step
+                if rem <= 0.05:
+                    break
+
+    if ray_hits:
+        return float(np.median(ray_hits))
+
+    # 2. Fallback: supporting meshes whose XY footprint overlaps the edited objects' XY bounds.
+    pad_xy = 1.5
+    support_zs: list[float] = []
+    for obj in scene.objects:
+        if obj.type != "MESH" or obj.hide_render or obj.hide_viewport or obj.name in excluded_names:
             continue
-        # Camera and light fallbacks have their own preview undo. Do not allow
-        # a mixed batch, creation, data copies or a persistent mutation through them.
-        if len(ops) != 1 or apply_edit or obj.data is None or obj.data.users != 1:
-            raise ValueError("Native camera and light edits require a single private preview with apply_edit=false")
-        if kind in ("set_camera", "set_transform") and obj == cam and cam == scene.camera:
-            allowed = {"location", "rotation", "rotation_euler"}
-            if kind == "set_camera":
-                allowed.update(("target", "lens", "sensor_width"))
-            if keys <= allowed:
+        try:
+            lo, hi = compute_object_world_aabb(obj, deps)
+        except Exception:
+            continue
+        if hi[0] < min_x - pad_xy or lo[0] > max_x + pad_xy or hi[1] < min_y - pad_xy or lo[1] > max_y + pad_xy:
+            continue
+        if lo[2] <= obj_min_z + 0.15 and hi[2] <= obj_min_z + 0.35:
+            support_zs.append(float(hi[2]))
+
+    if support_zs:
+        return max(obj_min_z - 5.0, min(obj_min_z, max(support_zs)))
+    return float(obj_min_z)
+
+
+def _planar_reflection_hull_points(
+    cam: bpy.types.Object,
+    deps: Any,
+    bounds: list[tuple[list[float], list[float]]],
+    ground_z: float,
+) -> list[Vector]:
+    """Project physically bounded planar wet-puddle / floor reflection footprints onto z = ground_z."""
+    ev_cam = cam.evaluated_get(deps) if deps is not None else cam
+    cam_pos = ev_cam.matrix_world.translation
+    if cam_pos.z <= ground_z + 1e-3:
+        return []
+
+    cam_h = float(cam_pos.z - ground_z)
+    pts: list[Vector] = []
+    for lo, hi in bounds:
+        if lo[2] - ground_z > 3.0:
+            continue
+        obj_h = max(0.5, min(float(hi[2] - ground_z), 3.0))
+        max_reach = max(4.0, 2.5 * obj_h)
+        min_x, max_x = float(lo[0]), float(hi[0])
+        min_y, max_y = float(lo[1]), float(hi[1])
+        sample_pts = list(_aabb_corners(lo, hi))
+        # Include lower-band points (~1m above road) so tall facades still capture nearby wet-puddle streaks.
+        z_band = min(float(hi[2]), ground_z + min(1.0, obj_h))
+        if z_band > ground_z + 0.05:
+            for sx in (min_x, max_x):
+                for sy in (min_y, max_y):
+                    sample_pts.append(Vector((sx, sy, z_band)))
+        for c in sample_pts:
+            dz = min(max(0.0, float(c.z - ground_z)), 2.5)
+            if dz <= 1e-4:
                 continue
-        if kind == "set_light" and obj.type == "LIGHT" and keys <= {"energy", "color"}:
+            # Intersect camera -> mirrored point with z = ground_z so close objects never clip behind camera.
+            t = cam_h / (cam_h + dz)
+            rx = float(cam_pos.x) + t * (float(c.x) - float(cam_pos.x))
+            ry = float(cam_pos.y) + t * (float(c.y) - float(cam_pos.y))
+            dx = max(0.0, min_x - rx, rx - max_x)
+            dy = max(0.0, min_y - ry, ry - max_y)
+            if math.hypot(dx, dy) <= max_reach:
+                pts.append(Vector((rx, ry, ground_z)))
+    return pts
+
+
+def _dominant_shadow_hull_points(
+    scene: bpy.types.Scene,
+    deps: Any,
+    bounds: list[tuple[list[float], list[float]]],
+    ground_z: float,
+) -> list[Vector]:
+    """Project bounded direct shadow hull per-AABB using physical W/m^2 irradiance ranking.
+
+    Evaluates physical incident irradiance (W/m^2) per bounding box so distant low-angle streetlamps
+    in dense city scenes never explode the ROI across the viewport; faint distant shadows remain
+    strictly unbiased via the global paired Sobol block.
+    """
+    if not bounds:
+        return []
+
+    lights: list[tuple[str, float, Vector, Vector, float]] = []
+    for lobj in scene.objects:
+        if lobj.type != "LIGHT" or lobj.hide_render or lobj.hide_viewport or lobj.data is None:
             continue
-        raise ValueError("Unsupported native edit or irreversible property")
+        energy = float(getattr(lobj.data, "energy", 0.0))
+        if energy <= 1e-4:
+            continue
+        ev_l = lobj.evaluated_get(deps) if deps is not None else lobj
+        ltype = str(lobj.data.type)
+        lpos = ev_l.matrix_world.translation
+        ldir = (ev_l.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        spot_cos = math.cos(0.5 * float(getattr(lobj.data, "spot_size", math.pi))) if ltype == "SPOT" else -1.0
+        lights.append((ltype, energy, lpos, ldir, spot_cos))
+
+    if not lights:
+        return []
+
+    pts: list[Vector] = []
+    for lo, hi in bounds:
+        box_h = max(0.5, float(hi[2]) - ground_z)
+        max_shadow_reach = min(10.0, max(3.0, 3.5 * box_h))
+        min_x, max_x = float(lo[0]), float(hi[0])
+        min_y, max_y = float(lo[1]), float(hi[1])
+        box_center = Vector((0.5 * (min_x + max_x), 0.5 * (min_y + max_y), 0.5 * (float(lo[2]) + float(hi[2]))))
+
+        scored: list[tuple[float, str, Vector, Vector]] = []
+        for ltype, energy, lpos, ldir, spot_cos in lights:
+            if ltype == "SUN":
+                if ldir.z >= -0.15:
+                    continue
+                irrad = energy * max(0.0, -float(ldir.z))
+            else:
+                delta = box_center - lpos
+                dist2 = max(1.0, float(delta.length_squared))
+                ray_c = delta / math.sqrt(dist2)
+                if ray_c.z >= -0.10:
+                    continue
+                if ltype == "SPOT" and float(ray_c.dot(ldir)) < spot_cos - 0.1:
+                    continue
+                if ltype == "AREA":
+                    cos_emit = max(0.0, float(ray_c.dot(ldir)))
+                    if cos_emit <= 0.05:
+                        continue
+                    irrad = (energy / (math.pi * dist2)) * max(0.0, -float(ray_c.z)) * cos_emit
+                else:
+                    irrad = (energy / (4.0 * math.pi * dist2)) * max(0.0, -float(ray_c.z))
+            scored.append((irrad, ltype, lpos, ldir))
+
+        if not scored:
+            continue
+        scored.sort(key=lambda item: item[0], reverse=True)
+        dom_irrad = scored[0][0]
+        selected = [item for item in scored[:4] if item[0] >= 0.05 * dom_irrad]
+
+        for _irrad, ltype, lpos, ldir in selected:
+            for c in _aabb_corners(lo, hi):
+                if c.z <= ground_z + 1e-4:
+                    continue
+                if ltype == "SUN":
+                    ray_d = ldir
+                else:
+                    ray_d = c - lpos
+                    if ray_d.length < 1e-5:
+                        continue
+                    ray_d = ray_d.normalized()
+                if ray_d.z >= -0.15:
+                    continue
+                t = (ground_z - c.z) / ray_d.z
+                if t <= 0.0:
+                    continue
+                hit = c + ray_d * t
+                dx = max(0.0, min_x - float(hit.x), float(hit.x) - max_x)
+                dy = max(0.0, min_y - float(hit.y), float(hit.y) - max_y)
+                if math.hypot(dx, dy) <= max_shadow_reach:
+                    pts.append(hit)
+    return pts
+
+
+def _align_roi_px(
+    roi_px: tuple[int, int, int, int],
+    width: int,
+    height: int,
+    align: int = _NATIVE_ROI_ALIGN_PX,
+) -> tuple[tuple[int, int, int, int], list[float], float]:
+    x0, y0, x1, y1 = roi_px
+    a = max(1, int(align))
+    ax0 = max(0, (x0 // a) * a)
+    ay0 = max(0, (y0 // a) * a)
+    ax1 = min(width, ((x1 + a - 1) // a) * a)
+    ay1 = min(height, ((y1 + a - 1) // a) * a)
+    if ax1 <= ax0:
+        ax1 = min(width, ax0 + 1)
+    if ay1 <= ay0:
+        ay1 = min(height, ay0 + 1)
+    frac = float((ax1 - ax0) * (ay1 - ay0)) / float(max(1, width * height))
+    ndc = [
+        round(ax0 / width, 5),
+        round(ay0 / height, 5),
+        round(ax1 / width, 5),
+        round(ay1 / height, 5),
+    ]
+    return (ax0, ay0, ax1, ay1), ndc, frac
 
 
 def _native_roi(
-    scene: bpy.types.Scene, cam: bpy.types.Object, deps: Any, bounds: list[Any],
-    width: int, height: int, params: dict[str, Any], pad: float,
+    scene: bpy.types.Scene,
+    cam: bpy.types.Object,
+    deps: Any,
+    bounds: list[Any],
+    width: int,
+    height: int,
+    params: dict[str, Any],
+    pad: float,
+    *,
+    excluded_names: set[str] | None = None,
+    include_shadow_hull: bool = True,
 ) -> tuple[tuple[int, int, int, int], list[float], float]:
-    # The ground mirror and projected shadow hull are variance predictors only.
-    # Unpredicted indirect changes always retain paired full-frame support.
+    """Project tight city-ready ROI covering edited geometry + local wet-puddle reflection + dominant shadow.
+
+    Unpredicted indirect bounce changes outside the ROI always remain strictly unbiased through
+    the full-frame paired Sobol control variate.
+    """
     points = [p for lo, hi in bounds for p in _aabb_corners(lo, hi)]
     if points:
         ground = params.get("ground_z")
-        z = _detect_ground_z(scene, deps) if ground is None else float(ground)
-        mirrors = [Vector((p.x, p.y, 2 * z - p.z)) for p in points]
-        points.extend(mirrors)
-        points.extend(_shadow_hull_points(scene, deps, bounds, z))
-    return _project_roi_px(scene, cam, points, width, height, pad)
+        z = (
+            _detect_local_ground_z(scene, deps, bounds, excluded_names or set())
+            if ground is None
+            else float(ground)
+        )
+        points.extend(_planar_reflection_hull_points(cam, deps, bounds, z))
+        if include_shadow_hull:
+            points.extend(_dominant_shadow_hull_points(scene, deps, bounds, z))
+    raw_px, _raw_ndc, _raw_frac = _project_roi_px(scene, cam, points, width, height, pad)
+    return _align_roi_px(raw_px, width, height, align=_NATIVE_ROI_ALIGN_PX)
 
 
 def render_residual_edit(
@@ -3232,7 +4735,17 @@ def render_residual_edit(
     apply_ir_fn: Callable[[bpy.types.Scene, list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute edit-aware incremental rendering (`new = base + Δ`) with strict unbiased routing."""
+    global _GPU_CACHE_CLEAR_PENDING
     t_wall0 = time.perf_counter()
+    had_entry_owner_tag = False
+    entry_owner_tag: Any = None
+    try:
+        if "_albedo_owner_tag" in scene:
+            had_entry_owner_tag = True
+            entry_owner_tag = scene["_albedo_owner_tag"]
+    except TypeError:
+        entry_owner_tag = scene.get("_albedo_owner_tag") if hasattr(scene, "get") else None
+        had_entry_owner_tag = entry_owner_tag is not None
     depsgraph = activate_scene(scene)
     cam = resolve_camera(scene, params.get("camera"))
     if cam is None:
@@ -3243,6 +4756,24 @@ def render_residual_edit(
         ops = []
     if not isinstance(ops, list):
         raise ValueError("render.residual_edit requires 'ops' to be a list")
+
+    # Pre-dispatch guards (#7, #11): reject irreversible animation ops and transparent-film RGB
+    # exports BEFORE native-vs-fallback dispatch so auto/fallback modes never mutate animation
+    # or export opaque alpha=1.0 frames.
+    for op in ops:
+        if not isinstance(op, dict):
+            raise ValueError("Each op in 'ops' must be a JSON object")
+        op_name = str(op.get("op") or op.get("type") or "").strip()
+        if op_name == "set_fcurve_bulk":
+            raise ValueError(
+                "render.residual_edit does not support 'set_fcurve_bulk' "
+                "(animation FCurve mutations cannot be rolled back on preview or error)"
+            )
+    if bool(scene.render.film_transparent):
+        raise ValueError(
+            "render.residual_edit does not support film_transparent=True "
+            "(incremental residual pipeline is RGB-only and does not preserve alpha)"
+        )
 
     raw_res = params.get("res") or (512, 384)
     res_x, res_y = int(raw_res[0]), int(raw_res[1])
@@ -3259,17 +4790,30 @@ def render_residual_edit(
         else (params["samples"] if params.get("samples") is not None else max(4, base_samples // 4))
     )
     residual_samples = max(1, int(raw_res_spp))
-    if params.get("bg_samples") is None:
+    raw_bg_param = params.get("bg_samples")
+    if raw_bg_param is None:
         bg_samples = max(1, min(4, residual_samples // 4))
     else:
-        bg_samples = max(0, int(params["bg_samples"]))
+        bg_samples = max(0, int(raw_bg_param))
     seed_base = int(params.get("seed_base", 101))
     seed_pair = int(params.get("seed_pair", 7331))
     if seed_pair == seed_base:
         seed_pair += 1009
+    explicit_halo_pad = params.get("halo_pad") is not None
     halo_pad = float(params.get("halo_pad", 0.08))
     use_shadow_hull = bool(params.get("shadow_hull", True))
     want_denoise = bool(params.get("denoise", False))
+    denoiser_mode = str(params.get("denoiser") or "auto").strip().lower()
+    use_adaptive = bool(params.get("adaptive_sampling", False))
+    adaptive_threshold = float(params.get("adaptive_threshold", 0.01))
+    preserve_clamping = bool(params.get("preserve_scene_clamping", False))
+    clamp_direct = _canonical_clamp_f32(
+        params.get("clamp_direct", scene.cycles.sample_clamp_direct if preserve_clamping else 0.0)
+    )
+    clamp_indirect = _canonical_clamp_f32(
+        params.get("clamp_indirect", scene.cycles.sample_clamp_indirect if preserve_clamping else 0.0)
+    )
+    persist_shm_copy = bool(params.get("persist_shm_copy", False))
     apply_edit = bool(params.get("apply_edit", True))
     compare_ref = bool(params.get("compare_ref", False))
     ref_samples = max(1, int(params.get("ref_samples", base_samples)))
@@ -3284,16 +4828,118 @@ def render_residual_edit(
 
     do_apply = apply_ir_fn or (lambda sc, op_list: _default_apply_ir(sc, ops=op_list, allow_exec_safe=allow_exec_safe))
 
-    native = params.get("native_residual") is True
+    actual_dev = "metal" if (device_mode != "cpu" and is_metalrt_active()) else "cpu"
+    seq_ed = getattr(scene, "sequence_editor", None)
+    has_vse_strips = bool(
+        seq_ed is not None
+        and (
+            len(getattr(seq_ed, "strips", ()) or ()) > 0
+            or len(getattr(seq_ed, "sequences", ()) or ()) > 0
+        )
+    )
+    film_transparent = bool(scene.render.film_transparent)
+    denoising_store_passes = (
+        len(scene.view_layers) == 1
+        and bool(getattr(getattr(scene.view_layers[0], "cycles", None), "denoising_store_passes", False))
+    )
+
+    native_param = params.get("native_residual")
+    if native_param is None and params.get("gpu_residual") is not None:
+        native_param = params.get("gpu_residual")
+    if native_param is True:
+        native = True
+        native_explicit = True
+    elif native_param is False:
+        native = False
+        native_explicit = False
+    elif str(native_param or "").strip().lower() == "auto":
+        native = (
+            actual_dev == "metal"
+            and use_cache
+            and base_samples >= 4
+            and res_x * res_y <= 4194304
+            and not use_adaptive
+            and not film_transparent
+            and not (denoising_store_passes and not want_denoise)
+            and not scene.render.use_multiview
+            and len(scene.view_layers) == 1
+            and scene.view_layers[0].use
+            and not getattr(scene.view_layers[0], "samples", 0)
+            and not scene.cycles.use_sample_subset
+            and not scene.cycles.time_limit
+            and not has_vse_strips
+        )
+        native_explicit = False
+    else:
+        native = False
+        native_explicit = False
+
+    requested_blk = params.get("block_index")
+    req_first: int | None = None
     if native:
-        _validate_native_ops(scene, cam, ops, apply_edit)
+        try:
+            _validate_native_ops(scene, cam, ops, apply_edit)
+            if use_adaptive:
+                raise ValueError(
+                    "Native GPU correlated residuals do not support adaptive_sampling; "
+                    "disable adaptive_sampling for unbiased paired block replay"
+                )
+            if film_transparent:
+                raise ValueError(
+                    "Native GPU correlated residuals do not support film_transparent "
+                    "until RGBA capture and export are preserved"
+                )
+            if denoising_store_passes and not want_denoise:
+                raise ValueError(
+                    "Native GPU correlated residuals do not support denoising_store_passes when denoise=False"
+                )
+            if (
+                res_x * res_y > 4194304
+                or scene.render.use_multiview
+                or len(scene.view_layers) != 1
+                or not scene.view_layers[0].use
+                or getattr(scene.view_layers[0], "samples", 0)
+                or scene.cycles.use_sample_subset
+                or scene.cycles.time_limit
+                or not use_cache
+                or has_vse_strips
+            ):
+                raise ValueError(
+                    "GPU correlated residuals require a cached single-layer frame up to 4 Mpx without time_limit"
+                )
+            bg_samples = _pick_native_bg_samples(base_samples, raw_bg_param)
+            max_native_blocks = base_samples // bg_samples
+            if requested_blk is not None:
+                if type(requested_blk) is not int or not (0 <= requested_blk < max_native_blocks):
+                    raise ValueError(
+                        f"block_index must be in [0, {max_native_blocks}) for "
+                        f"base_samples={base_samples}, bg_samples={bg_samples}"
+                    )
+                req_first = requested_blk * bg_samples
+            _resolve_denoiser_env(want_denoise, denoiser_mode, actual_dev)
+        except ValueError:
+            if native_explicit:
+                raise
+            native = False
+            req_first = None
+        if native and not explicit_halo_pad:
+            halo_pad = _NATIVE_DEFAULT_HALO_PAD
+
     op_kind, route_reason, affected_objs, modified_lights = _classify_ops(scene, cam, ops)
     block_first: int | None = None
     pending_undo: _SceneUndoState | None = None
+    pending_cache_commit: Callable[[], None] | None = None
+    committed_active_camera: bpy.types.Object | None = None
+    has_committed_active_camera = False
     shm_info: dict[str, Any] | None = None
     outputs_ready = False
-    if native and ops and ops[0].get("object") == cam.name:
-        op_kind, route_reason = "camera_cut", "Camera edited. Discard paired samples"
+    if native and ops and any(
+        resolve_scene_object(scene, str(op.get("object", ""))) == cam
+        for op in ops
+        if isinstance(op, dict) and op.get("object")
+    ):
+        op_kind, route_reason = "camera_cut", "Camera edited; hard-invalidating GPU residual cache"
+
     pre_cam_digest = _compute_camera_digest(cam, depsgraph)
     pre_scene_digest = _compute_scene_digest(
         scene,
@@ -3302,18 +4948,11 @@ def render_residual_edit(
         include_light_radiance=True,
         scene_revision=int(scene_revision),
     )
-    actual_dev = "metal" if (device_mode != "cpu" and is_metalrt_active()) else "cpu"
 
     tmpdir = tempfile.mkdtemp(prefix="albedo_inc_res_")
     saved_cycles = _snapshot_cycles_state(scene)
-    if native:
-        saved_tile = scene.cycles.use_auto_tile
-        saved_persistent = scene.render.use_persistent_data
-        saved_scramble = {
-            prop: getattr(scene.cycles, prop)
-            for prop in ("auto_scrambling_distance", "scrambling_distance")
-            if hasattr(scene.cycles, prop)
-        }
+    toggled_auto_tile = False
+    saved_tile = scene.cycles.use_auto_tile
     base_cache_hit = False
     base_render_ms = 0.0
     residual_old_ms = 0.0
@@ -3327,6 +4966,15 @@ def render_residual_edit(
     basis_render_ms = 0.0
     basis_cache_hit = False
     denoised = False
+    denoiser_backend = "none"
+    gpu_residual_used = False
+    gpu_kernel_ms = 0.0
+    gpu_cache_vram_mb = 0.0
+    gpu_gbuf_preserved = False
+    gpu_cache_hit = False
+    early_converged = False
+    anchor_edit_count = 0
+    work_fraction = 1.0
     tonemap_backend = ""
     roi_px = (0, 0, res_x, res_y)
     roi_ndc = [0.0, 0.0, 1.0, 1.0]
@@ -3336,6 +4984,7 @@ def render_residual_edit(
     est_unclamped: np.ndarray | None = None
     strategy = ""
     applied = False
+    effective_adaptive_min_samples = 0
 
     def _get_or_render_base(target_cam: bpy.types.Object, s_digest: str, c_digest: str) -> tuple[np.ndarray, bool, float, int]:
         nonlocal actual_dev
@@ -3373,107 +5022,439 @@ def render_residual_edit(
 
     try:
         # ------------------------------------------------------------------
-        # Opt-in paired block path. The capture is never chained into another capture.
+        # Wave 10 GPU-Resident Correlated Residual Path (Patch 0046 ARB2)
+        # ------------------------------------------------------------------
         if native and op_kind in ("noop", "local_edit"):
-            if not (1 <= bg_samples < base_samples <= 1048576 and base_samples % bg_samples == 0):
-                raise ValueError("Native bg_samples must be a positive proper divisor of base_samples")
-            if (res_x * res_y > 4194304 or scene.render.film_transparent or scene.render.use_multiview
-                    or len(scene.view_layers) != 1 or getattr(scene.view_layers[0], "samples", 0)
-                    or scene.cycles.use_sample_subset or scene.cycles.time_limit
-                    or not use_cache or getattr(scene, "sequence_editor", None) is not None):
-                raise ValueError("Native residuals require a cached, single-layer opaque fixed-budget frame up to 4 Mpx")
-            scene.cycles.use_auto_tile = False
+            # Only disable auto-tile when tile_size would split this resolution into >1 tile.
+            # Keeping use_auto_tile unchanged avoids tearing down Cycles' persistent Metal session!
+            if _needs_auto_tile_disable(scene, res_x, res_y):
+                scene.cycles.use_auto_tile = False
+                toggled_auto_tile = True
+
             actual_dev = _configure_unbiased_cycles(
-                scene, cam, res_x, res_y, base_samples, seed_base, device_mode, light_tree=True
+                scene,
+                cam,
+                res_x,
+                res_y,
+                base_samples,
+                seed_base,
+                device_mode,
+                light_tree=True,
+                use_denoising=want_denoise,
+                use_adaptive=False,
+                adaptive_threshold=0.0,
+                adaptive_min_samples=0,
+                clamp_direct=clamp_direct,
+                clamp_indirect=clamp_indirect,
             )
             if actual_dev != "metal":
-                raise RuntimeError("Native residuals require Metal")
+                if native_explicit:
+                    raise RuntimeError("GPU correlated residuals require Metal")
+                native = False
+
+        if native and op_kind in ("noop", "local_edit"):
+            env_overrides, denoiser_backend = _resolve_denoiser_env(want_denoise, denoiser_mode, actual_dev)
             seed_pair = seed_base
             residual_samples = base_samples
-            key = ("block-v1", session_id, scene_revision, pre_scene_digest, pre_cam_digest,
-                   scene.frame_current_final, res_x, res_y, base_samples, bg_samples, seed_base,
-                   scene.cycles.sampling_pattern, scene.cycles.film_exposure,
-                   scene.render.pixel_aspect_x, scene.render.pixel_aspect_y)
-            native_key = hashlib.blake2b(repr(key).encode(), digest_size=20).hexdigest()
-            if any(e.session_id == str(session_id) and e.camera_digest != pre_cam_digest
-                   for e in _CACHE._frames.values()):
+            frame_num = float(getattr(scene, "frame_current_final", scene.frame_current))
+            samp_pat = str(getattr(scene.cycles, "sampling_pattern", "TABULATED_SOBOL"))
+            film_exp = float(getattr(scene.cycles, "film_exposure", 1.0))
+            pix_asp = (
+                float(scene.render.pixel_aspect_x),
+                float(scene.render.pixel_aspect_y),
+            )
+            store_dn_passes = bool(
+                scene.view_layers
+                and getattr(getattr(scene.view_layers[0], "cycles", None), "denoising_store_passes", False)
+            )
+
+            def _make_anchor_id(cam_dig: str, dn_backend: str, dev_name: str) -> _GpuAnchorIdentity:
+                return _build_gpu_anchor_identity(
+                    session_id=str(session_id),
+                    camera_digest=cam_dig,
+                    frame_number=frame_num,
+                    res_x=res_x,
+                    res_y=res_y,
+                    base_samples=base_samples,
+                    bg_samples=bg_samples,
+                    seed_base=seed_base,
+                    device=dev_name,
+                    denoised=want_denoise,
+                    denoiser_backend=dn_backend,
+                    denoising_store_passes=store_dn_passes,
+                    adaptive_sampling=False,
+                    adaptive_threshold=0.0,
+                    adaptive_min_samples=0,
+                    clamp_direct=clamp_direct,
+                    clamp_indirect=clamp_indirect,
+                    sampling_pattern=samp_pat,
+                    film_exposure=film_exp,
+                    pixel_aspect=pix_asp,
+                )
+
+            # Invalidate session GPU frames on camera switch.
+            if any(
+                e.session_id == str(session_id) and e.camera_digest != pre_cam_digest
+                for e in _CACHE._frames.values()
+            ):
                 _CACHE.invalidate_session_frames(str(session_id))
-            entry = _CACHE.get_frame(native_key)
-            requested = params.get("block_index")
-            if requested is not None:
-                if type(requested) is not int or not 0 <= requested < base_samples // bg_samples:
-                    raise ValueError("block_index must select a complete background sample block")
-                if entry is not None and requested * bg_samples != entry.block_first:
-                    entry = None
+                _GPU_CACHE_CLEAR_PENDING = True
+
+            max_blocks = base_samples // bg_samples
+            anchor_id = _make_anchor_id(pre_cam_digest, denoiser_backend, actual_dev)
+            entry = _CACHE.find_gpu_anchor(
+                identity=anchor_id,
+                scene_digest=pre_scene_digest,
+                scene_revision=int(scene_revision),
+                block_first=req_first,
+            )
             if entry is None and op_kind == "local_edit" and delta_output_path:
                 raise ValueError("Signed delta export requires a matching native base capture")
+
             base_cache_hit = entry is not None
             if entry is not None:
                 block_first = entry.block_first
-            elif requested is not None:
-                block_first = requested * bg_samples
+                key_lo, key_hi = entry.gpu_cache_key_lo, entry.gpu_cache_key_hi
+                native_key = entry.cache_key
             else:
-                block_first = secrets.randbelow(base_samples // bg_samples) * bg_samples
+                block_first = req_first if req_first is not None else secrets.randbelow(max_blocks) * bg_samples
+                native_key, key_lo, key_hi = _make_gpu_anchor_keys(
+                    anchor_id,
+                    scene_digest=pre_scene_digest,
+                    scene_revision=int(scene_revision),
+                    block_first=block_first,
+                )
+
             t_edit0 = time.perf_counter()
-            if op_kind == "noop":
-                strategy = "native_block_capture"
-                route_reason = "Cache original film and one paired sample block"
-                if entry is None:
-                    est_unclamped, base_render_ms, control, seed = _native_block_render(
-                        scene, os.path.join(tmpdir, "capture.exr"), base_samples, bg_samples,
-                        block_first, roi_px, None,
-                    )
-                    if not _CACHE.put_frame(_BaseFrameEntry(
-                        native_key, str(session_id), pre_scene_digest, pre_cam_digest, res_x, res_y,
-                        base_samples, seed_base, actual_dev, est_unclamped, orig_render_ms=base_render_ms,
-                        control=control, block_first=block_first, block_seed=seed,
-                    )):
-                        raise RuntimeError("Native capture exceeds cache budget")
-                else:
-                    est_unclamped = entry.linear_rgb
-                delta_rgb = np.zeros_like(est_unclamped)
-            else:
-                undo = _capture_undo_state(scene, ops, affected_objs)
-                try:
-                    bounds = _native_bounds(scene, depsgraph, affected_objs)
-                    do_apply(scene, ops)
-                    post = activate_scene(scene)
-                    bounds.extend(_native_bounds(scene, post, affected_objs))
-                    roi_px, roi_ndc, roi_fraction = _native_roi(
-                        scene, cam, post, bounds, res_x, res_y, params, halo_pad
-                    )
-                    cut = pre_cam_digest != _compute_camera_digest(cam, post)
-                    work_fraction = roi_fraction + (1 - roi_fraction) * bg_samples / base_samples
-                    if entry is None or cut or work_fraction >= 0.70:
-                        strategy = "full_rerender_camera_cut" if cut else "full_rerender_native"
-                        route_reason = ("Changed camera" if cut else
-                                        "No matching capture" if entry is None else
-                                        "Predicted paired work at least 70% of full tracing")
-                        if cut:
-                            _CACHE.invalidate_session_frames(str(session_id))
-                        est_unclamped, residual_new_ms = _render_linear_exr(
-                            scene, os.path.join(tmpdir, "fresh.exr")
+            with _ScopedEnvOverrides(env_overrides):
+                if op_kind == "noop":
+                    strategy = "native_block_capture"
+                    route_reason = "Single-pass GPU capture of base film, paired block control variate, and G-buffers"
+                    if entry is None:
+                        est_unclamped, base_render_ms, receipt = _native_gpu_block_render(
+                            scene,
+                            tmpdir,
+                            os.path.join(tmpdir, "capture.exr"),
+                            base_samples,
+                            bg_samples,
+                            block_first,
+                            roi_px,
+                            cache_key_lo=key_lo,
+                            cache_key_hi=key_hi,
+                            entry=None,
+                            save_gbuf=want_denoise,
+                            allow_adaptive=False,
+                            allow_lightgroups=True,
+                            persist_shm_copy=persist_shm_copy,
                         )
+                        gpu_residual_used = True
+                        gpu_kernel_ms = receipt["gpu_kernel_ms"]
+                        gpu_cache_vram_mb = receipt["cache_vram_kb"] / 1024.0
+                        gpu_gbuf_preserved = receipt["gbuf_active"]
+                        early_converged = receipt["early_converged"]
+                        denoised = want_denoise
+                        new_entry = _make_gpu_base_entry(
+                            anchor_id,
+                            cache_key=native_key,
+                            scene_digest=pre_scene_digest,
+                            scene_revision=int(scene_revision),
+                            committed_revision=int(scene_revision),
+                            linear_rgb=est_unclamped,
+                            orig_render_ms=base_render_ms,
+                            control=receipt["persisted_control"],
+                            block_first=block_first,
+                            block_seed=receipt["seed"],
+                            key_lo=key_lo,
+                            key_hi=key_hi,
+                            gpu_vram_kb=receipt["cache_vram_kb"],
+                        )
+                        if new_entry.compute_nbytes() > _CACHE._max_total_bytes:
+                            raise RuntimeError("GPU residual capture exceeds host cache budget")
+
+                        def _install_noop_anchor(_e: _BaseFrameEntry = new_entry) -> None:
+                            if not _CACHE.put_frame(_e):
+                                raise RuntimeError("GPU residual capture exceeds host cache budget")
+
+                        pending_cache_commit = _install_noop_anchor
                     else:
-                        strategy = "native_correlated_block"
-                        route_reason = "Replay matching global block and all remaining samples in the edit ROI"
-                        est_unclamped, residual_new_ms, _, _ = _native_block_render(
-                            scene, os.path.join(tmpdir, "replay.exr"), base_samples, bg_samples,
-                            block_first, roi_px, entry,
+                        est_unclamped = (
+                            entry.last_linear_rgb if entry.last_linear_rgb is not None else entry.linear_rgb
                         )
-                    delta_rgb = (est_unclamped - entry.linear_rgb if entry is not None
-                                 else np.zeros_like(est_unclamped))
-                    if apply_edit:
-                        # Defer commitment until export and optional verification also succeed.
-                        pending_undo = undo
-                        applied = True
-                finally:
-                    if pending_undo is None:
-                        try:
-                            _restore_undo_state(scene, undo, remove_created=True)
-                            activate_scene(scene)
-                        finally:
-                            undo.cleanup()
+                        gpu_residual_used = True
+                        gpu_cache_hit = True
+                        gpu_cache_vram_mb = entry.gpu_vram_kb / 1024.0
+                        gpu_gbuf_preserved = entry.denoised
+                        denoised = entry.denoised
+                        anchor_edit_count = entry.anchor_edit_count
+                    delta_rgb = np.zeros_like(est_unclamped)
+                else:
+                    def _run_fresh_post_edit_capture(
+                        post_deps: Any,
+                        *,
+                        clear_cache_flag: bool,
+                        exr_name: str,
+                    ) -> None:
+                        nonlocal block_first, est_unclamped, residual_new_ms, gpu_residual_used
+                        nonlocal gpu_kernel_ms, gpu_cache_vram_mb, gpu_gbuf_preserved
+                        nonlocal early_converged, denoised, pending_cache_commit
+                        if apply_edit and use_cache:
+                            post_cam_dig = _compute_camera_digest(cam, post_deps)
+                            post_sc_dig = _compute_scene_digest(
+                                scene,
+                                cam,
+                                post_deps,
+                                include_light_radiance=True,
+                                scene_revision=int(scene_revision),
+                            )
+                            fresh_first = (
+                                req_first
+                                if req_first is not None
+                                else secrets.randbelow(max_blocks) * bg_samples
+                            )
+                            block_first = fresh_first
+                            fresh_id = _make_anchor_id(post_cam_dig, denoiser_backend, actual_dev)
+                            fk_hex, fk_lo, fk_hi = _make_gpu_anchor_keys(
+                                fresh_id,
+                                scene_digest=post_sc_dig,
+                                scene_revision=int(scene_revision),
+                                block_first=fresh_first,
+                            )
+                            est_unclamped, residual_new_ms, receipt = _native_gpu_block_render(
+                                scene,
+                                tmpdir,
+                                os.path.join(tmpdir, exr_name),
+                                base_samples,
+                                bg_samples,
+                                fresh_first,
+                                (0, 0, res_x, res_y),
+                                cache_key_lo=fk_lo,
+                                cache_key_hi=fk_hi,
+                                entry=None,
+                                save_gbuf=want_denoise,
+                                allow_adaptive=False,
+                                allow_lightgroups=True,
+                                clear_gpu_cache=clear_cache_flag,
+                                persist_shm_copy=persist_shm_copy,
+                            )
+                            gpu_residual_used = True
+                            gpu_kernel_ms = receipt["gpu_kernel_ms"]
+                            gpu_cache_vram_mb = receipt["cache_vram_kb"] / 1024.0
+                            gpu_gbuf_preserved = receipt["gbuf_active"]
+                            early_converged = receipt["early_converged"]
+                            denoised = want_denoise
+
+                            def _install_fresh_anchor(
+                                _fid: _GpuAnchorIdentity = fresh_id,
+                                _fk_hex: str = fk_hex,
+                                _post_sc_dig: str = post_sc_dig,
+                                _img: np.ndarray = est_unclamped,
+                                _ms: float = residual_new_ms,
+                                _rcpt: dict[str, Any] = receipt,
+                                _ff: int = fresh_first,
+                                _lo: int = fk_lo,
+                                _hi: int = fk_hi,
+                                _inv_cut: bool = clear_cache_flag,
+                            ) -> None:
+                                if _inv_cut:
+                                    _CACHE.invalidate_session_frames(str(session_id))
+                                _CACHE.put_frame(
+                                    _make_gpu_base_entry(
+                                        _fid,
+                                        cache_key=_fk_hex,
+                                        scene_digest=_post_sc_dig,
+                                        scene_revision=int(scene_revision),
+                                        committed_revision=int(scene_revision) + 1,
+                                        linear_rgb=_img,
+                                        orig_render_ms=_ms,
+                                        control=_rcpt["persisted_control"],
+                                        block_first=_ff,
+                                        block_seed=_rcpt["seed"],
+                                        key_lo=_lo,
+                                        key_hi=_hi,
+                                        gpu_vram_kb=_rcpt["cache_vram_kb"],
+                                    )
+                                )
+
+                            pending_cache_commit = _install_fresh_anchor
+                        else:
+                            est_unclamped, residual_new_ms = _render_linear_via_shm(
+                                scene, tmpdir, os.path.join(tmpdir, "fresh.exr")
+                            )
+                            gpu_residual_used = False
+                            denoised = want_denoise
+
+                    scene.camera = saved_cycles["camera"]
+                    undo = _capture_undo_state(scene, ops, affected_objs)
+                    try:
+                        pre_bounds_map = _native_bounds_by_object(scene, depsgraph, affected_objs)
+                        _apply_ops_reversible(scene, ops, do_apply, undo)
+                        post_ops_active_cam = scene.camera
+                        scene.camera = cam
+                        post = activate_scene(scene)
+
+                        all_mutated_roots = sorted(
+                            (entry.mutated_objects if entry is not None else set()) | set(affected_objs)
+                        )
+                        # Union of S0 anchor bounds + pre-edit bounds + post-edit bounds across all mutated roots.
+                        union_bounds: list[tuple[list[float], list[float]]] = []
+                        if entry is not None:
+                            for b_list in entry.anchor_bounds.values():
+                                union_bounds.extend(b_list)
+                        for oname, b_list in pre_bounds_map.items():
+                            if entry is None or oname not in entry.anchor_bounds:
+                                union_bounds.extend(b_list)
+                        union_bounds.extend(_native_bounds(scene, post, all_mutated_roots))
+
+                        excluded_hier = set(_collect_affected_hierarchy(scene, all_mutated_roots))
+                        ops_opaque_only = _is_opaque_material_repaint_only(ops)
+                        opaque_repaint = ops_opaque_only and (
+                            entry is None or not entry.anchor_has_geom_edit
+                        )
+                        roi_px, roi_ndc, roi_fraction = _native_roi(
+                            scene,
+                            cam,
+                            post,
+                            union_bounds,
+                            res_x,
+                            res_y,
+                            params,
+                            halo_pad,
+                            excluded_names=excluded_hier,
+                            include_shadow_hull=use_shadow_hull and not opaque_repaint,
+                        )
+                        cut = pre_cam_digest != _compute_camera_digest(cam, post)
+                        work_fraction = roi_fraction + (1.0 - roi_fraction) * (bg_samples / float(base_samples))
+
+                        prev_ref_rgb = (
+                            (entry.last_linear_rgb if entry.last_linear_rgb is not None else entry.linear_rgb)
+                            if entry is not None
+                            else None
+                        )
+
+                        if entry is None or cut or work_fraction >= 0.70:
+                            strategy = "full_rerender_camera_cut" if cut else "full_rerender_native"
+                            route_reason = (
+                                "Camera cut; hard-invalidating GPU residual cache"
+                                if cut
+                                else (
+                                    "No matching GPU capture; priming GPU base in single pass"
+                                    if (entry is None and apply_edit)
+                                    else (
+                                        "No matching GPU capture"
+                                        if entry is None
+                                        else "Predicted paired work >= 70% of full frame; refreshing GPU base"
+                                    )
+                                )
+                            )
+                            _run_fresh_post_edit_capture(
+                                post,
+                                clear_cache_flag=cut,
+                                exr_name="fresh_capture.exr",
+                            )
+                        else:
+                            strategy = "native_correlated_block"
+                            route_reason = (
+                                "GPU-side paired block replay + full ROI tracing + zero-copy Metal control variate"
+                            )
+                            try:
+                                est_unclamped, residual_new_ms, receipt = _native_gpu_block_render(
+                                    scene,
+                                    tmpdir,
+                                    os.path.join(tmpdir, "replay.exr"),
+                                    base_samples,
+                                    bg_samples,
+                                    block_first,
+                                    roi_px,
+                                    cache_key_lo=key_lo,
+                                    cache_key_hi=key_hi,
+                                    entry=entry,
+                                    save_gbuf=want_denoise,
+                                    allow_adaptive=False,
+                                    allow_lightgroups=True,
+                                    persist_shm_copy=persist_shm_copy,
+                                )
+                            except _NativeGpuCacheMissError:
+                                # Recoverable GPU VRAM eviction/clear: drop stale host entry and recapture cleanly.
+                                _CACHE.remove_frame(entry.cache_key)
+                                entry = None
+                                base_cache_hit = False
+                                gpu_cache_hit = False
+                                anchor_edit_count = 0
+                                strategy = "full_rerender_native"
+                                route_reason = (
+                                    "GPU residual anchor evicted from device VRAM; recapturing fresh GPU base"
+                                    if (apply_edit and use_cache)
+                                    else "GPU residual anchor evicted from device VRAM; rendering fresh preview"
+                                )
+                                _run_fresh_post_edit_capture(
+                                    post,
+                                    clear_cache_flag=False,
+                                    exr_name="cache_miss_capture.exr",
+                                )
+                            else:
+                                gpu_residual_used = True
+                                gpu_kernel_ms = receipt["gpu_kernel_ms"]
+                                gpu_cache_vram_mb = receipt["cache_vram_kb"] / 1024.0
+                                gpu_gbuf_preserved = receipt["gbuf_active"]
+                                gpu_cache_hit = receipt["gpu_cache_hit"]
+                                early_converged = receipt["early_converged"]
+                                denoised = want_denoise
+                                anchor_edit_count = entry.anchor_edit_count + (1 if apply_edit else 0)
+
+                                if apply_edit:
+                                    post_sc_dig = _compute_scene_digest(
+                                        scene,
+                                        cam,
+                                        post,
+                                        include_light_radiance=True,
+                                        scene_revision=int(scene_revision),
+                                    )
+
+                                    def _update_live_anchor(
+                                        _entry: _BaseFrameEntry = entry,
+                                        _post_sc_dig: str = post_sc_dig,
+                                        _next_rev: int = int(scene_revision) + 1,
+                                        _img: np.ndarray = est_unclamped,
+                                        _pre_map: dict[str, list[tuple[list[float], list[float]]]] = pre_bounds_map,
+                                        _roots: list[str] = list(affected_objs),
+                                        _had_geom: bool = not ops_opaque_only,
+                                    ) -> None:
+                                        # Keep the original S0 GPU control variate alive without chained drift!
+                                        prev_bytes = _entry.nbytes
+                                        for oname, blist in _pre_map.items():
+                                            if oname not in _entry.anchor_bounds:
+                                                _entry.anchor_bounds[oname] = blist
+                                        _entry.mutated_objects.update(_roots)
+                                        _entry.last_scene_digest = _post_sc_dig
+                                        _entry.last_scene_revision = _next_rev
+                                        _entry.last_linear_rgb = _img
+                                        _entry.anchor_edit_count += 1
+                                        if _had_geom:
+                                            _entry.anchor_has_geom_edit = True
+                                        new_bytes = _entry.compute_nbytes()
+                                        _CACHE._total_bytes = max(0, _CACHE._total_bytes - prev_bytes + new_bytes)
+                                        _CACHE._evict_if_needed()
+
+                                    pending_cache_commit = _update_live_anchor
+
+                        delta_rgb = (
+                            est_unclamped - prev_ref_rgb
+                            if prev_ref_rgb is not None
+                            else np.zeros_like(est_unclamped)
+                        )
+                        if apply_edit:
+                            # Defer permanent commitment until export & optional verification succeed.
+                            committed_active_camera = post_ops_active_cam
+                            has_committed_active_camera = True
+                            pending_undo = undo
+                            applied = True
+                    finally:
+                        if pending_undo is None:
+                            try:
+                                _restore_undo_state(scene, undo, remove_created=True)
+                                activate_scene(scene)
+                            finally:
+                                undo.cleanup()
             edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
 
         # Path 0: No-op -> return cached base frame (or hard-invalidate on camera switch).
@@ -3485,6 +5466,7 @@ def render_residual_edit(
                 strategy = "full_rerender_camera_cut"
                 route_reason = "Camera parameter switched to a new shot; invalidating prior residual history"
                 _CACHE.invalidate_session_frames(str(session_id))
+                _GPU_CACHE_CLEAR_PENDING = True
             else:
                 strategy = "noop_cached_base"
             t_edit0 = time.perf_counter()
@@ -3499,25 +5481,51 @@ def render_residual_edit(
         # ------------------------------------------------------------------
         elif op_kind == "camera_cut":
             strategy = "full_rerender_camera_cut"
-            _CACHE.invalidate_session_frames(str(session_id))
-            undo = _capture_undo_state(scene, ops, affected_objs) if not apply_edit else None
+            undo = _capture_undo_state(scene, ops, affected_objs)
             t_edit0 = time.perf_counter()
             try:
-                if undo is not None:
-                    _apply_ops_reversible(scene, ops, do_apply, undo)
-                else:
-                    do_apply(scene, ops)
-                applied = apply_edit
+                _apply_ops_reversible(scene, ops, do_apply, undo)
+                post_ops_active_cam = scene.camera
                 deps_post = activate_scene(scene)
                 post_cam = resolve_camera(scene, params.get("camera")) or scene.camera
                 if post_cam is None:
                     raise ValueError("Camera cut resulted in no active camera")
-                actual_dev = _configure_unbiased_cycles(
-                    scene, post_cam, res_x, res_y, base_samples, seed_base, device_mode, light_tree=True
-                )
-                est_unclamped, base_render_ms = _render_linear_exr(scene, os.path.join(tmpdir, "cam_cut.exr"))
-                delta_rgb = np.zeros_like(est_unclamped)
-                if apply_edit and use_cache:
+                if (
+                    native
+                    and apply_edit
+                    and use_cache
+                    and actual_dev == "metal"
+                    and base_samples >= 2
+                    and res_x * res_y <= 4194304
+                    and not use_adaptive
+                    and not bool(scene.render.film_transparent)
+                    and not scene.render.use_multiview
+                    and len(scene.view_layers) == 1
+                    and not getattr(scene.view_layers[0], "samples", 0)
+                    and not scene.cycles.use_sample_subset
+                    and not scene.cycles.time_limit
+                    and not has_vse_strips
+                ):
+                    if _needs_auto_tile_disable(scene, res_x, res_y):
+                        scene.cycles.use_auto_tile = False
+                        toggled_auto_tile = True
+                    actual_dev = _configure_unbiased_cycles(
+                        scene,
+                        post_cam,
+                        res_x,
+                        res_y,
+                        base_samples,
+                        seed_base,
+                        device_mode,
+                        light_tree=True,
+                        use_denoising=want_denoise,
+                        use_adaptive=False,
+                        adaptive_threshold=0.0,
+                        adaptive_min_samples=0,
+                        clamp_direct=clamp_direct,
+                        clamp_indirect=clamp_indirect,
+                    )
+                    env_overrides, denoiser_backend = _resolve_denoiser_env(want_denoise, denoiser_mode, actual_dev)
                     post_cam_digest = _compute_camera_digest(post_cam, deps_post)
                     post_scene_digest = _compute_scene_digest(
                         scene,
@@ -3526,22 +5534,162 @@ def render_residual_edit(
                         include_light_radiance=True,
                         scene_revision=int(scene_revision),
                     )
-                    _store_base_cache_frame(
-                        str(session_id),
-                        post_scene_digest,
-                        post_cam_digest,
+                    max_blocks = base_samples // bg_samples
+                    block_first = req_first if req_first is not None else secrets.randbelow(max_blocks) * bg_samples
+                    frame_num = float(getattr(scene, "frame_current_final", scene.frame_current))
+                    samp_pat = str(getattr(scene.cycles, "sampling_pattern", "TABULATED_SOBOL"))
+                    film_exp = float(getattr(scene.cycles, "film_exposure", 1.0))
+                    pix_asp = (
+                        float(scene.render.pixel_aspect_x),
+                        float(scene.render.pixel_aspect_y),
+                    )
+                    store_dn_passes = bool(
+                        scene.view_layers
+                        and getattr(getattr(scene.view_layers[0], "cycles", None), "denoising_store_passes", False)
+                    )
+                    cam_cut_id = _build_gpu_anchor_identity(
+                        session_id=str(session_id),
+                        camera_digest=post_cam_digest,
+                        frame_number=frame_num,
+                        res_x=res_x,
+                        res_y=res_y,
+                        base_samples=base_samples,
+                        bg_samples=bg_samples,
+                        seed_base=seed_base,
+                        device=actual_dev,
+                        denoised=want_denoise,
+                        denoiser_backend=denoiser_backend,
+                        denoising_store_passes=store_dn_passes,
+                        adaptive_sampling=False,
+                        adaptive_threshold=0.0,
+                        adaptive_min_samples=0,
+                        clamp_direct=clamp_direct,
+                        clamp_indirect=clamp_indirect,
+                        sampling_pattern=samp_pat,
+                        film_exposure=film_exp,
+                        pixel_aspect=pix_asp,
+                    )
+                    ck_hex, ck_lo, ck_hi = _make_gpu_anchor_keys(
+                        cam_cut_id,
+                        scene_digest=post_scene_digest,
+                        scene_revision=int(scene_revision),
+                        block_first=block_first,
+                    )
+                    with _ScopedEnvOverrides(env_overrides):
+                        est_unclamped, base_render_ms, receipt = _native_gpu_block_render(
+                            scene,
+                            tmpdir,
+                            os.path.join(tmpdir, "cam_cut.exr"),
+                            base_samples,
+                            bg_samples,
+                            block_first,
+                            (0, 0, res_x, res_y),
+                            cache_key_lo=ck_lo,
+                            cache_key_hi=ck_hi,
+                            entry=None,
+                            save_gbuf=want_denoise,
+                            allow_adaptive=False,
+                            allow_lightgroups=True,
+                            clear_gpu_cache=True,
+                            persist_shm_copy=persist_shm_copy,
+                        )
+                    gpu_residual_used = True
+                    gpu_kernel_ms = receipt["gpu_kernel_ms"]
+                    gpu_cache_vram_mb = receipt["cache_vram_kb"] / 1024.0
+                    gpu_gbuf_preserved = receipt["gbuf_active"]
+                    early_converged = receipt["early_converged"]
+                    denoised = want_denoise
+                    delta_rgb = np.zeros_like(est_unclamped)
+
+                    def _install_cam_cut_anchor(
+                        _cid: _GpuAnchorIdentity = cam_cut_id,
+                        _ck_hex: str = ck_hex,
+                        _post_sd: str = post_scene_digest,
+                        _img: np.ndarray = est_unclamped,
+                        _ms: float = base_render_ms,
+                        _rcpt: dict[str, Any] = receipt,
+                        _bf: int = block_first,
+                        _lo: int = ck_lo,
+                        _hi: int = ck_hi,
+                    ) -> None:
+                        _CACHE.invalidate_session_frames(str(session_id))
+                        _CACHE.put_frame(
+                            _make_gpu_base_entry(
+                                _cid,
+                                cache_key=_ck_hex,
+                                scene_digest=_post_sd,
+                                scene_revision=int(scene_revision),
+                                committed_revision=int(scene_revision) + 1,
+                                linear_rgb=_img,
+                                orig_render_ms=_ms,
+                                control=_rcpt["persisted_control"],
+                                block_first=_bf,
+                                block_seed=_rcpt["seed"],
+                                key_lo=_lo,
+                                key_hi=_hi,
+                                gpu_vram_kb=_rcpt["cache_vram_kb"],
+                            )
+                        )
+
+                    pending_cache_commit = _install_cam_cut_anchor
+                else:
+                    actual_dev = _configure_unbiased_cycles(
+                        scene,
+                        post_cam,
                         res_x,
                         res_y,
                         base_samples,
                         seed_base,
-                        actual_dev,
-                        est_unclamped,
-                        base_render_ms,
-                        chain_depth=0,
+                        device_mode,
+                        light_tree=True,
+                        use_denoising=want_denoise and native,
                     )
+                    est_unclamped, base_render_ms = _render_linear_exr(scene, os.path.join(tmpdir, "cam_cut.exr"))
+                    denoised = want_denoise and native
+                    delta_rgb = np.zeros_like(est_unclamped)
+                    if apply_edit and use_cache:
+                        post_cam_digest = _compute_camera_digest(post_cam, deps_post)
+                        post_scene_digest = _compute_scene_digest(
+                            scene,
+                            post_cam,
+                            deps_post,
+                            include_light_radiance=True,
+                            scene_revision=int(scene_revision),
+                        )
+
+                        def _commit_cam_cut_cpu(
+                            _post_sd: str = post_scene_digest,
+                            _post_cd: str = post_cam_digest,
+                            _dev: str = actual_dev,
+                            _img: np.ndarray = est_unclamped,
+                            _ms: float = base_render_ms,
+                        ) -> None:
+                            global _GPU_CACHE_CLEAR_PENDING
+                            _CACHE.invalidate_session_frames(str(session_id))
+                            _GPU_CACHE_CLEAR_PENDING = True
+                            _store_base_cache_frame(
+                                str(session_id),
+                                _post_sd,
+                                _post_cd,
+                                res_x,
+                                res_y,
+                                base_samples,
+                                seed_base,
+                                _dev,
+                                _img,
+                                _ms,
+                                chain_depth=0,
+                            )
+
+                        pending_cache_commit = _commit_cam_cut_cpu
                 edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
+                if apply_edit:
+                    committed_active_camera = post_ops_active_cam
+                    has_committed_active_camera = True
+                    pending_undo = undo
+                    applied = True
             finally:
-                if undo is not None:
+                if pending_undo is None:
                     try:
                         _restore_undo_state(scene, undo, remove_created=True)
                         activate_scene(scene)
@@ -3587,14 +5735,11 @@ def render_residual_edit(
                     route_reason = "Relight basis exceeds memory cap; rendering single frame directly"
                 else:
                     route_reason = "Recoloring activates a zero RGB channel not present in cached basis; rendering fresh frame"
-                undo = _capture_undo_state(scene, ops, affected_objs) if not apply_edit else None
+                undo = _capture_undo_state(scene, ops, affected_objs)
                 t_edit0 = time.perf_counter()
                 try:
-                    if undo is not None:
-                        _apply_ops_reversible(scene, ops, do_apply, undo)
-                    else:
-                        do_apply(scene, ops)
-                    applied = apply_edit
+                    _apply_ops_reversible(scene, ops, do_apply, undo)
+                    post_ops_active_cam = scene.camera
                     deps_post = activate_scene(scene)
                     actual_dev = _configure_unbiased_cycles(
                         scene, cam, res_x, res_y, base_samples, seed_base, device_mode, light_tree=True
@@ -3611,22 +5756,36 @@ def render_residual_edit(
                             include_light_radiance=True,
                             scene_revision=int(scene_revision),
                         )
-                        _store_base_cache_frame(
-                            str(session_id),
-                            post_sd,
-                            pre_cam_digest,
-                            res_x,
-                            res_y,
-                            base_samples,
-                            seed_base,
-                            actual_dev,
-                            est_unclamped,
-                            base_render_ms,
-                            chain_depth=0,
-                        )
+
+                        def _commit_light_fallback(
+                            _post_sd: str = post_sd,
+                            _dev: str = actual_dev,
+                            _img: np.ndarray = est_unclamped,
+                            _ms: float = base_render_ms,
+                        ) -> None:
+                            _store_base_cache_frame(
+                                str(session_id),
+                                _post_sd,
+                                pre_cam_digest,
+                                res_x,
+                                res_y,
+                                base_samples,
+                                seed_base,
+                                _dev,
+                                _img,
+                                _ms,
+                                chain_depth=0,
+                            )
+
+                        pending_cache_commit = _commit_light_fallback
                     edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
+                    if apply_edit:
+                        committed_active_camera = post_ops_active_cam
+                        has_committed_active_camera = True
+                        pending_undo = undo
+                        applied = True
                 finally:
-                    if undo is not None:
+                    if pending_undo is None:
                         try:
                             _restore_undo_state(scene, undo, remove_created=True)
                             activate_scene(scene)
@@ -3719,14 +5878,11 @@ def render_residual_edit(
                             ratio = (cur_c[ch] / b_c[ch]) if b_c[ch] > 1e-4 else 1.0
                             old_w[0, j, ch] = (cur_e / b_e) * ratio
 
-                undo = _capture_undo_state(scene, ops, affected_objs) if not apply_edit else None
+                undo = _capture_undo_state(scene, ops, affected_objs)
                 t_edit0 = time.perf_counter()
                 try:
-                    if undo is not None:
-                        _apply_ops_reversible(scene, ops, do_apply, undo)
-                    else:
-                        do_apply(scene, ops)
-                    applied = apply_edit
+                    _apply_ops_reversible(scene, ops, do_apply, undo)
+                    post_ops_active_cam = scene.camera
                     for j, lname in enumerate(basis_entry.light_names):
                         lobj = scene.objects.get(lname)
                         b_e = basis_entry.orig_energies[lname]
@@ -3751,8 +5907,13 @@ def render_residual_edit(
                     delta_rgb = (new_flat - old_flat).reshape(res_y, res_x, 3)
                     composite_ms = (time.perf_counter() - t_c0) * 1000.0
                     edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
+                    if apply_edit:
+                        committed_active_camera = post_ops_active_cam
+                        has_committed_active_camera = True
+                        pending_undo = undo
+                        applied = True
                 finally:
-                    if undo is not None:
+                    if pending_undo is None:
                         try:
                             _restore_undo_state(scene, undo, remove_created=True)
                             activate_scene(scene)
@@ -3769,18 +5930,18 @@ def render_residual_edit(
             )
             chain_depth = prev_depth + 1
 
+            scene.camera = saved_cycles["camera"]
             undo = _capture_undo_state(scene, ops, affected_objs)
-            delete_names = {
-                str(op.get("object", ""))
-                for op in ops
-                if str(op.get("op") or op.get("type") or "").strip() == "delete_object"
-                and scene.objects.get(str(op.get("object", ""))) is not None
-            }
+            delete_names: set[str] = set()
+            for op in ops:
+                if str(op.get("op") or op.get("type") or "").strip() == "delete_object":
+                    dobj = resolve_scene_object(scene, str(op.get("object", "")))
+                    if dobj is not None:
+                        delete_names.add(dobj.name)
             non_delete_ops = [
                 op for op in ops if str(op.get("op") or op.get("type") or "").strip() != "delete_object"
             ]
 
-            committed = False
             t_edit0 = time.perf_counter()
             try:
                 # 1. Pre-edit AABBs of affected existing objects.
@@ -3793,8 +5954,9 @@ def render_residual_edit(
                         except Exception:
                             pass
 
-                # 2. Apply non-delete ops and hide deleted objects (lossless for P_old!).
+                # 2. Isolate materials, apply non-delete ops, and hide deleted objects (lossless for P_old!).
                 if non_delete_ops:
+                    _isolate_materials_for_undo(scene, undo)
                     do_apply(scene, non_delete_ops)
                 for dname in delete_names:
                     dobj = scene.objects.get(dname)
@@ -3918,11 +6080,12 @@ def render_residual_edit(
                 composite_ms = (time.perf_counter() - t_c0) * 1000.0
                 edit_only_ms = (time.perf_counter() - t_edit0) * 1000.0
 
-                # Commit final edits persistently if apply_edit=True; otherwise finally restores cleanly.
+                # Commit final edits via deferred pending_undo if apply_edit=True; otherwise finally restores cleanly.
                 delete_ops = [
                     op for op in ops if str(op.get("op") or op.get("type") or "").strip() == "delete_object"
                 ]
                 if apply_edit:
+                    scene.camera = saved_cycles["camera"]
                     if non_delete_ops:
                         # Avoid duplicating newly created objects with replace=False: unhide them instead.
                         created_set = set(undo.created_object_names)
@@ -3941,13 +6104,16 @@ def render_residual_edit(
                                 cobj.hide_render = False
                                 cobj.hide_viewport = False
                                 cobj.update_tag()
+                        _isolate_materials_for_undo(scene, undo)
                         if reapply_ops:
                             do_apply(scene, reapply_ops)
-                    if delete_ops:
-                        do_apply(scene, delete_ops)
+                    for dop in delete_ops:
+                        _unlink_object_reversibly(scene, str(dop.get("object", "")), undo)
+                    committed_active_camera = scene.camera
+                    has_committed_active_camera = True
                     deps_final = activate_scene(scene)
                     applied = True
-                    committed = True
+                    pending_undo = undo
                     if use_cache and chain_depth < max_chain_depth:
                         post_sd = _compute_scene_digest(
                             scene,
@@ -3956,36 +6122,44 @@ def render_residual_edit(
                             include_light_radiance=True,
                             scene_revision=int(scene_revision),
                         )
-                        # Store RAW UNCLAMPED float32 estimate so chained residuals remain unbiased.
-                        _store_base_cache_frame(
-                            str(session_id),
-                            post_sd,
-                            pre_cam_digest,
-                            res_x,
-                            res_y,
-                            base_samples,
-                            seed_base,
-                            actual_dev,
-                            est_unclamped,
-                            base_render_ms,
-                            chain_depth=chain_depth,
-                        )
+
+                        def _commit_path3_cache(
+                            _post_sd: str = post_sd,
+                            _dev: str = actual_dev,
+                            _img: np.ndarray = est_unclamped,
+                            _ms: float = base_render_ms,
+                            _depth: int = chain_depth,
+                        ) -> None:
+                            # Store RAW UNCLAMPED float32 estimate so chained residuals remain unbiased.
+                            _store_base_cache_frame(
+                                str(session_id),
+                                _post_sd,
+                                pre_cam_digest,
+                                res_x,
+                                res_y,
+                                base_samples,
+                                seed_base,
+                                _dev,
+                                _img,
+                                _ms,
+                                chain_depth=_depth,
+                            )
+
+                        pending_cache_commit = _commit_path3_cache
             finally:
-                if not committed:
+                if pending_undo is None:
                     try:
                         _restore_undo_state(scene, undo, remove_created=True)
                         activate_scene(scene)
                     finally:
                         undo.cleanup()
-                else:
-                    undo.cleanup()
 
         assert est_unclamped is not None and delta_rgb is not None
 
         # Optional real denoiser hook (honest reporting if unavailable without render pass).
         est_physical = np.maximum(est_unclamped, np.float32(0.0))
         est_display_src = est_physical
-        if want_denoise:
+        if want_denoise and not denoised:
             est_display_src, denoised, denoise_ms = _try_denoise_blender_oidn(scene, est_physical, tmpdir)
 
         # Save outputs (display AgX or linear EXR).
@@ -4048,6 +6222,16 @@ def render_residual_edit(
             "composite_ms": round(composite_ms, 3),
             "denoise_ms": round(denoise_ms, 3),
             "denoised": denoised,
+            "denoiser_backend": denoiser_backend,
+            "gpu_residual": gpu_residual_used,
+            "gpu_kernel_ms": round(gpu_kernel_ms, 4),
+            "gpu_cache_vram_mb": round(gpu_cache_vram_mb, 3),
+            "gpu_gbuf_preserved": gpu_gbuf_preserved,
+            "gpu_cache_hit": gpu_cache_hit,
+            "adaptive_sampling": use_adaptive,
+            "early_converged": early_converged,
+            "anchor_edit_count": anchor_edit_count,
+            "work_fraction": round(work_fraction, 5),
             "tonemap_ms": round(tonemap_ms, 3),
             "tonemap_backend": tonemap_backend or "none",
             "io_ms": round(io_ms, 3),
@@ -4087,7 +6271,7 @@ def render_residual_edit(
                     _apply_ops_reversible(scene, ops, do_apply, ref_undo)
                     activate_scene(scene)
                 ref_cam = resolve_camera(scene, params.get("camera")) or scene.camera
-                _configure_unbiased_cycles(
+                ref_dev = _configure_unbiased_cycles(
                     scene,
                     ref_cam,
                     res_x,
@@ -4096,8 +6280,21 @@ def render_residual_edit(
                     seed_base + 99991,
                     device_mode,
                     light_tree=True,
+                    use_denoising=want_denoise and denoised,
+                    use_adaptive=use_adaptive and native,
+                    adaptive_threshold=adaptive_threshold,
+                    adaptive_min_samples=effective_adaptive_min_samples,
+                    clamp_direct=clamp_direct,
+                    clamp_indirect=clamp_indirect,
                 )
-                ref_img, ref_wall_ms = _render_linear_exr(scene, os.path.join(tmpdir, "ref_gt.exr"))
+                ref_env, _ref_dn = _resolve_denoiser_env(want_denoise and denoised, denoiser_mode, ref_dev)
+                with _ScopedEnvOverrides(ref_env):
+                    if native:
+                        ref_img, ref_wall_ms = _render_linear_via_shm(
+                            scene, tmpdir, os.path.join(tmpdir, "ref_gt.exr")
+                        )
+                    else:
+                        ref_img, ref_wall_ms = _render_linear_exr(scene, os.path.join(tmpdir, "ref_gt.exr"))
                 metrics = _compute_ref_metrics(est_unclamped, ref_img, roi_mask_2d)
                 result.update(metrics)
                 result["ref_samples"] = ref_samples
@@ -4133,14 +6330,18 @@ def render_residual_edit(
         committed = False
         try:
             _restore_cycles_state(scene, saved_cycles)
-            if native:
+            if toggled_auto_tile:
                 scene.cycles.use_auto_tile = saved_tile
-                scene.render.use_persistent_data = saved_persistent
-                for prop, value in saved_scramble.items():
-                    setattr(scene.cycles, prop, value)
-            if outputs_ready and pending_undo is not None:
-                _CACHE.invalidate_session_frames(str(session_id))
-                pending_undo.cleanup()
+            if outputs_ready:
+                if pending_cache_commit is not None:
+                    pending_cache_commit()
+                elif pending_undo is not None:
+                    _CACHE.invalidate_session_frames(str(session_id))
+                    _GPU_CACHE_CLEAR_PENDING = True
+                if applied and has_committed_active_camera:
+                    scene.camera = committed_active_camera
+                if pending_undo is not None:
+                    pending_undo.commit_cleanup(scene)
             committed = outputs_ready
         finally:
             if not committed and shm_info is not None:
@@ -4152,6 +6353,14 @@ def render_residual_edit(
                         activate_scene(scene)
                     finally:
                         pending_undo.cleanup()
+                if not (committed and applied):
+                    try:
+                        if had_entry_owner_tag:
+                            scene["_albedo_owner_tag"] = entry_owner_tag
+                        elif "_albedo_owner_tag" in scene:
+                            del scene["_albedo_owner_tag"]
+                    except TypeError:
+                        pass
             finally:
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -4209,7 +6418,11 @@ def register_incremental_handlers(handlers: dict[str, Any], server: Any) -> None
             apply_ir_fn=_apply_cb,
         )
         if res.get("applied"):
-            res["scene_revision"] = _bump_server_revision(server, sess)
+            expected_rev = rev + 1
+            new_rev = _bump_server_revision(server, sess)
+            res["scene_revision"] = new_rev
+            if new_rev != expected_rev:
+                _CACHE.sync_session_gpu_revision(sid, expected_rev, new_rev)
         return res
 
     handlers["render.relight_batch"] = _handle_relight_batch

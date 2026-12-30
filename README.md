@@ -2,7 +2,7 @@
 
 Albedo keeps Blender 5.2 workers warm between edits. A Rust daemon routes requests from a CLI, 29 MCP tools or a Unix socket to named scenes. You can check geometry, change lighting, render a crop and export an editable project without launching Blender for each request.
 
-Stock Blender can run the worker. The [native patch queue](patches/blender-5.2/) targets Blender **5.2.6 at `7ff2de0bb2c1`**. Wave 8 (`19079da`, patches `0001`–`0038`) is the comparison build. **Wave 9 extends the queue to 43 patches.** Its five new native paths are experimental. Use an explicit executable path to choose the build under test. See [the protocol](PROTOCOL.md) for the CLI, MCP and RPC names, [the ledger](LEDGER.md) for historical measurements and [the specification](SPEC.md) for quality targets.
+Stock Blender can run the worker. The [native patch queue](patches/blender-5.2/) targets Blender **5.2.6 at `7ff2de0bb2c1`**. Wave 8 (`19079da`, patches `0001`–`0038`) is the comparison build, Wave 9 (`b6fcc90`) extends the queue to 43 patches, and **Wave 10 extends the queue to 47 patches (`0001`–`0047`)** with default-on strict `E0` Metal kernel pruning, `4× RGSS` albedo-demodulated thin-edge reconstruction, reactive dynamic motion, GPU-side correlated residual edits, and opt-in spatiotemporal ReSTIR GI. Use an explicit executable path to choose the build under test. See [the protocol](PROTOCOL.md) for the CLI, MCP and RPC names, [the ledger](LEDGER.md) for historical measurements and [the specification](SPEC.md) for quality targets.
 
 ## Render a first scene
 
@@ -105,12 +105,15 @@ Look for `result.isError` before parsing `result.content[0].text`. The [method t
 
 These are historical observations on an 8 GB Apple M3 with a 10-core GPU. Stock and Wave 8 share the same upstream Blender commit. Each row identifies its own reference. Thermal state, scene settings and the cost of cached work affect timings.
 
-| Task | Comparison | Wave 8 | What to look for |
+| Task | Comparison | Wave 10 (M3 8 GB) | What to look for |
 |---|---:|---:|---|
-| City skyline, 1280×640, 64 samples, raw Cycles | Stock 8.57 s | 7.61 s | 99.646 dB linear PSNR, 1.0000 SSIM, signed bias reported as 0.0 |
-| Honeybee hair, 1920×1440, 96 samples, adaptive sampling and OIDN | Stock 135.94 s | 84.93 s after compile, 63.20 s cool | 44.37 dB, 0.9994 SSIM |
-| Thin windows, 1280×640, four MetalFX subframes and a two-sample edge guide | Stock native denoised 17.69 s | 3.08 s | Preview only. 25.78 dB full frame and 25.09 dB on the tower. Full-frame SSIM 0.9526 |
-| Eight editors sharing one city | Wave 7 median edit 161.34 ms | Median edit 34.30 ms | Zero reported errors. The median does not establish a tail-latency bound |
+| City skyline, 1280×640, 64 samples, raw Cycles (zero flags) | Stock 6.97–7.52 s | **6.80 s** | `123.48 dB` linear PSNR, `1.0000` SSIM, `-0.0` bias; GPU kernel total `11.56 → 7.45 s` |
+| High-detail hair macro, 1920×1440, 96 samples, adaptive + OIDN (zero flags) | Stock 66.39 s / W8 98.78 s | **44.99 s** (`1.48×` / `2.20×`) | `44.29 dB` display PSNR, `0.9994` SSIM |
+| Thin architectural edges, 1280×640, 4 MetalFX subframes + `4× RGSS` edge guide | Stock native denoised 8.07 s | **1.12 s** (`7.19×`) | Preview mode (`0045`): `26.81 dB` full (`+1.03 dB` vs W8), `25.67 dB` tower crop, `1.066×` sharpness |
+| Animated reveal + hard cut sequence, 640×360, reactive MetalFX | External helper `0.4106` reveal RMSE | **278.5 ms** (`3.59 FPS`) | `0.04395` reveal RMSE (`9.3×` lower), `hist_len=2` (`cache_hit=1`), `0/255` cut leak |
+| Localized object edit, 1280×720, 128 spp denoised OIDN GPU (`11%` ROI) | Fresh render 18.81–23.14 s | **3.96–4.69 s** (`4.01×–5.85×`) | `1.00×` capture (`18.98 s`, zero capture tax), `44.52–44.55 dB`, `3.0 ms` GPU kernel |
+| Indirect diffuse alcove, 512×320, 16 spp vs 256 spp GT (`0047` opt-in) | Stock 16 spp equal-time | **2.97× equal-time** (`4.92×` VarRed) | `+6.92 dB` linear / `+5.53 dB` display, `-0.00028` bias; opt-in for diffuse indirect GI |
+| Eight–sixteen concurrent editors sharing scenes | Wave 7 median 161.34 ms | **21.48–42.47 ms p95** | `222,866` verified edits across 15-min trials, `0` lost edits |
 
 Wave 7 also recorded **8/8** independent projects with the same material name, eight colors and eight camera lenses surviving clean export and reopen. Its Jozi relight test took **17.87 s** to build a basis, evaluate 1,024 rigs and save eight PNGs. The **6.49 s** warm run evaluated linear frames and statistics. Neither time measures writing 1,024 files. See [the ledger](LEDGER.md) for conditions, earlier builds and losses.
 

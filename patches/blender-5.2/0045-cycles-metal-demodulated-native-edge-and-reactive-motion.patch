@@ -1,0 +1,1954 @@
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.h b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+index c2ae469f..31652f38 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.h
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.h
+@@ -87,14 +87,23 @@ struct AlbedoMetalFXDenoiseParams {
+   int native_pass_emission = -1;
+   int native_pass_depth = -1;
+   int native_pass_albedo = -1;
++  int native_pass_specular_albedo = -1;
++  int native_pass_normal = -1;
++  int native_pass_roughness = -1;
+   float native_sample_scale = 1.0f;
+   bool native_depth_is_accumulated = false;
+   bool native_depth_is_ray_length = false;
+   bool native_depth_subtracts_nearclip = false;
++  bool native_has_direct_light = false;
+   /* When skip_pack is true on intermediate temporal subframes with native primary edge active,
+    * subtract half-res PASS_EMISSION on every subframe so MetalFX temporal history stays
+    * emission-free until the final pack restores crisp native-res emission. */
+   bool subtract_emission_for_native_edge = false;
++  /* True when pass_motion points to PASS_DENOISING_BACKWARD_MOTION (float3 with prev_z - curr_z
++   * in channel +2), enabling exact moving-object depth reprojection in reactive disocclusion. */
++  bool motion_has_depth_delta = false;
++  /* Enable GPU G-buffer disocclusion + moving-boundary reactiveMaskTexture for temporal runs. */
++  bool enable_reactive_mask = false;
+   /* PASS_DENOISING_DEPTH / PASS_DENOISING_BACKWARD_MOTION are accumulated across SPP;
+    * raw PASS_DEPTH is written once at sample 0; raw PASS_MOTION must be divided by
+    * PASS_MOTION_WEIGHT. */
+@@ -146,7 +155,9 @@ struct AlbedoMetalFXResult {
+   bool used_spatial = false;
+   bool cache_hit = false;
+   bool effective_reset_history = false;
++  bool auto_reset_disocclusion = false;
+   uint32_t history_length = 0;
++  float disocclusion_ratio = 0.0f;
+   std::string error_message;
+ };
+ 
+@@ -201,6 +212,13 @@ class AlbedoMetalFXDenoiser {
+   /* Parse ALBEDO_NATIVE_PRIMARY_EDGE_SPP (clamped to [1, 4]; defaults to 2 spp diagonal AA). */
+   static int configured_native_primary_edge_spp();
+ 
++  /* Parse ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT (defaults to false; opt-in native direct NEE). */
++  static bool configured_native_primary_edge_direct();
++
++  /* Parse CYCLES_ALBEDO_METALFX_REACTIVE (defaults to true when temporal mode is enabled;
++   * set to 0/false/off to disable reactive disocclusion masking). */
++  static bool configured_reactive_mask();
++
+   /* Execute in-process MetalFX denoising directly on Cycles' live MTLBuffer and MTLCommandQueue.
+    * Returns true on success; returns false on unsupported hardware/OS or error so caller can fall
+    * back cleanly. */
+@@ -286,6 +304,16 @@ class AlbedoMetalFXDenoiser {
+     return 2;
+   }
+ 
++  static bool configured_native_primary_edge_direct()
++  {
++    return false;
++  }
++
++  static bool configured_reactive_mask()
++  {
++    return false;
++  }
++
+   bool denoise(void * /*mtl_command_queue*/,
+                void * /*mtl_render_buffer*/,
+                const AlbedoMetalFXDenoiseParams & /*params*/,
+diff --git a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+index ffd8004e..a35d2d84 100644
+--- a/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
++++ b/intern/cycles/device/metal/albedo_metalfx_denoiser.mm
+@@ -93,14 +93,51 @@
+   int32_t pass_emission;
+   uint32_t subtract_low_emission;
+ 
++  uint32_t has_motion_depth_delta;
++  uint32_t write_motion_dz;
++  uint32_t _pad_u0;
++  uint32_t _pad_u1;
++
+   simd_float4 proj_ray_params;
+   simd_float4 cam_to_world_col0;
+   simd_float4 cam_to_world_col1;
+   simd_float4 cam_to_world_col2;
+   simd_float4x4 prev_clip_from_curr_view;
+ };
+-static_assert(sizeof(UnpackParamsHost) == 256,
+-              "UnpackParamsHost must stay 256 bytes and 16-byte aligned");
++static_assert(sizeof(UnpackParamsHost) == 272,
++              "UnpackParamsHost must stay 272 bytes and 16-byte aligned");
++
++struct ReactiveParamsHost {
++  uint32_t width;
++  uint32_t height;
++  uint32_t depth_reversed;
++  uint32_t should_reset;
++
++  uint32_t is_orthographic;
++  uint32_t has_motion_dz;
++  uint32_t has_prev_camera;
++  uint32_t _pad0;
++
++  float clip_start;
++  float clip_end;
++  float motion_scale_x;
++  float motion_scale_y;
++
++  simd_float4 proj_ray_params;
++  simd_float4x4 prev_view_from_curr_view;
++  simd_float4x4 prev_clip_from_curr_view;
++};
++static_assert(sizeof(ReactiveParamsHost) == 192,
++              "ReactiveParamsHost must stay 192 bytes and 16-byte aligned");
++
++struct ReactiveDilateParamsHost {
++  uint32_t width;
++  uint32_t height;
++  uint32_t should_reset;
++  uint32_t _pad0;
++};
++static_assert(sizeof(ReactiveDilateParamsHost) == 16,
++              "ReactiveDilateParamsHost must stay 16 bytes and 16-byte aligned");
+ 
+ struct PackParamsHost {
+   uint32_t in_width;
+@@ -145,11 +182,21 @@
+ 
+   float native_sample_scale;
+   uint32_t native_depth_is_accumulated;
+-  uint32_t _pad1;
+-  uint32_t _pad2;
++  int32_t native_pass_specular_albedo;
++  int32_t native_pass_normal;
++
++  int32_t native_pass_roughness;
++  uint32_t has_native_direct;
++  uint32_t has_low_gbuf_tex;
++  uint32_t has_camera_matrices;
++
++  simd_float4 cam_to_world_col0;
++  simd_float4 cam_to_world_col1;
++  simd_float4 cam_to_world_col2;
++  simd_float4 proj_ray_params;
+ };
+-static_assert(sizeof(PackParamsHost) == 144,
+-              "PackParamsHost must stay 144 bytes and 16-byte aligned");
++static_assert(sizeof(PackParamsHost) == 224,
++              "PackParamsHost must stay 224 bytes and 16-byte aligned");
+ 
+ static const char *const kAlbedoMetalFXShaders = R"MSL(
+ #include <metal_stdlib>
+@@ -196,6 +243,11 @@
+   int pass_emission;
+   uint subtract_low_emission;
+ 
++  uint has_motion_depth_delta;
++  uint write_motion_dz;
++  uint _pad_u0;
++  uint _pad_u1;
++
+   float4 proj_ray_params;
+   float4 cam_to_world_col0;
+   float4 cam_to_world_col1;
+@@ -203,6 +255,34 @@
+   float4x4 prev_clip_from_curr_view;
+ };
+ 
++struct ReactiveParams {
++  uint width;
++  uint height;
++  uint depth_reversed;
++  uint should_reset;
++
++  uint is_orthographic;
++  uint has_motion_dz;
++  uint has_prev_camera;
++  uint _pad0;
++
++  float clip_start;
++  float clip_end;
++  float motion_scale_x;
++  float motion_scale_y;
++
++  float4 proj_ray_params;
++  float4x4 prev_view_from_curr_view;
++  float4x4 prev_clip_from_curr_view;
++};
++
++struct ReactiveDilateParams {
++  uint width;
++  uint height;
++  uint should_reset;
++  uint _pad0;
++};
++
+ struct PackParams {
+   uint in_width;
+   uint in_height;
+@@ -246,10 +326,26 @@
+ 
+   float native_sample_scale;
+   uint native_depth_is_accumulated;
+-  uint _pad1;
+-  uint _pad2;
++  int native_pass_specular_albedo;
++  int native_pass_normal;
++
++  int native_pass_roughness;
++  uint has_native_direct;
++  uint has_low_gbuf_tex;
++  uint has_camera_matrices;
++
++  float4 cam_to_world_col0;
++  float4 cam_to_world_col1;
++  float4 cam_to_world_col2;
++  float4 proj_ray_params;
+ };
+ 
++static inline float3 perceptual_tonemap_rgb(float3 c) {
++  const float3 pos = max(select(float3(0.0f), c, isfinite(c)), float3(0.0f));
++  const float lum = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
++  return pos / (1.0f + lum);
++}
++
+ static inline float compute_sample_scale(device const float *pixel,
+                                          int pass_sample_count,
+                                          int num_samples) {
+@@ -361,6 +457,7 @@ kernel void albedo_metalfx_unpack_denoised(
+     texture2d<half, access::write> roughness_tex [[texture(6)]],
+     texture2d<half, access::write> trans_tex [[texture(7)]],
+     texture2d<float, access::write> sample_scale_tex [[texture(8)]],
++    texture2d<half, access::write> motion_dz_tex [[texture(9)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.in_width || gid.y >= params.in_height) {
+     return;
+@@ -380,11 +477,12 @@ kernel void albedo_metalfx_unpack_denoised(
+                       pixel[params.pass_noisy_color + 2]) *
+                inv_scale;
+   col = select(float3(0.0f), col, isfinite(col));
++  float3 emiss = float3(0.0f);
+   if (params.subtract_low_emission != 0u && params.pass_emission >= 0) {
+-    float3 emiss = float3(pixel[params.pass_emission + 0],
+-                          pixel[params.pass_emission + 1],
+-                          pixel[params.pass_emission + 2]) *
+-                   inv_scale;
++    emiss = float3(pixel[params.pass_emission + 0],
++                   pixel[params.pass_emission + 1],
++                   pixel[params.pass_emission + 2]) *
++            inv_scale;
+     emiss = select(float3(0.0f), max(emiss, float3(0.0f)), isfinite(emiss));
+     col = max(col - emiss, float3(0.0f));
+   }
+@@ -478,6 +576,7 @@ kernel void albedo_metalfx_unpack_denoised(
+    *  2. Cycles raw PASS_MOTION divided safely by PASS_MOTION_WEIGHT (never unnormalized!)
+    *  3. Analytical camera reprojection from linear view-space position -> prev_view_proj */
+   float2 mv = float2(0.0f);
++  float mv_dz = 0.0f;
+   if (params.pass_motion >= 0 && geom_valid) {
+     float mv_scale = 0.0f;
+     if (params.motion_is_accumulated != 0u) {
+@@ -489,6 +588,10 @@ kernel void albedo_metalfx_unpack_denoised(
+     mv = float2(pixel[params.pass_motion + 0], -pixel[params.pass_motion + 1]) * mv_scale;
+     mv = select(float2(0.0f), mv, isfinite(mv));
+     mv = clamp(mv, float2(-65504.0f), float2(65504.0f));
++    if (params.has_motion_depth_delta != 0u) {
++      const float dz = pixel[params.pass_motion + 2] * mv_scale;
++      mv_dz = isfinite(dz) ? clamp(dz, -65504.0f, 65504.0f) : 0.0f;
++    }
+   } else if (params.use_analytical_motion != 0u && geom_valid && linear_zv > 0.0f) {
+     const float4 view_pos = is_ortho
+                                 ? float4(rx_v, ry_v, -linear_zv, 1.0f)
+@@ -505,8 +608,14 @@ kernel void albedo_metalfx_unpack_denoised(
+     }
+   }
+   motion_tex.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
++  if (params.write_motion_dz != 0u) {
++    motion_dz_tex.write(half4(half(mv_dz), 0.0h, 0.0h, 0.0h), gid);
++  }
+ 
+-  /* Diffuse albedo pass. */
++  /* Diffuse albedo pass. Cycles adds primary surface emission into PASS_DENOISING_ALBEDO
++   * (light_passes.h); when emission is separated for native edge restoration, subtract the
++   * exact same emission before clamping so pure emissives do not poison adjacent diffuse
++   * surfaces with false 0/1 dark halos during MetalFX demodulation. */
+   float3 diff_alb = float3(0.5f);
+   if (params.use_albedo != 0u && params.pass_denoising_albedo >= 0) {
+     diff_alb = float3(pixel[params.pass_denoising_albedo + 0],
+@@ -514,6 +623,9 @@ kernel void albedo_metalfx_unpack_denoised(
+                       pixel[params.pass_denoising_albedo + 2]) *
+                inv_scale;
+     diff_alb = select(float3(0.0f), diff_alb, isfinite(diff_alb));
++    if (params.subtract_low_emission != 0u && params.pass_emission >= 0) {
++      diff_alb = max(diff_alb - emiss, float3(0.0f));
++    }
+     diff_alb = clamp(diff_alb, float3(0.0f), float3(1.0f));
+   }
+   diffuse_tex.write(half4(half(diff_alb.x), half(diff_alb.y), half(diff_alb.z), 1.0h), gid);
+@@ -569,16 +681,334 @@ kernel void albedo_metalfx_unpack_denoised(
+   roughness_tex.write(half4(half(rough), 0.0h, 0.0h, 0.0h), gid);
+ }
+ 
++/* Stage 1.5a: G-buffer disocclusion + moving-boundary reactive mask detector.
++ * Evaluates linear depth, world normal, total reflectance, roughness, 3x3 motion gradients,
++ * and 3x3 depth/normal-guided perceptual radiance against independent input history. */
++kernel void albedo_metalfx_reactive_detect(
++    constant ReactiveParams &params [[buffer(0)]],
++    device atomic_uint *disocc_counter [[buffer(1)]],
++    texture2d<float, access::read> depth_tex [[texture(0)]],
++    texture2d<half, access::read> color_tex [[texture(1)]],
++    texture2d<half, access::read> motion_tex [[texture(2)]],
++    texture2d<half, access::read> diffuse_tex [[texture(3)]],
++    texture2d<half, access::read> specular_tex [[texture(4)]],
++    texture2d<half, access::read> normal_tex [[texture(5)]],
++    texture2d<half, access::read> roughness_tex [[texture(6)]],
++    texture2d<half, access::read> motion_dz_tex [[texture(7)]],
++    texture2d<float, access::read> prev_depth_nrm_tex [[texture(8)]],
++    texture2d<half, access::read> prev_alb_rough_tex [[texture(9)]],
++    texture2d<half, access::read> prev_tm_col_tex [[texture(10)]],
++    texture2d<float, access::write> curr_depth_nrm_tex [[texture(11)]],
++    texture2d<half, access::write> curr_alb_rough_tex [[texture(12)]],
++    texture2d<half, access::write> curr_tm_col_tex [[texture(13)]],
++    texture2d<float, access::write> raw_reactive_tex [[texture(14)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  const bool in_bounds = (gid.x < params.width && gid.y < params.height);
++  uint hard_disocc_flag = 0u;
++
++  if (in_bounds) {
++    const float n = max(params.clip_start, 1e-6f);
++    const float f = max(params.clip_end, n + 1e-4f);
++    const bool is_ortho = (params.is_orthographic != 0u);
++    const bool depth_rev = (params.depth_reversed != 0u);
++
++    bool is_sky = false;
++    float curr_z = decode_metal_ndc_depth(depth_tex.read(gid).x, n, f, is_ortho, depth_rev, is_sky);
++    if (is_sky) {
++      curr_z = 0.0f;
++    }
++
++    float3 curr_nrm = float3(normal_tex.read(gid).rgb);
++    curr_nrm = select(float3(0.0f), curr_nrm, isfinite(curr_nrm));
++    const float curr_nrm_len_sq = dot(curr_nrm, curr_nrm);
++    const bool has_curr_nrm = (!is_sky && curr_nrm_len_sq > 1e-6f);
++    if (has_curr_nrm) {
++      curr_nrm *= rsqrt(curr_nrm_len_sq);
++    } else {
++      curr_nrm = float3(0.0f);
++    }
++
++    float3 curr_diff = max(select(float3(0.0f), float3(diffuse_tex.read(gid).rgb),
++                                  isfinite(float3(diffuse_tex.read(gid).rgb))),
++                           float3(0.0f));
++    float3 curr_spec = max(select(float3(0.0f), float3(specular_tex.read(gid).rgb),
++                                  isfinite(float3(specular_tex.read(gid).rgb))),
++                           float3(0.0f));
++    const float3 curr_alb = clamp(curr_diff + curr_spec, float3(0.0f), float3(2.0f));
++    const float curr_rough_raw = float(roughness_tex.read(gid).x);
++    const float curr_rough = isfinite(curr_rough_raw) ? clamp(curr_rough_raw, 0.0f, 1.0f) : 0.5f;
++
++    /* 3x3 depth/normal-guided perceptual tone-mapped color mean (suppresses low-spp MC noise
++     * while catching moving reflections, moving shadows, and animated lighting changes). */
++    const float3 curr_tm_px = perceptual_tonemap_rgb(float3(color_tex.read(gid).rgb));
++    float3 tm_sum = curr_tm_px;
++    float tm_w_sum = 1.0f;
++    float tm_max_luma = dot(curr_tm_px, float3(0.2126f, 0.7152f, 0.0722f));
++
++    const float2 mv_scale = float2(params.motion_scale_x, params.motion_scale_y);
++    float2 mv_raw = float2(motion_tex.read(gid).xy);
++    const bool mv_finite = all(isfinite(mv_raw));
++    const float2 mv = mv_finite ? (mv_raw * mv_scale) : float2(0.0f);
++    float max_mv_diff = 0.0f;
++
++    for (int dy = -1; dy <= 1; ++dy) {
++      for (int dx = -1; dx <= 1; ++dx) {
++        if (dx == 0 && dy == 0) {
++          continue;
++        }
++        const int nx = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
++        const int ny = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
++        const uint2 nb = uint2(uint(nx), uint(ny));
++
++        float2 nb_mv_raw = float2(motion_tex.read(nb).xy);
++        if (all(isfinite(nb_mv_raw))) {
++          const float2 nb_mv = nb_mv_raw * mv_scale;
++          max_mv_diff = max(max_mv_diff, length(nb_mv - mv));
++        }
++
++        bool nb_sky = false;
++        float nb_z = decode_metal_ndc_depth(depth_tex.read(nb).x, n, f, is_ortho, depth_rev, nb_sky);
++        if (nb_sky != is_sky) {
++          continue;
++        }
++        if (!is_sky) {
++          if (fabs(nb_z - curr_z) > 0.08f * max(nb_z, curr_z)) {
++            continue;
++          }
++          if (has_curr_nrm) {
++            float3 nb_n = select(float3(0.0f), float3(normal_tex.read(nb).rgb),
++                                 isfinite(float3(normal_tex.read(nb).rgb)));
++            const float nl2 = dot(nb_n, nb_n);
++            if (nl2 > 1e-6f && dot(curr_nrm, nb_n * rsqrt(nl2)) < 0.70f) {
++              continue;
++            }
++          }
++        }
++        const float3 nb_tm = perceptual_tonemap_rgb(float3(color_tex.read(nb).rgb));
++        tm_sum += nb_tm;
++        tm_w_sum += 1.0f;
++        tm_max_luma = max(tm_max_luma, dot(nb_tm, float3(0.2126f, 0.7152f, 0.0722f)));
++      }
++    }
++    const float3 curr_tm_mean = tm_sum / tm_w_sum;
++
++    curr_depth_nrm_tex.write(float4(curr_nrm.x, curr_nrm.y, curr_nrm.z, curr_z), gid);
++    curr_alb_rough_tex.write(
++        half4(half(curr_alb.x), half(curr_alb.y), half(curr_alb.z), half(curr_rough)), gid);
++    curr_tm_col_tex.write(
++        half4(half(curr_tm_mean.x), half(curr_tm_mean.y), half(curr_tm_mean.z), half(tm_max_luma)),
++        gid);
++
++    if (params.should_reset != 0u) {
++      raw_reactive_tex.write(float4(1.0f, 0.0f, 0.0f, 0.0f), gid);
++    } else {
++      bool hard_disocc = !mv_finite;
++      const bool is_motion_boundary = (max_mv_diff > 1.25f);
++      float soft_reactive = 0.0f;
++
++      const float2 p = float2(gid) + mv;
++      if (!all(isfinite(p)) || p.x < -0.5f || p.y < -0.5f ||
++          p.x > float(params.width) - 0.5f || p.y > float(params.height) - 0.5f)
++      {
++        hard_disocc = true;
++      }
++
++      if (!hard_disocc) {
++        /* Compute expected previous camera-Z and static camera motion for dynamic vs static check. */
++        float expected_prev_z = curr_z;
++        float depth_tol = 0.05f;
++        if (!is_sky) {
++          if (params.has_motion_dz != 0u) {
++            const float dz_val = float(motion_dz_tex.read(gid).x);
++            if (isfinite(dz_val)) {
++              expected_prev_z = max(curr_z + dz_val, 1e-5f);
++              depth_tol = 0.045f;
++            }
++          } else if (params.has_prev_camera != 0u) {
++            const float2 curr_px = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
++            const float ndc_x = (curr_px.x / float(params.width)) * 2.0f - 1.0f;
++            const float ndc_y = 1.0f - (curr_px.y / float(params.height)) * 2.0f;
++            const float rx_v = fma(ndc_x, params.proj_ray_params.x, params.proj_ray_params.y);
++            const float ry_v = fma(ndc_y, params.proj_ray_params.z, params.proj_ray_params.w);
++            const float4 view_pos = is_ortho
++                                        ? float4(rx_v, ry_v, -curr_z, 1.0f)
++                                        : float4(rx_v * curr_z, ry_v * curr_z, -curr_z, 1.0f);
++            const float4 prev_view = params.prev_view_from_curr_view * view_pos;
++            if (isfinite(prev_view.z) && (-prev_view.z) > 1e-5f) {
++              expected_prev_z = -prev_view.z;
++            }
++            const float4 prev_clip = params.prev_clip_from_curr_view * view_pos;
++            if (isfinite(prev_clip.w) && prev_clip.w > 1e-6f) {
++              const float2 prev_ndc = prev_clip.xy / prev_clip.w;
++              const float2 cam_mv = float2(
++                  (prev_ndc.x * 0.5f + 0.5f) * float(params.width) - curr_px.x,
++                  (0.5f - prev_ndc.y * 0.5f) * float(params.height) - curr_px.y);
++              const float dyn_mag = length(mv - cam_mv);
++              depth_tol = (dyn_mag > 0.75f) ? clamp(0.08f + 0.006f * dyn_mag, 0.08f, 0.20f)
++                                            : 0.045f;
++            }
++          }
++        }
++
++        const float2 p_clamped = clamp(p, float2(0.0f),
++                                       float2(float(params.width - 1u), float(params.height - 1u)));
++        const float2 pf = floor(p_clamped);
++        const float2 frac = p_clamped - pf;
++        const int2 base = int2(pf);
++        const float bw[4] = {
++            (1.0f - frac.x) * (1.0f - frac.y),
++            frac.x * (1.0f - frac.y),
++            (1.0f - frac.x) * frac.y,
++            frac.x * frac.y,
++        };
++
++        float3 prev_tm_acc = float3(0.0f);
++        float prev_tm_max_luma = 0.0f;
++        float prev_tm_w = 0.0f;
++
++        for (uint i = 0u; i < 4u; ++i) {
++          if (bw[i] <= 0.05f) {
++            continue;
++          }
++          const int2 tq = clamp(base + int2(int(i & 1u), int(i >> 1u)),
++                                int2(0),
++                                int2(int(params.width) - 1, int(params.height) - 1));
++          const float4 old_dn = prev_depth_nrm_tex.read(uint2(tq));
++          const float4 old_ar = float4(prev_alb_rough_tex.read(uint2(tq)));
++          const float4 old_tm = float4(prev_tm_col_tex.read(uint2(tq)));
++          if (!all(isfinite(old_dn)) || !all(isfinite(old_ar)) || !all(isfinite(old_tm))) {
++            hard_disocc = true;
++            break;
++          }
++          const float old_z = old_dn.w;
++          const bool old_is_sky = (old_z <= 0.0f);
++          if (old_is_sky != is_sky) {
++            hard_disocc = true;
++            break;
++          }
++          if (!is_sky) {
++            const float rel_dz = fabs(old_z - expected_prev_z) / max(old_z, expected_prev_z);
++            if (rel_dz > depth_tol) {
++              hard_disocc = true;
++              break;
++            }
++            const float3 old_n = old_dn.xyz;
++            const float old_n_len_sq = dot(old_n, old_n);
++            if (has_curr_nrm && old_n_len_sq > 1e-4f) {
++              if (dot(curr_nrm, old_n * rsqrt(old_n_len_sq)) < 0.80f) {
++                hard_disocc = true;
++                break;
++              }
++            }
++            const float3 old_alb = old_ar.rgb;
++            const float dalb = length(curr_alb - old_alb);
++            const float alb_tol = 0.14f + 0.20f * max(length(curr_alb), length(old_alb));
++            if (dalb > alb_tol) {
++              hard_disocc = true;
++              break;
++            }
++            if (fabs(curr_rough - old_ar.a) > 0.35f) {
++              hard_disocc = true;
++              break;
++            }
++          }
++          prev_tm_acc += old_tm.rgb * bw[i];
++          prev_tm_max_luma = max(prev_tm_max_luma, old_tm.a);
++          prev_tm_w += bw[i];
++        }
++
++        if (!hard_disocc && prev_tm_w > 1e-4f) {
++          const float3 prev_tm_mean = prev_tm_acc / prev_tm_w;
++          const float3 tm_diff = fabs(curr_tm_mean - prev_tm_mean);
++          const float max_tm_diff = max(tm_diff.x, max(tm_diff.y, tm_diff.z));
++          const bool is_glossy =
++              (curr_rough < 0.25f) ||
++              (max(curr_spec.x, max(curr_spec.y, curr_spec.z)) > 0.15f);
++          soft_reactive = is_glossy ? smoothstep(0.06f, 0.16f, max_tm_diff)
++                                    : smoothstep(0.11f, 0.26f, max_tm_diff);
++          const float curr_px_luma = dot(curr_tm_px, float3(0.2126f, 0.7152f, 0.0722f));
++          if (curr_px_luma > 0.55f && fabs(curr_px_luma - prev_tm_max_luma) > 0.25f) {
++            soft_reactive = 1.0f;
++          }
++        }
++      }
++
++      hard_disocc_flag = hard_disocc ? 1u : 0u;
++      const bool structural = hard_disocc || is_motion_boundary;
++      const float total_r = structural ? 1.0f : soft_reactive;
++      raw_reactive_tex.write(float4(total_r, structural ? 1.0f : 0.0f, 0.0f, 0.0f), gid);
++    }
++  }
++
++  /* Uniform SIMD-group reduction for >60% scene-cut disocclusion auto-promotion. */
++  const uint sg_disocc = simd_sum(hard_disocc_flag);
++  if (simd_is_first() && sg_disocc > 0u) {
++    atomic_fetch_add_explicit(disocc_counter, sg_disocc, memory_order_relaxed);
++  }
++}
++
++/* Stage 1.5b: 5x5 rounded-disk morphological dilation of structural disocclusions & moving
++ * silhouettes (plus 3x3 dilation of soft reflection/shadow changes) and GPU >60% cut promotion. */
++kernel void albedo_metalfx_reactive_dilate(
++    texture2d<float, access::read> raw_reactive_tex [[texture(0)]],
++    texture2d<float, access::write> reactive_tex [[texture(1)]],
++    device const uint *disocc_counter [[buffer(0)]],
++    constant ReactiveDilateParams &params [[buffer(1)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= params.width || gid.y >= params.height) {
++    return;
++  }
++  const uint total_px = params.width * params.height;
++  if (params.should_reset != 0u ||
++      (total_px > 0u && float(disocc_counter[0]) > 0.60f * float(total_px)))
++  {
++    reactive_tex.write(float4(1.0f, 0.0f, 0.0f, 0.0f), gid);
++    return;
++  }
++
++  float out_r = raw_reactive_tex.read(gid).x;
++  for (int dy = -2; dy <= 2; ++dy) {
++    for (int dx = -2; dx <= 2; ++dx) {
++      const int d2 = dx * dx + dy * dy;
++      if (d2 > 5) {
++        continue;
++      }
++      const int nx = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
++      const int ny = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
++      const float2 raw = raw_reactive_tex.read(uint2(uint(nx), uint(ny))).xy;
++      if (raw.y > 0.5f) {
++        out_r = 1.0f;
++        break;
++      }
++      if (d2 <= 2) {
++        out_r = max(out_r, raw.x * ((d2 == 0) ? 1.0f : 0.85f));
++      }
++    }
++    if (out_r >= 1.0f) {
++      break;
++    }
++  }
++  reactive_tex.write(float4(clamp(out_r, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f), gid);
++}
++
+ /* Stage 3 pack kernel: strictly WRITE-ONLY on render_buffer (never reads in_pixel), eliminating
+- * the in-place alpha data race when upscaling directly over Cycles' shared RenderBuffers MTLBuffer. */
++ * the in-place alpha data race when upscaling directly over Cycles' shared RenderBuffers MTLBuffer.
++ * When ALBEDO_NATIVE_PRIMARY_EDGE=1 is active, performs energy-conserving albedo-demodulated
++ * native re-modulation + joint depth/normal/roughness bilateral irradiance upsampling across BOTH
++ * depth silhouettes AND same-depth material/albedo/normal discontinuities (e.g. 2-4 px dark
++ * windows and concrete mullions). */
+ kernel void albedo_metalfx_pack(
+     device float *render_buffer [[buffer(0)]],
+     constant PackParams &params [[buffer(1)]],
+     device const float *native_render_buffer [[buffer(2)]],
+-    texture2d<half, access::read> out_tex [[texture(0)]],
++    texture2d<half, access::sample> out_tex [[texture(0)]],
+     texture2d<half, access::sample> trans_tex [[texture(1)]],
+     texture2d<float, access::read> sample_scale_tex [[texture(2)]],
+     texture2d<float, access::read> low_depth_tex [[texture(3)]],
++    texture2d<half, access::read> low_diffuse_tex [[texture(4)]],
++    texture2d<half, access::read> low_specular_tex [[texture(5)]],
++    texture2d<half, access::read> low_normal_tex [[texture(6)]],
++    texture2d<half, access::read> low_roughness_tex [[texture(7)]],
+     uint2 gid [[thread_position_in_grid]]) {
+   if (gid.x >= params.out_width || gid.y >= params.out_height) {
+     return;
+@@ -595,14 +1025,23 @@ kernel void albedo_metalfx_pack(
+   float3 rgb = select(float3(0.0f), denoised.rgb, isfinite(denoised.rgb));
+   rgb = max(rgb, float3(0.0f));
+ 
+-  /* Opt-in native-resolution primary visibility & direct-emission composite (ALBEDO_NATIVE_PRIMARY_EDGE=1).
+-   * Preserves crisp 2-4 px emissive windows and silhouette edges during 2x MetalFX upscaling. */
++  /* Opt-in native-resolution primary visibility, albedo-demodulated irradiance re-modulation,
++   * and direct-emission composite (ALBEDO_NATIVE_PRIMARY_EDGE=1). */
+   if (params.has_native_edge != 0u) {
+     const long nat_idx = long(params.native_offset) + long(int(gid.x) + params.out_full_x) +
+                          long(int(out_cy) + params.out_full_y) * long(params.native_stride);
+     device const float *nat_px = native_render_buffer + ulong(nat_idx) * ulong(params.native_pass_stride);
+     const float nat_scale = params.native_sample_scale;
+ 
++    float3 nat_emiss = float3(0.0f);
++    if (params.native_pass_emission >= 0) {
++      nat_emiss = float3(nat_px[params.native_pass_emission + 0],
++                         nat_px[params.native_pass_emission + 1],
++                         nat_px[params.native_pass_emission + 2]) *
++                  nat_scale;
++      nat_emiss = select(float3(0.0f), max(nat_emiss, float3(0.0f)), isfinite(nat_emiss));
++    }
++
+     const float n = max(params.clip_start, 1e-6f);
+     const float f = max(params.clip_end, n + 1e-4f);
+     const bool is_ortho = (params.is_orthographic != 0u);
+@@ -616,7 +1055,22 @@ kernel void albedo_metalfx_pack(
+       if (!isfinite(raw_nz_in) || !isfinite(raw_nz) || raw_nz <= 0.0f) {
+         native_is_sky = true;
+       } else {
+-        native_z = params.native_depth_subtracts_nearclip != 0u ? (n + raw_nz) : raw_nz;
++        float zv = raw_nz;
++        if (params.native_depth_is_ray_length != 0u) {
++          float cos_theta = 1.0f;
++          if (!is_ortho && params.has_camera_matrices != 0u) {
++            const float2 out_px = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
++            const float ndc_x = (out_px.x / float(params.out_width)) * 2.0f - 1.0f;
++            const float ndc_y = 1.0f - (out_px.y / float(params.out_height)) * 2.0f;
++            const float rx_v = fma(ndc_x, params.proj_ray_params.x, params.proj_ray_params.y);
++            const float ry_v = fma(ndc_y, params.proj_ray_params.z, params.proj_ray_params.w);
++            cos_theta = rsqrt(rx_v * rx_v + ry_v * ry_v + 1.0f);
++          }
++          zv = n + raw_nz * cos_theta;
++        } else if (params.native_depth_subtracts_nearclip != 0u) {
++          zv = n + raw_nz;
++        }
++        native_z = zv;
+         if (!isfinite(native_z) || native_z >= f * 0.999f) {
+           native_is_sky = true;
+         }
+@@ -630,89 +1084,347 @@ kernel void albedo_metalfx_pack(
+                       nat_scale;
+       nat_bg = select(float3(0.0f), max(nat_bg, float3(0.0f)), isfinite(nat_bg));
+       rgb = nat_bg;
+-    } else if (params.native_pass_depth >= 0 && !native_is_sky && params.has_low_depth_tex != 0u) {
++    } else if (params.native_pass_depth >= 0 && !native_is_sky &&
++               params.has_low_depth_tex != 0u && params.has_low_gbuf_tex != 0u)
++    {
++      /* In mode 1 (primary G-buffers + emission only, zero direct NEE), opaque non-emissive hits
++       * contribute 0 to native_pass_combined while background sky hits write sky radiance into
++       * BOTH native_pass_combined and native_pass_albedo. Separating nat_bg_part recovers exact
++       * anti-aliased coverage for rooftop rims and thin neon lettering against the sky. */
++      float3 nat_bg_part = float3(0.0f);
++      if (params.has_native_direct == 0u && params.native_pass_combined >= 0) {
++        float3 nat_comb = float3(nat_px[params.native_pass_combined + 0],
++                                 nat_px[params.native_pass_combined + 1],
++                                 nat_px[params.native_pass_combined + 2]) *
++                          nat_scale;
++        nat_comb = select(float3(0.0f), max(nat_comb, float3(0.0f)), isfinite(nat_comb));
++        nat_bg_part = max(nat_comb - nat_emiss, float3(0.0f));
++      }
++
++      /* Extract native-resolution primary reflectance, world normal, and roughness. */
++      float3 nat_diff = float3(0.5f);
++      const bool has_nat_albedo = (params.native_pass_albedo >= 0);
++      if (has_nat_albedo) {
++        nat_diff = float3(nat_px[params.native_pass_albedo + 0],
++                          nat_px[params.native_pass_albedo + 1],
++                          nat_px[params.native_pass_albedo + 2]) *
++                   nat_scale;
++        nat_diff = select(float3(0.0f), nat_diff, isfinite(nat_diff));
++        if (params.restore_emission != 0u && params.native_pass_emission >= 0) {
++          nat_diff = max(nat_diff - nat_emiss, float3(0.0f));
++        }
++        nat_diff = max(nat_diff - nat_bg_part, float3(0.0f));
++        nat_diff = clamp(nat_diff, float3(0.0f), float3(1.0f));
++      }
++
++      float3 nat_spec = float3(0.0f);
++      if (params.native_pass_specular_albedo >= 0) {
++        nat_spec = float3(nat_px[params.native_pass_specular_albedo + 0],
++                          nat_px[params.native_pass_specular_albedo + 1],
++                          nat_px[params.native_pass_specular_albedo + 2]) *
++                   nat_scale;
++        nat_spec = select(float3(0.0f), clamp(nat_spec, float3(0.0f), float3(1.0f)),
++                          isfinite(nat_spec));
++      }
++      const float3 nat_alb = nat_diff + nat_spec;
++
++      float3 nat_nrm = float3(0.0f);
++      bool has_nat_nrm = false;
++      if (params.native_pass_normal >= 0) {
++        float3 raw_cam_n = float3(nat_px[params.native_pass_normal + 0],
++                                  nat_px[params.native_pass_normal + 1],
++                                  nat_px[params.native_pass_normal + 2]) *
++                           nat_scale;
++        raw_cam_n = select(float3(0.0f), raw_cam_n, isfinite(raw_cam_n));
++        if (dot(raw_cam_n, raw_cam_n) > 1e-12f) {
++          float3 out_n = (params.has_camera_matrices != 0u)
++                             ? (params.cam_to_world_col0.xyz * raw_cam_n.x +
++                                params.cam_to_world_col1.xyz * raw_cam_n.y +
++                                params.cam_to_world_col2.xyz * raw_cam_n.z)
++                             : float3(raw_cam_n.x, raw_cam_n.y, -raw_cam_n.z);
++          const float len_sq = dot(out_n, out_n);
++          if (len_sq > 1e-12f) {
++            nat_nrm = out_n * rsqrt(len_sq);
++            has_nat_nrm = true;
++          }
++        }
++      }
++
++      float nat_rough = 0.5f;
++      if (params.native_pass_roughness >= 0) {
++        const float rr = nat_px[params.native_pass_roughness] * nat_scale;
++        nat_rough = isfinite(rr) ? clamp(rr, 0.04f, 1.0f) : 0.5f;
++      }
++
++      const float2 low_pos = (float2(gid) + 0.5f) *
++                                 float2(float(params.in_width), float(params.in_height)) /
++                                 float2(float(params.out_width), float(params.out_height)) -
++                             0.5f;
+       const int2 low_center = int2(
+-          clamp(int((float(gid.x) + 0.5f) * float(params.in_width) / float(params.out_width)),
+-                0,
+-                int(params.in_width) - 1),
+-          clamp(int((float(gid.y) + 0.5f) * float(params.in_height) / float(params.out_height)),
+-                0,
+-                int(params.in_height) - 1));
++          clamp(int(floor(low_pos.x + 0.5f)), 0, int(params.in_width) - 1),
++          clamp(int(floor(low_pos.y + 0.5f)), 0, int(params.in_height) - 1));
++      const uint2 lc_u = uint2(low_center);
++
+       bool low_is_sky = false;
+       const float low_z = decode_metal_ndc_depth(
+-          low_depth_tex.read(uint2(low_center)).x, n, f, is_ortho, depth_rev, low_is_sky);
+-      const float rel_dz = fabs(native_z - low_z) / max(native_z, 1e-3f);
+-      if (low_is_sky || rel_dz > 0.05f) {
+-        float3 center_alb = float3(0.0f);
+-        const bool use_nat_albedo = (params.native_pass_albedo >= 0);
+-        if (use_nat_albedo) {
+-          center_alb = float3(nat_px[params.native_pass_albedo + 0],
+-                              nat_px[params.native_pass_albedo + 1],
+-                              nat_px[params.native_pass_albedo + 2]) *
+-                       nat_scale;
+-          center_alb = select(float3(0.0f), clamp(center_alb, float3(0.0f), float3(1.0f)),
+-                              isfinite(center_alb));
++          low_depth_tex.read(lc_u).x, n, f, is_ortho, depth_rev, low_is_sky);
++      const float3 low_diff = max(select(float3(0.0f), float3(low_diffuse_tex.read(lc_u).rgb),
++                                         isfinite(float3(low_diffuse_tex.read(lc_u).rgb))),
++                                  float3(0.0f));
++      const float3 low_spec = max(select(float3(0.0f), float3(low_specular_tex.read(lc_u).rgb),
++                                         isfinite(float3(low_specular_tex.read(lc_u).rgb))),
++                                  float3(0.0f));
++      const float3 low_alb = low_diff + low_spec;
++
++      /* Also evaluate 2x2 bilinear low-res albedo at fractional low_pos so interior edges of
++       * 2-4 px dark windows / mullions catch cross-texel MetalFX bleed while flat walls stay 0. */
++      float3 low_alb_bilin = low_alb;
++      if (has_nat_albedo) {
++        const float2 lp_clamped = clamp(
++            low_pos,
++            float2(0.0f),
++            float2(float(params.in_width - 1u), float(params.in_height - 1u)));
++        const float2 lpf = floor(lp_clamped);
++        const float2 lfr = lp_clamped - lpf;
++        const int2 lb = int2(lpf);
++        const float lbw[4] = {
++            (1.0f - lfr.x) * (1.0f - lfr.y),
++            lfr.x * (1.0f - lfr.y),
++            (1.0f - lfr.x) * lfr.y,
++            lfr.x * lfr.y,
++        };
++        float3 b_acc = float3(0.0f);
++        float b_wsum = 0.0f;
++        for (uint bi = 0u; bi < 4u; ++bi) {
++          const int2 bq = clamp(lb + int2(int(bi & 1u), int(bi >> 1u)),
++                                int2(0),
++                                int2(int(params.in_width) - 1, int(params.in_height) - 1));
++          bool b_sky = false;
++          (void)decode_metal_ndc_depth(
++              low_depth_tex.read(uint2(bq)).x, n, f, is_ortho, depth_rev, b_sky);
++          if (b_sky) {
++            continue;
++          }
++          const float3 bd = max(select(float3(0.0f), float3(low_diffuse_tex.read(uint2(bq)).rgb),
++                                       isfinite(float3(low_diffuse_tex.read(uint2(bq)).rgb))),
++                                float3(0.0f));
++          const float3 bs = max(select(float3(0.0f), float3(low_specular_tex.read(uint2(bq)).rgb),
++                                       isfinite(float3(low_specular_tex.read(uint2(bq)).rgb))),
++                                float3(0.0f));
++          b_acc += (bd + bs) * lbw[bi];
++          b_wsum += lbw[bi];
+         }
++        if (b_wsum > 1e-4f) {
++          low_alb_bilin = b_acc / b_wsum;
++        }
++      }
++
++      float3 low_nrm = select(float3(0.0f), float3(low_normal_tex.read(lc_u).rgb),
++                              isfinite(float3(low_normal_tex.read(lc_u).rgb)));
++      const float low_nrm_len_sq = dot(low_nrm, low_nrm);
++      const bool has_low_nrm = (!low_is_sky && low_nrm_len_sq > 1e-6f);
++      if (has_low_nrm) {
++        low_nrm *= rsqrt(low_nrm_len_sq);
++      }
+ 
+-        float3 acc_rgb = float3(0.0f);
++      const float low_rough_raw = float(low_roughness_tex.read(lc_u).x);
++      const float low_rough = isfinite(low_rough_raw) ? clamp(low_rough_raw, 0.04f, 1.0f) : 0.5f;
++
++      const float rel_dz = low_is_sky ? 1.0f : (fabs(native_z - low_z) / max(native_z, 1e-3f));
++      const float dn = (has_nat_nrm && has_low_nrm)
++                           ? (1.0f - clamp(dot(nat_nrm, low_nrm), -1.0f, 1.0f))
++                           : 0.0f;
++      const float dalb_near = has_nat_albedo ? length(nat_alb - low_alb) : 0.0f;
++      const float dalb_bilin = has_nat_albedo ? length(nat_alb - low_alb_bilin) : 0.0f;
++      const float dalb = max(dalb_near, dalb_bilin);
++      const float ref_alb_len =
++          max(length(nat_alb), max(length(low_alb), length(low_alb_bilin)));
++      const float rel_dalb = has_nat_albedo ? (dalb / max(ref_alb_len, 0.04f)) : 0.0f;
++      const float drough = fabs(nat_rough - low_rough);
++      const float nat_bg_max = max(nat_bg_part.x, max(nat_bg_part.y, nat_bg_part.z));
++
++      const float w_edge_z = low_is_sky ? 1.0f : smoothstep(0.015f, 0.05f, rel_dz);
++      const float w_edge_n = smoothstep(0.03f, 0.15f, dn);
++      const float w_edge_a =
++          max(smoothstep(0.015f, 0.065f, dalb), smoothstep(0.06f, 0.20f, rel_dalb));
++      const float w_edge_r = smoothstep(0.12f, 0.35f, drough);
++      const float w_edge_bg = smoothstep(0.001f, 0.01f, nat_bg_max);
++      const float edge_strength = max(max(w_edge_z, w_edge_n),
++                                      max(max(w_edge_a, w_edge_r), w_edge_bg));
++
++      if (edge_strength > 0.001f) {
++        constexpr sampler kLinearClamp(
++            coord::normalized, address::clamp_to_edge, filter::linear);
++        const float2 inv_in_res =
++            float2(1.0f / float(params.in_width), 1.0f / float(params.in_height));
++        const float nat_alb_max = max(nat_alb.x, max(nat_alb.y, nat_alb.z));
++        const bool nat_has_refl = (nat_alb_max > 0.01f);
++        const bool nat_is_mirror =
++            (nat_rough < 0.15f) &&
++            (dot(nat_spec, float3(1.0f)) > 2.0f * dot(nat_diff, float3(1.0f)));
++
++        float3 num_L = float3(0.0f);
++        float3 den_rho = float3(0.0f);
+         float w_sum = 0.0f;
+-        for (int dy = -1; dy <= 1; ++dy) {
+-          for (int dx = -1; dx <= 1; ++dx) {
+-            const int nx = clamp(int(gid.x) + dx, 0, int(params.out_width) - 1);
+-            const int ny = clamp(int(gid.y) + dy, 0, int(params.out_height) - 1);
+-            const int2 nl = int2(
+-                clamp(int((float(nx) + 0.5f) * float(params.in_width) / float(params.out_width)),
+-                      0,
+-                      int(params.in_width) - 1),
+-                clamp(int((float(ny) + 0.5f) * float(params.in_height) / float(params.out_height)),
+-                      0,
+-                      int(params.in_height) - 1));
+-            bool nl_sky = false;
+-            const float nl_z = decode_metal_ndc_depth(
+-                low_depth_tex.read(uint2(nl)).x, n, f, is_ortho, depth_rev, nl_sky);
+-            if (nl_sky) {
++
++        float3 fb_num_L = float3(0.0f);
++        float3 fb_den_rho = float3(0.0f);
++        float fb_w_sum = 0.0f;
++
++        for (int dqy = -1; dqy <= 1; ++dqy) {
++          for (int dqx = -1; dqx <= 1; ++dqx) {
++            const int qx = low_center.x + dqx;
++            const int qy = low_center.y + dqy;
++            if (qx < 0 || qx >= int(params.in_width) || qy < 0 || qy >= int(params.in_height)) {
++              continue;
++            }
++            const uint2 q = uint2(uint(qx), uint(qy));
++            bool q_sky = false;
++            const float q_z = decode_metal_ndc_depth(
++                low_depth_tex.read(q).x, n, f, is_ortho, depth_rev, q_sky);
++            if (q_sky) {
++              continue;
++            }
++
++            const float3 q_diff = max(select(float3(0.0f), float3(low_diffuse_tex.read(q).rgb),
++                                             isfinite(float3(low_diffuse_tex.read(q).rgb))),
++                                      float3(0.0f));
++            const float3 q_spec = max(select(float3(0.0f), float3(low_specular_tex.read(q).rgb),
++                                             isfinite(float3(low_specular_tex.read(q).rgb))),
++                                      float3(0.0f));
++            const float3 q_alb = q_diff + q_spec;
++            const float q_alb_max = max(q_alb.x, max(q_alb.y, q_alb.z));
++            const float refl_w = nat_has_refl ? smoothstep(0.008f, 0.045f, q_alb_max) : 1.0f;
++            if (refl_w <= 1e-4f) {
+               continue;
+             }
+-            const float dz = fabs(native_z - nl_z) / max(native_z, 1e-3f);
+-            const float spatial_w = exp(-float(dx * dx + dy * dy) / 1.5f);
+-            const float depth_w = exp(-(dz * dz) / 0.0025f);
+-            float albedo_w = 1.0f;
+-            if (use_nat_albedo) {
+-              const uint tap_cy = params.out_height - 1u - uint(ny);
+-              const long tap_idx = long(params.native_offset) + long(nx + params.out_full_x) +
+-                                   long(int(tap_cy) + params.out_full_y) * long(params.native_stride);
+-              device const float *tap_nat_px =
+-                  native_render_buffer + ulong(tap_idx) * ulong(params.native_pass_stride);
+-              float3 tap_alb = float3(tap_nat_px[params.native_pass_albedo + 0],
+-                                      tap_nat_px[params.native_pass_albedo + 1],
+-                                      tap_nat_px[params.native_pass_albedo + 2]) *
+-                               nat_scale;
+-              tap_alb = select(float3(0.0f), clamp(tap_alb, float3(0.0f), float3(1.0f)),
+-                               isfinite(tap_alb));
+-              const float3 dalb = center_alb - tap_alb;
+-              albedo_w = exp(-dot(dalb, dalb) / 0.125f);
++
++            float3 q_nrm = select(float3(0.0f), float3(low_normal_tex.read(q).rgb),
++                                  isfinite(float3(low_normal_tex.read(q).rgb)));
++            const float q_nrm_len_sq = dot(q_nrm, q_nrm);
++            const bool has_q_nrm = (q_nrm_len_sq > 1e-6f);
++            if (has_q_nrm) {
++              q_nrm *= rsqrt(q_nrm_len_sq);
++            }
++
++            const float q_rough_raw = float(low_roughness_tex.read(q).x);
++            const float q_rough = isfinite(q_rough_raw) ? clamp(q_rough_raw, 0.04f, 1.0f) : 0.5f;
++
++            const float2 dpos = float2(float(qx), float(qy)) - low_pos;
++            const float w_spatial = exp(-dot(dpos, dpos) / 1.1f);
++            const float dz_q = fabs(native_z - q_z) / max(native_z, 1e-3f);
++            const float w_depth = exp(-(dz_q * dz_q) / 0.0025f);
++            const float ndot =
++                (has_nat_nrm && has_q_nrm) ? clamp(dot(nat_nrm, q_nrm), 0.0f, 1.0f) : 1.0f;
++            const float w_normal = (has_nat_nrm && has_q_nrm) ? (ndot * ndot * ndot * ndot) : 1.0f;
++            const float dr = nat_rough - q_rough;
++            const float w_rough = exp(-(dr * dr) / 0.25f);
++            const float3 dalb_q = nat_alb - q_alb;
++            const float w_alb = has_nat_albedo ? exp(-dot(dalb_q, dalb_q) / 0.50f) : 1.0f;
++
++            /* Hardware bilinear sample at (q + 0.5) / in_res gives exact 2x2 footprint average
++             * of MetalFX's upscaled radiance aligned with half-res G-buffer texel q. */
++            const float2 q_uv = (float2(float(qx), float(qy)) + 0.5f) * inv_in_res;
++            float3 L_q = float3(out_tex.sample(kLinearClamp, q_uv).rgb);
++            L_q = select(float3(0.0f), max(L_q, float3(0.0f)), isfinite(L_q));
++
++            const bool q_is_mirror =
++                (q_rough < 0.15f) &&
++                (dot(q_spec, float3(1.0f)) > 2.0f * dot(q_diff, float3(1.0f)));
++            const float mirror_guard = (!nat_is_mirror && q_is_mirror) ? 0.15f : 1.0f;
++
++            const float w_geom = w_spatial * w_depth * w_normal * refl_w * mirror_guard;
++            const float w_full = w_geom * w_rough * w_alb;
++
++            if (w_full > 1e-5f) {
++              num_L += L_q * w_full;
++              den_rho += q_alb * w_full;
++              w_sum += w_full;
+             }
+-            const float w = spatial_w * depth_w * albedo_w;
+-            if (w > 1e-4f) {
+-              float3 tap = float3(out_tex.read(uint2(uint(nx), uint(ny))).rgb);
+-              tap = select(float3(0.0f), max(tap, float3(0.0f)), isfinite(tap));
+-              acc_rgb += tap * w;
+-              w_sum += w;
++            if (w_geom > 1e-5f) {
++              fb_num_L += L_q * w_geom;
++              fb_den_rho += q_alb * w_geom;
++              fb_w_sum += w_geom;
+             }
+           }
+         }
+-        if (w_sum > 1e-4f) {
+-          rgb = acc_rgb / w_sum;
++
++        const float use_w = (w_sum > 1e-4f) ? w_sum : fb_w_sum;
++        if (use_w > 1e-4f) {
++          const float3 avg_L = ((w_sum > 1e-4f) ? num_L : fb_num_L) / use_w;
++          const float3 avg_rho = ((w_sum > 1e-4f) ? den_rho : fb_den_rho) / use_w;
++          if (has_nat_albedo) {
++            const float3 eps = float3(0.005f);
++            const float max_gain = nat_is_mirror ? 1.6f : 4.0f;
++            const float3 gain = clamp((nat_alb + eps) / (avg_rho + eps),
++                                      float3(0.0f),
++                                      float3(max_gain));
++            float3 rgb_remod = avg_L * gain;
++            if (nat_alb_max <= 1e-5f) {
++              rgb_remod = float3(0.0f);
++            }
++            rgb_remod += nat_bg_part;
++            rgb = mix(rgb, rgb_remod, edge_strength);
++          } else {
++            rgb = mix(rgb, avg_L + nat_bg_part, edge_strength);
++          }
++        } else if (nat_bg_max > 1e-4f) {
++          /* Pure emissive + sky silhouette with no non-sky reflective neighbors. */
++          rgb = mix(rgb, nat_bg_part, edge_strength);
++        }
++      }
++
++      /* Opt-in native direct-light shadow-edge detail refinement (ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT=1):
++       * extracts conservative high-frequency luminance ratio from 2x2 native direct-light block. */
++      if (params.has_native_direct != 0u && params.native_pass_combined >= 0) {
++        const float3 luma_w = float3(0.2126f, 0.7152f, 0.0722f);
++        float3 d_nat = float3(nat_px[params.native_pass_combined + 0],
++                              nat_px[params.native_pass_combined + 1],
++                              nat_px[params.native_pass_combined + 2]) *
++                       nat_scale;
++        d_nat = max(select(float3(0.0f), d_nat, isfinite(d_nat)) - nat_emiss, float3(0.0f));
++        const float d_nat_lum = dot(d_nat, luma_w);
++
++        const int bx0 = int(gid.x & ~1u);
++        const int by0 = int(gid.y & ~1u);
++        float block_lum_sum = 0.0f;
++        float block_cnt = 0.0f;
++        for (int by = 0; by < 2; ++by) {
++          for (int bx = 0; bx < 2; ++bx) {
++            const int sx = min(bx0 + bx, int(params.out_width) - 1);
++            const int sy = min(by0 + by, int(params.out_height) - 1);
++            const uint scy = params.out_height - 1u - uint(sy);
++            const long sidx = long(params.native_offset) + long(sx + params.out_full_x) +
++                              long(int(scy) + params.out_full_y) * long(params.native_stride);
++            device const float *spx =
++                native_render_buffer + ulong(sidx) * ulong(params.native_pass_stride);
++            float3 sc = float3(spx[params.native_pass_combined + 0],
++                               spx[params.native_pass_combined + 1],
++                               spx[params.native_pass_combined + 2]) *
++                        nat_scale;
++            float3 se = float3(0.0f);
++            if (params.native_pass_emission >= 0) {
++              se = float3(spx[params.native_pass_emission + 0],
++                          spx[params.native_pass_emission + 1],
++                          spx[params.native_pass_emission + 2]) *
++                   nat_scale;
++              se = select(float3(0.0f), max(se, float3(0.0f)), isfinite(se));
++            }
++            sc = max(select(float3(0.0f), sc, isfinite(sc)) - se, float3(0.0f));
++            block_lum_sum += dot(sc, luma_w);
++            block_cnt += 1.0f;
++          }
++        }
++        const float block_lum = block_lum_sum / max(block_cnt, 1.0f);
++        if (block_lum > 0.03f) {
++          const float direct_ratio = clamp((d_nat_lum + 0.02f) / (block_lum + 0.02f), 0.65f, 1.35f);
++          const float direct_blend = smoothstep(0.03f, 0.15f, block_lum) * 0.5f;
++          rgb *= mix(1.0f, direct_ratio, direct_blend);
+         }
+       }
+     }
+ 
+-    if (params.restore_emission != 0u && params.native_pass_emission >= 0) {
+-      float3 nat_emiss = float3(nat_px[params.native_pass_emission + 0],
+-                                nat_px[params.native_pass_emission + 1],
+-                                nat_px[params.native_pass_emission + 2]) *
+-                         nat_scale;
+-      nat_emiss = select(float3(0.0f), max(nat_emiss, float3(0.0f)), isfinite(nat_emiss));
++    if (params.restore_emission != 0u && params.native_pass_emission >= 0 && !native_is_sky) {
+       rgb = max(rgb, float3(0.0f)) + nat_emiss;
+     }
+   }
+@@ -884,8 +1596,9 @@ static bool camera_has_large_cut(const simd_double4x4 &curr_w2v, const simd_doub
+                                                   prev_v2w.columns[2][1],
+                                                   prev_v2w.columns[2][2]));
+ 
+-  /* Reset on >60 degree orientation cut along any camera basis axis. */
+-  if (simd_dot(cz, pz) < 0.5 || simd_dot(cy, py) < 0.5 || simd_dot(cx, px) < 0.5) {
++  /* Reset on >37 degree orientation cut along any camera basis axis (still allows up to
++   * 35 deg/frame extreme turntable orbits while catching real scene cuts). */
++  if (simd_dot(cz, pz) < 0.80 || simd_dot(cy, py) < 0.80 || simd_dot(cx, px) < 0.80) {
+     return true;
+   }
+ 
+@@ -1027,7 +1740,7 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       !check_pass(params.pass_denoising_normal, 3, "denoising_normal") ||
+       !check_pass(params.pass_denoising_roughness, 1, "denoising_roughness") ||
+       !check_pass(params.pass_denoising_depth, 1, "denoising_depth") ||
+-      !check_pass(params.pass_motion, 2, "motion") ||
++      !check_pass(params.pass_motion, params.motion_has_depth_delta ? 3 : 2, "motion") ||
+       !check_pass(params.pass_motion_weight, 1, "motion_weight") ||
+       !check_pass(params.pass_emission, 3, "emission"))
+   {
+@@ -1072,12 +1785,13 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   AlbedoMetalFXMode mode = AlbedoMetalFXMode::Disabled;
+   uint64_t session_tag = 0;
+   bool auto_exposure = false;
++  bool reactive = false;
+ 
+   bool operator==(const CacheKey &other) const
+   {
+     return in_w == other.in_w && in_h == other.in_h && out_w == other.out_w &&
+            out_h == other.out_h && mode == other.mode && session_tag == other.session_tag &&
+-           auto_exposure == other.auto_exposure;
++           auto_exposure == other.auto_exposure && reactive == other.reactive;
+   }
+ };
+ 
+@@ -1094,6 +1808,18 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+   id<MTLTexture> trans_tex = nil;
+   id<MTLTexture> sample_scale_tex = nil;
+   id<MTLTexture> out_tex = nil;
++  /* Temporal reactive disocclusion & moving-boundary mask resources (key.reactive == true). */
++  id<MTLTexture> reactive_tex = nil;
++  id<MTLTexture> raw_reactive_tex = nil;
++  id<MTLTexture> motion_dz_tex = nil;
++  id<MTLTexture> prev_depth_nrm_tex = nil;
++  id<MTLTexture> curr_depth_nrm_tex = nil;
++  id<MTLTexture> prev_alb_rough_tex = nil;
++  id<MTLTexture> curr_alb_rough_tex = nil;
++  id<MTLTexture> prev_tm_col_tex = nil;
++  id<MTLTexture> curr_tm_col_tex = nil;
++  id<MTLBuffer> disocc_counter_buf = nil;
++  bool valid_reactive_history = false;
+   bool has_run = false;
+   uint32_t history_length = 0;
+   bool has_prev_camera = false;
+@@ -1128,6 +1854,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       trans_tex = other.trans_tex;
+       sample_scale_tex = other.sample_scale_tex;
+       out_tex = other.out_tex;
++      reactive_tex = other.reactive_tex;
++      raw_reactive_tex = other.raw_reactive_tex;
++      motion_dz_tex = other.motion_dz_tex;
++      prev_depth_nrm_tex = other.prev_depth_nrm_tex;
++      curr_depth_nrm_tex = other.curr_depth_nrm_tex;
++      prev_alb_rough_tex = other.prev_alb_rough_tex;
++      curr_alb_rough_tex = other.curr_alb_rough_tex;
++      prev_tm_col_tex = other.prev_tm_col_tex;
++      curr_tm_col_tex = other.curr_tm_col_tex;
++      disocc_counter_buf = other.disocc_counter_buf;
++      valid_reactive_history = other.valid_reactive_history;
+       has_run = other.has_run;
+       history_length = other.history_length;
+       has_prev_camera = other.has_prev_camera;
+@@ -1148,6 +1885,17 @@ static bool validate_buffer_bounds(const AlbedoMetalFXDenoiseParams &params,
+       other.trans_tex = nil;
+       other.sample_scale_tex = nil;
+       other.out_tex = nil;
++      other.reactive_tex = nil;
++      other.raw_reactive_tex = nil;
++      other.motion_dz_tex = nil;
++      other.prev_depth_nrm_tex = nil;
++      other.curr_depth_nrm_tex = nil;
++      other.prev_alb_rough_tex = nil;
++      other.curr_alb_rough_tex = nil;
++      other.prev_tm_col_tex = nil;
++      other.curr_tm_col_tex = nil;
++      other.disocc_counter_buf = nil;
++      other.valid_reactive_history = false;
+       other.has_run = false;
+       other.history_length = 0;
+       other.has_prev_camera = false;
+@@ -1178,6 +1926,17 @@ void release()
+     ALBEDO_RELEASE(trans_tex);
+     ALBEDO_RELEASE(sample_scale_tex);
+     ALBEDO_RELEASE(out_tex);
++    ALBEDO_RELEASE(reactive_tex);
++    ALBEDO_RELEASE(raw_reactive_tex);
++    ALBEDO_RELEASE(motion_dz_tex);
++    ALBEDO_RELEASE(prev_depth_nrm_tex);
++    ALBEDO_RELEASE(curr_depth_nrm_tex);
++    ALBEDO_RELEASE(prev_alb_rough_tex);
++    ALBEDO_RELEASE(curr_alb_rough_tex);
++    ALBEDO_RELEASE(prev_tm_col_tex);
++    ALBEDO_RELEASE(curr_tm_col_tex);
++    ALBEDO_RELEASE(disocc_counter_buf);
++    valid_reactive_history = false;
+     has_run = false;
+     history_length = 0;
+     has_prev_camera = false;
+@@ -1197,8 +1956,12 @@ void release()
+   id<MTLLibrary> library = nil;
+   id<MTLComputePipelineState> pso_unpack_denoised = nil;
+   id<MTLComputePipelineState> pso_unpack_spatial = nil;
++  id<MTLComputePipelineState> pso_reactive_detect = nil;
++  id<MTLComputePipelineState> pso_reactive_dilate = nil;
+   id<MTLComputePipelineState> pso_pack = nil;
+   id<MTLTexture> dummy_r32f_tex = nil;
++  id<MTLTexture> dummy_rgba16f_tex = nil;
++  id<MTLTexture> dummy_r16f_tex = nil;
+   std::deque<CacheEntry> cache;
+ 
+   ~Impl()
+@@ -1211,8 +1974,12 @@ void clear()
+     @autoreleasepool {
+       cache.clear();
+       ALBEDO_RELEASE(dummy_r32f_tex);
++      ALBEDO_RELEASE(dummy_rgba16f_tex);
++      ALBEDO_RELEASE(dummy_r16f_tex);
+       ALBEDO_RELEASE(pso_unpack_denoised);
+       ALBEDO_RELEASE(pso_unpack_spatial);
++      ALBEDO_RELEASE(pso_reactive_detect);
++      ALBEDO_RELEASE(pso_reactive_dilate);
+       ALBEDO_RELEASE(pso_pack);
+       ALBEDO_RELEASE(library);
+       ALBEDO_RELEASE(device);
+@@ -1221,7 +1988,9 @@ void clear()
+ 
+   bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+   {
+-    if (device == dev && pso_unpack_denoised && pso_unpack_spatial && pso_pack && dummy_r32f_tex) {
++    if (device == dev && pso_unpack_denoised && pso_unpack_spatial && pso_reactive_detect &&
++        pso_reactive_dilate && pso_pack && dummy_r32f_tex && dummy_rgba16f_tex && dummy_r16f_tex)
++    {
+       return true;
+     }
+ 
+@@ -1261,6 +2030,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ 
+     pso_unpack_denoised = build_pso(@"albedo_metalfx_unpack_denoised");
+     pso_unpack_spatial = build_pso(@"albedo_metalfx_unpack_spatial");
++    pso_reactive_detect = build_pso(@"albedo_metalfx_reactive_detect");
++    pso_reactive_dilate = build_pso(@"albedo_metalfx_reactive_dilate");
+     pso_pack = build_pso(@"albedo_metalfx_pack");
+     dummy_r32f_tex = make_private_texture_2d(
+         device,
+@@ -1268,7 +2039,22 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         1u,
+         1u,
+         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+-    if (!pso_unpack_denoised || !pso_unpack_spatial || !pso_pack || !dummy_r32f_tex) {
++    dummy_rgba16f_tex = make_private_texture_2d(
++        device,
++        MTLPixelFormatRGBA16Float,
++        1u,
++        1u,
++        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++    dummy_r16f_tex = make_private_texture_2d(
++        device,
++        MTLPixelFormatR16Float,
++        1u,
++        1u,
++        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++    if (!pso_unpack_denoised || !pso_unpack_spatial || !pso_reactive_detect ||
++        !pso_reactive_dilate || !pso_pack || !dummy_r32f_tex || !dummy_rgba16f_tex ||
++        !dummy_r16f_tex)
++    {
+       if (err.empty()) {
+         err = "Failed to initialize Albedo MetalFX pipelines or dummy textures";
+       }
+@@ -1333,6 +2119,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     desc.outputHeight = key.out_h;
+     desc.autoExposureEnabled = key.auto_exposure ? YES : NO;
+     desc.requiresSynchronousInitialization = YES;
++    if (key.reactive) {
++      desc.reactiveMaskTextureEnabled = YES;
++      desc.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
++    }
+ 
+     id<MTLFXTemporalDenoisedScaler> scaler = [desc newTemporalDenoisedScalerWithDevice:device];
+     ALBEDO_RELEASE(desc);
+@@ -1360,58 +2150,69 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     CacheEntry entry;
+     entry.key = key;
+     entry.scaler_obj = scaler;
+-    entry.color_tex = make_private_texture_2d(device,
+-                                              MTLPixelFormatRGBA16Float,
+-                                              key.in_w,
+-                                              key.in_h,
+-                                              scaler.colorTextureUsage | MTLTextureUsageShaderWrite);
+-    entry.depth_tex = make_private_texture_2d(device,
+-                                              MTLPixelFormatR32Float,
+-                                              key.in_w,
+-                                              key.in_h,
+-                                              scaler.depthTextureUsage | MTLTextureUsageShaderWrite);
++    const MTLTextureUsage rw_usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    entry.color_tex = make_private_texture_2d(
++        device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, scaler.colorTextureUsage | rw_usage);
++    entry.depth_tex = make_private_texture_2d(
++        device, MTLPixelFormatR32Float, key.in_w, key.in_h, scaler.depthTextureUsage | rw_usage);
+     entry.motion_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatRG16Float,
+-        key.in_w,
+-        key.in_h,
+-        scaler.motionTextureUsage | MTLTextureUsageShaderWrite);
+-    entry.diffuse_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatRGBA16Float,
+-        key.in_w,
+-        key.in_h,
+-        scaler.diffuseAlbedoTextureUsage | MTLTextureUsageShaderWrite);
+-    entry.specular_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatRGBA16Float,
+-        key.in_w,
+-        key.in_h,
+-        scaler.specularAlbedoTextureUsage | MTLTextureUsageShaderWrite);
++        device, MTLPixelFormatRG16Float, key.in_w, key.in_h, scaler.motionTextureUsage | rw_usage);
++    entry.diffuse_tex = make_private_texture_2d(device,
++                                                MTLPixelFormatRGBA16Float,
++                                                key.in_w,
++                                                key.in_h,
++                                                scaler.diffuseAlbedoTextureUsage | rw_usage);
++    entry.specular_tex = make_private_texture_2d(device,
++                                                 MTLPixelFormatRGBA16Float,
++                                                 key.in_w,
++                                                 key.in_h,
++                                                 scaler.specularAlbedoTextureUsage | rw_usage);
+     entry.normal_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatRGBA16Float,
+-        key.in_w,
+-        key.in_h,
+-        scaler.normalTextureUsage | MTLTextureUsageShaderWrite);
++        device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, scaler.normalTextureUsage | rw_usage);
+     entry.roughness_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatR16Float,
+-        key.in_w,
+-        key.in_h,
+-        scaler.roughnessTextureUsage | MTLTextureUsageShaderWrite);
++        device, MTLPixelFormatR16Float, key.in_w, key.in_h, scaler.roughnessTextureUsage | rw_usage);
+     entry.trans_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatR16Float,
+-        key.in_w,
+-        key.in_h,
+-        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+-    entry.out_tex = make_private_texture_2d(
+-        device,
+-        MTLPixelFormatRGBA16Float,
+-        key.out_w,
+-        key.out_h,
+-        scaler.outputTextureUsage | MTLTextureUsageShaderRead);
++        device, MTLPixelFormatR16Float, key.in_w, key.in_h, rw_usage);
++    entry.out_tex = make_private_texture_2d(device,
++                                            MTLPixelFormatRGBA16Float,
++                                            key.out_w,
++                                            key.out_h,
++                                            scaler.outputTextureUsage | MTLTextureUsageShaderRead);
++
++    if (key.reactive) {
++      entry.reactive_tex = make_private_texture_2d(device,
++                                                   MTLPixelFormatR8Unorm,
++                                                   key.in_w,
++                                                   key.in_h,
++                                                   scaler.reactiveTextureUsage |
++                                                       MTLTextureUsageShaderWrite);
++      entry.raw_reactive_tex = make_private_texture_2d(
++          device, MTLPixelFormatRG8Unorm, key.in_w, key.in_h, rw_usage);
++      entry.motion_dz_tex = make_private_texture_2d(
++          device, MTLPixelFormatR16Float, key.in_w, key.in_h, rw_usage);
++      entry.prev_depth_nrm_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, rw_usage);
++      entry.curr_depth_nrm_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA32Float, key.in_w, key.in_h, rw_usage);
++      entry.prev_alb_rough_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, rw_usage);
++      entry.curr_alb_rough_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, rw_usage);
++      entry.prev_tm_col_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, rw_usage);
++      entry.curr_tm_col_tex = make_private_texture_2d(
++          device, MTLPixelFormatRGBA16Float, key.in_w, key.in_h, rw_usage);
++      entry.disocc_counter_buf = [device newBufferWithLength:16
++                                                     options:MTLResourceStorageModeShared];
++      if (!entry.reactive_tex || !entry.raw_reactive_tex || !entry.motion_dz_tex ||
++          !entry.prev_depth_nrm_tex || !entry.curr_depth_nrm_tex || !entry.prev_alb_rough_tex ||
++          !entry.curr_alb_rough_tex || !entry.prev_tm_col_tex || !entry.curr_tm_col_tex ||
++          !entry.disocc_counter_buf)
++      {
++        err = "Failed to allocate reactive disocclusion textures for MTLFXTemporalDenoisedScaler";
++        return nullptr;
++      }
++    }
+ 
+     if (!entry.color_tex || !entry.depth_tex || !entry.motion_tex || !entry.diffuse_tex ||
+         !entry.specular_tex || !entry.normal_tex || !entry.roughness_tex || !entry.trans_tex ||
+@@ -1650,16 +2451,37 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ {
+   const char *env = std::getenv("ALBEDO_NATIVE_PRIMARY_EDGE_SPP");
+   if (!env || env[0] == '\0') {
+-    return 2;
++    return 4;
+   }
+   char *end = nullptr;
+   const long parsed = std::strtol(env, &end, 10);
+   if (end == env || *end != '\0' || parsed <= 0) {
+-    return 2;
++    return 4;
+   }
+   return static_cast<int>(std::clamp<long>(parsed, 1, 4));
+ }
+ 
++bool AlbedoMetalFXDenoiser::configured_native_primary_edge_direct()
++{
++  return parse_bool_env("ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT");
++}
++
++bool AlbedoMetalFXDenoiser::configured_reactive_mask()
++{
++  if (!is_enabled()) {
++    return false;
++  }
++  const char *env = std::getenv("CYCLES_ALBEDO_METALFX_REACTIVE");
++  if (!env || env[0] == '\0') {
++    return true;
++  }
++  const std::string val = to_lower_ascii(env);
++  if (val == "0" || val == "off" || val == "false" || val == "no" || val == "none") {
++    return false;
++  }
++  return true;
++}
++
+ void AlbedoMetalFXDenoiser::clear_cache()
+ {
+   if (!impl_) {
+@@ -1730,6 +2552,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     CacheEntry *entry = nullptr;
+ 
+     const bool auto_exposure = configured_auto_exposure();
++    const bool want_reactive = params.enable_reactive_mask;
+     if (requested_mode == AlbedoMetalFXMode::Denoised || requested_mode == AlbedoMetalFXMode::Auto) {
+ #    if defined(MAC_OS_VERSION_26_0)
+       if (@available(macOS 26.0, *)) {
+@@ -1739,7 +2562,8 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+                            out_h,
+                            AlbedoMetalFXMode::Denoised,
+                            params.session_tag,
+-                           auto_exposure};
++                           auto_exposure,
++                           want_reactive};
+         std::string denoised_err;
+         entry = impl_->get_or_create_denoised(key, local_result.cache_hit, denoised_err);
+         if (entry) {
+@@ -1768,7 +2592,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+ #    if defined(MAC_OS_VERSION_13_0)
+       if (@available(macOS 13.0, *)) {
+         const CacheKey key{
+-            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial, params.session_tag, false};
++            in_w, in_h, out_w, out_h, AlbedoMetalFXMode::Spatial, params.session_tag, false, false};
+         std::string spatial_err;
+         entry = impl_->get_or_create_spatial(key, local_result.cache_hit, spatial_err);
+         if (entry) {
+@@ -1821,7 +2645,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     const simd_double4x4 curr_vp_d =
+         params.has_camera_matrices ? simd_mul(curr_v2c_d, curr_w2v_d) : mat4d_identity();
+ 
+-    bool should_reset = params.reset_history || !entry->has_run || explicit_reset;
++    const bool use_reactive = use_denoised && entry->key.reactive && entry->reactive_tex != nil;
++    bool should_reset = params.reset_history || !entry->has_run || explicit_reset ||
++                        (use_reactive && !entry->valid_reactive_history);
+     if (!should_reset && use_denoised) {
+       if (params.has_camera_matrices != entry->has_prev_camera) {
+         should_reset = true;
+@@ -1840,32 +2666,41 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     }
+ 
+     bool use_analytical_motion = false;
++    bool has_prev_cam_reproj = false;
+     simd_float4x4 prev_clip_from_curr_view_f = matrix_identity_float4x4;
+-    if (use_denoised && !should_reset && params.pass_motion < 0 &&
+-        params.pass_denoising_depth >= 0 && params.has_camera_matrices && entry->has_prev_camera)
+-    {
+-      auto mat4d_exact_equal = [](const simd_double4x4 &a, const simd_double4x4 &b) -> bool {
+-        for (int c = 0; c < 4; ++c) {
+-          for (int r = 0; r < 4; ++r) {
+-            if (std::fabs(a.columns[c][r] - b.columns[c][r]) > 1e-9) {
+-              return false;
++    simd_float4x4 prev_view_from_curr_view_f = matrix_identity_float4x4;
++    if (use_denoised && !should_reset && params.has_camera_matrices && entry->has_prev_camera) {
++      const simd_double4x4 curr_v2w_d = simd_inverse(curr_w2v_d);
++      const simd_double4x4 prev_view_from_curr_view_d =
++          simd_mul(entry->prev_world_to_view, curr_v2w_d);
++      const simd_double4x4 prev_clip_from_curr_view_d =
++          simd_mul(entry->prev_view_proj, curr_v2w_d);
++      if (mat4d_is_finite(curr_v2w_d) && mat4d_is_finite(prev_view_from_curr_view_d) &&
++          mat4d_is_finite(prev_clip_from_curr_view_d))
++      {
++        prev_view_from_curr_view_f = mat4f_from_double(prev_view_from_curr_view_d);
++        prev_clip_from_curr_view_f = mat4f_from_double(prev_clip_from_curr_view_d);
++        has_prev_cam_reproj = true;
++
++        if (params.pass_motion < 0 && params.pass_denoising_depth >= 0) {
++          auto mat4d_exact_equal = [](const simd_double4x4 &a, const simd_double4x4 &b) -> bool {
++            for (int c = 0; c < 4; ++c) {
++              for (int r = 0; r < 4; ++r) {
++                if (std::fabs(a.columns[c][r] - b.columns[c][r]) > 1e-9) {
++                  return false;
++                }
++              }
+             }
++            return true;
++          };
++          if (!mat4d_exact_equal(curr_w2v_d, entry->prev_world_to_view) ||
++              !mat4d_exact_equal(curr_v2c_d, entry->prev_view_to_clip))
++          {
++            use_analytical_motion = true;
+           }
+         }
+-        return true;
+-      };
+-      if (!mat4d_exact_equal(curr_w2v_d, entry->prev_world_to_view) ||
+-          !mat4d_exact_equal(curr_v2c_d, entry->prev_view_to_clip))
+-      {
+-        const simd_double4x4 curr_v2w_d = simd_inverse(curr_w2v_d);
+-        const simd_double4x4 prev_clip_from_curr_view_d =
+-            simd_mul(entry->prev_view_proj, curr_v2w_d);
+-        if (mat4d_is_finite(curr_v2w_d) && mat4d_is_finite(prev_clip_from_curr_view_d)) {
+-          prev_clip_from_curr_view_f = mat4f_from_double(prev_clip_from_curr_view_d);
+-          use_analytical_motion = true;
+-        } else {
+-          should_reset = true;
+-        }
++      } else if (params.pass_motion < 0 && params.pass_denoising_depth >= 0) {
++        should_reset = true;
+       }
+     }
+ 
+@@ -1943,7 +2778,13 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+             (params.native_pass_depth < 0 ||
+              params.native_pass_depth + 1 <= params.native_pass_stride) &&
+             (params.native_pass_albedo < 0 ||
+-             params.native_pass_albedo + 3 <= params.native_pass_stride);
++             params.native_pass_albedo + 3 <= params.native_pass_stride) &&
++            (params.native_pass_specular_albedo < 0 ||
++             params.native_pass_specular_albedo + 3 <= params.native_pass_stride) &&
++            (params.native_pass_normal < 0 ||
++             params.native_pass_normal + 3 <= params.native_pass_stride) &&
++            (params.native_pass_roughness < 0 ||
++             params.native_pass_roughness + 1 <= params.native_pass_stride);
+         if (offsets_ok && nat_bytes <= params.native_edge_buffer_length) {
+           use_native_edge = true;
+           native_buf = ALBEDO_BRIDGE_ID(id<MTLBuffer>, params.native_edge_mtl_buffer);
+@@ -1955,6 +2796,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     const bool subtract_low_emission =
+         (params.pass_emission >= 0) &&
+         (separate_emission || (params.skip_pack && params.subtract_emission_for_native_edge));
++    const bool write_motion_dz = use_reactive && entry->motion_dz_tex != nil;
++    id<MTLTexture> active_motion_dz_tex =
++        write_motion_dz ? entry->motion_dz_tex : impl_->dummy_r16f_tex;
+ 
+     UnpackParamsHost unpack_params{};
+     unpack_params.in_width = in_w;
+@@ -1989,6 +2833,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+     unpack_params.write_sample_scale = need_sample_scale_tex ? 1u : 0u;
+     unpack_params.pass_emission = params.pass_emission;
+     unpack_params.subtract_low_emission = subtract_low_emission ? 1u : 0u;
++    unpack_params.has_motion_depth_delta = params.motion_has_depth_delta ? 1u : 0u;
++    unpack_params.write_motion_dz = write_motion_dz ? 1u : 0u;
++    unpack_params._pad_u0 = 0u;
++    unpack_params._pad_u1 = 0u;
+     unpack_params.proj_ray_params = proj_ray_params;
+     unpack_params.cam_to_world_col0 = cam_to_world_col0;
+     unpack_params.cam_to_world_col1 = cam_to_world_col1;
+@@ -2033,8 +2881,16 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+             params.native_sample_scale :
+             1.0f;
+     pack_params.native_depth_is_accumulated = params.native_depth_is_accumulated ? 1u : 0u;
+-    pack_params._pad1 = 0u;
+-    pack_params._pad2 = 0u;
++    pack_params.native_pass_specular_albedo = params.native_pass_specular_albedo;
++    pack_params.native_pass_normal = params.native_pass_normal;
++    pack_params.native_pass_roughness = params.native_pass_roughness;
++    pack_params.has_native_direct = params.native_has_direct_light ? 1u : 0u;
++    pack_params.has_low_gbuf_tex = use_denoised ? 1u : 0u;
++    pack_params.has_camera_matrices = params.has_camera_matrices ? 1u : 0u;
++    pack_params.cam_to_world_col0 = cam_to_world_col0;
++    pack_params.cam_to_world_col1 = cam_to_world_col1;
++    pack_params.cam_to_world_col2 = cam_to_world_col2;
++    pack_params.proj_ray_params = proj_ray_params;
+ 
+     id<MTLCommandBuffer> cb = [queue commandBuffer];
+     if (!cb) {
+@@ -2064,6 +2920,7 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         [ce setTexture:entry->roughness_tex atIndex:6];
+         [ce setTexture:entry->trans_tex atIndex:7];
+         [ce setTexture:active_sample_scale_tex atIndex:8];
++        [ce setTexture:active_motion_dz_tex atIndex:9];
+         dispatch_2d(ce, impl_->pso_unpack_denoised, in_w, in_h);
+       } else {
+         [ce setComputePipelineState:impl_->pso_unpack_spatial];
+@@ -2075,6 +2932,76 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       [ce endEncoding];
+     }
+ 
++    /* Stage 1.5: Compute G-buffer disocclusion + moving-boundary reactive mask (5x5 dilated)
++     * and GPU >60% scene-cut disocclusion auto-promotion before MetalFX temporal accumulation. */
++    if (use_reactive) {
++      std::memset([entry->disocc_counter_buf contents], 0, 16);
++      entry->valid_reactive_history = false;
++
++      ReactiveParamsHost rparams{};
++      rparams.width = in_w;
++      rparams.height = in_h;
++      rparams.depth_reversed = params.depth_reversed ? 1u : 0u;
++      rparams.should_reset = should_reset ? 1u : 0u;
++      rparams.is_orthographic = params.is_orthographic ? 1u : 0u;
++      rparams.has_motion_dz = (params.pass_motion >= 0 && params.motion_has_depth_delta) ? 1u : 0u;
++      rparams.has_prev_camera = has_prev_cam_reproj ? 1u : 0u;
++      rparams._pad0 = 0u;
++      rparams.clip_start = params.clip_start;
++      rparams.clip_end = params.clip_end;
++      rparams.motion_scale_x = 1.0f;
++      rparams.motion_scale_y = 1.0f;
++      rparams.proj_ray_params = proj_ray_params;
++      rparams.prev_view_from_curr_view = prev_view_from_curr_view_f;
++      rparams.prev_clip_from_curr_view = prev_clip_from_curr_view_f;
++
++      {
++        id<MTLComputeCommandEncoder> re = [cb computeCommandEncoder];
++        if (!re) {
++          local_result.error_message = "Failed to create reactive detect MTLComputeCommandEncoder";
++          return finish(false);
++        }
++        re.label = @"AlbedoMetalFX ReactiveDetect";
++        [re setComputePipelineState:impl_->pso_reactive_detect];
++        [re setBytes:&rparams length:sizeof(rparams) atIndex:0];
++        [re setBuffer:entry->disocc_counter_buf offset:0 atIndex:1];
++        [re setTexture:entry->depth_tex atIndex:0];
++        [re setTexture:entry->color_tex atIndex:1];
++        [re setTexture:entry->motion_tex atIndex:2];
++        [re setTexture:entry->diffuse_tex atIndex:3];
++        [re setTexture:entry->specular_tex atIndex:4];
++        [re setTexture:entry->normal_tex atIndex:5];
++        [re setTexture:entry->roughness_tex atIndex:6];
++        [re setTexture:active_motion_dz_tex atIndex:7];
++        [re setTexture:entry->prev_depth_nrm_tex atIndex:8];
++        [re setTexture:entry->prev_alb_rough_tex atIndex:9];
++        [re setTexture:entry->prev_tm_col_tex atIndex:10];
++        [re setTexture:entry->curr_depth_nrm_tex atIndex:11];
++        [re setTexture:entry->curr_alb_rough_tex atIndex:12];
++        [re setTexture:entry->curr_tm_col_tex atIndex:13];
++        [re setTexture:entry->raw_reactive_tex atIndex:14];
++        dispatch_2d(re, impl_->pso_reactive_detect, in_w, in_h);
++        [re endEncoding];
++      }
++
++      ReactiveDilateParamsHost dparams{in_w, in_h, should_reset ? 1u : 0u, 0u};
++      {
++        id<MTLComputeCommandEncoder> de = [cb computeCommandEncoder];
++        if (!de) {
++          local_result.error_message = "Failed to create reactive dilate MTLComputeCommandEncoder";
++          return finish(false);
++        }
++        de.label = @"AlbedoMetalFX ReactiveDilate";
++        [de setComputePipelineState:impl_->pso_reactive_dilate];
++        [de setBuffer:entry->disocc_counter_buf offset:0 atIndex:0];
++        [de setBytes:&dparams length:sizeof(dparams) atIndex:1];
++        [de setTexture:entry->raw_reactive_tex atIndex:0];
++        [de setTexture:entry->reactive_tex atIndex:1];
++        dispatch_2d(de, impl_->pso_reactive_dilate, in_w, in_h);
++        [de endEncoding];
++      }
++    }
++
+     /* Stage 2: Encode MetalFX denoiser/scaler into the exact same command buffer. */
+     if (use_denoised) {
+ #    if defined(MAC_OS_VERSION_26_0)
+@@ -2084,6 +3011,9 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+         scaler.colorTexture = entry->color_tex;
+         scaler.depthTexture = entry->depth_tex;
+         scaler.motionTexture = entry->motion_tex;
++        if (use_reactive) {
++          scaler.reactiveMaskTexture = entry->reactive_tex;
++        }
+         scaler.diffuseAlbedoTexture = entry->diffuse_tex;
+         scaler.specularAlbedoTexture = entry->specular_tex;
+         scaler.normalTexture = entry->normal_tex;
+@@ -2142,6 +3072,10 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       [pe setTexture:entry->trans_tex atIndex:1];
+       [pe setTexture:active_sample_scale_tex atIndex:2];
+       [pe setTexture:(use_denoised ? entry->depth_tex : impl_->dummy_r32f_tex) atIndex:3];
++      [pe setTexture:(use_denoised ? entry->diffuse_tex : impl_->dummy_rgba16f_tex) atIndex:4];
++      [pe setTexture:(use_denoised ? entry->specular_tex : impl_->dummy_rgba16f_tex) atIndex:5];
++      [pe setTexture:(use_denoised ? entry->normal_tex : impl_->dummy_rgba16f_tex) atIndex:6];
++      [pe setTexture:(use_denoised ? entry->roughness_tex : impl_->dummy_r16f_tex) atIndex:7];
+       dispatch_2d(pe, impl_->pso_pack, out_w, out_h);
+       [pe endEncoding];
+     }
+@@ -2158,8 +3092,21 @@ bool ensure_pipelines(id<MTLDevice> dev, std::string &err)
+       return finish(false);
+     }
+ 
++    if (use_reactive) {
++      std::swap(entry->prev_depth_nrm_tex, entry->curr_depth_nrm_tex);
++      std::swap(entry->prev_alb_rough_tex, entry->curr_alb_rough_tex);
++      std::swap(entry->prev_tm_col_tex, entry->curr_tm_col_tex);
++      entry->valid_reactive_history = true;
++      const uint32_t disocc_px = *static_cast<const uint32_t *>([entry->disocc_counter_buf contents]);
++      const uint64_t total_px = uint64_t(in_w) * uint64_t(in_h);
++      local_result.disocclusion_ratio =
++          (total_px > 0u) ? (static_cast<float>(disocc_px) / static_cast<float>(total_px)) : 0.0f;
++      local_result.auto_reset_disocclusion = (!should_reset) && (local_result.disocclusion_ratio > 0.60f);
++    }
++
+     entry->has_run = true;
+-    entry->history_length = should_reset ? 1u : (entry->history_length + 1u);
++    entry->history_length =
++        (should_reset || local_result.auto_reset_disocclusion) ? 1u : (entry->history_length + 1u);
+     if (use_denoised && params.has_camera_matrices) {
+       entry->has_prev_camera = true;
+       entry->prev_is_orthographic = params.is_orthographic;
+diff --git a/intern/cycles/integrator/denoiser_gpu.cpp b/intern/cycles/integrator/denoiser_gpu.cpp
+index 9e33befd..7ae274c5 100644
+--- a/intern/cycles/integrator/denoiser_gpu.cpp
++++ b/intern/cycles/integrator/denoiser_gpu.cpp
+@@ -458,6 +458,7 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+   int pass_motion = buffer_params.get_pass_offset(PASS_DENOISING_BACKWARD_MOTION);
+   int pass_motion_weight = PASS_UNUSED;
+   bool motion_is_accumulated = true;
++  bool motion_has_depth_delta = (pass_motion != PASS_UNUSED);
+   if (pass_motion == PASS_UNUSED) {
+     const int raw_motion = buffer_params.get_pass_offset(PASS_MOTION);
+     const int raw_motion_weight = buffer_params.get_pass_offset(PASS_MOTION_WEIGHT);
+@@ -465,6 +466,7 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+       pass_motion = raw_motion;
+       pass_motion_weight = raw_motion_weight;
+       motion_is_accumulated = false;
++      motion_has_depth_delta = false;
+     }
+   }
+ 
+@@ -536,8 +538,12 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+     fx_params.pass_emission = buffer_params.get_pass_offset(PASS_EMISSION);
+     fx_params.depth_is_accumulated = depth_is_accumulated;
+     fx_params.motion_is_accumulated = motion_is_accumulated;
++    fx_params.motion_has_depth_delta = motion_has_depth_delta;
+     fx_params.depth_is_ray_length = depth_is_ray_length;
+     fx_params.depth_subtracts_nearclip = depth_subtracts_nearclip;
++    fx_params.enable_reactive_mask = !in_session_subframe && temporal_requested &&
++                                     (pass_type == PASS_COMBINED) &&
++                                     AlbedoMetalFXDenoiser::configured_reactive_mask();
+ 
+     if (!skip_pack && is_upscaled && pass_type == PASS_COMBINED &&
+         metalfx_native_edge_buffers_ != nullptr &&
+@@ -566,6 +572,14 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+         fx_params.native_pass_depth = nat_depth;
+         fx_params.native_pass_albedo = metalfx_native_edge_params_.get_pass_offset(
+             PASS_DENOISING_ALBEDO);
++        fx_params.native_pass_specular_albedo = metalfx_native_edge_params_.get_pass_offset(
++            PASS_DENOISING_SPECULAR_ALBEDO);
++        fx_params.native_pass_normal = metalfx_native_edge_params_.get_pass_offset(
++            PASS_DENOISING_NORMAL);
++        fx_params.native_pass_roughness = metalfx_native_edge_params_.get_pass_offset(
++            PASS_DENOISING_ROUGHNESS);
++        fx_params.native_has_direct_light =
++            AlbedoMetalFXDenoiser::configured_native_primary_edge_direct();
+         fx_params.native_sample_scale = 1.0f /
+                                         float(std::max(1, metalfx_native_edge_num_samples_));
+         /* PASS_DENOISING_DEPTH stores wait-free minimum positive camera-Z when
+@@ -653,6 +667,9 @@ bool DenoiserGPU::denoise_buffer_metalfx_impl(const BufferParams &buffer_params,
+               << ", req_reset=" << fx_params.reset_history
+               << ", eff_reset=" << result.effective_reset_history
+               << ", hist_len=" << result.history_length
++              << ", reactive=" << fx_params.enable_reactive_mask
++              << ", disocc=" << result.disocclusion_ratio
++              << ", auto_cut=" << result.auto_reset_disocclusion
+               << ", skip_pack=" << fx_params.skip_pack
+               << ", jitter=(" << fx_params.jitter_x << "," << fx_params.jitter_y << ")"
+               << ", auto_exp=" << AlbedoMetalFXDenoiser::configured_auto_exposure()
+diff --git a/intern/cycles/integrator/path_trace.cpp b/intern/cycles/integrator/path_trace.cpp
+index af50e4f4..75b9b966 100644
+--- a/intern/cycles/integrator/path_trace.cpp
++++ b/intern/cycles/integrator/path_trace.cpp
+@@ -92,11 +92,13 @@ static float2 albedo_native_edge_subpixel_jitter(const int sample_idx, const int
+     };
+     return kOffsets3[sample_idx % 3];
+   }
++  /* 4x Rotated-Grid Supersampling (RGSS): exact zero-mean with 4 distinct X and 4 distinct Y
++   * sample projections to eliminate stair-stepping on thin horizontal slabs & vertical mullions. */
+   static const float2 kOffsets4[4] = {
+-      make_float2(-0.25f, -0.25f),
+-      make_float2(+0.25f, +0.25f),
+-      make_float2(-0.25f, +0.25f),
+-      make_float2(+0.25f, -0.25f),
++      make_float2(-0.375f, -0.125f),
++      make_float2(+0.125f, -0.375f),
++      make_float2(-0.125f, +0.375f),
++      make_float2(+0.375f, +0.125f),
+   };
+   return kOffsets4[sample_idx & 3];
+ }
+@@ -1007,7 +1009,8 @@ int PathTrace::render_native_primary_edge_guide(PathTraceWork *path_trace_work,
+   cam.dx *= sx;
+   cam.dy *= sy;
+ 
+-  device_scene_->data.integrator.albedo_native_primary_only = 1;
++  device_scene_->data.integrator.albedo_native_primary_only =
++      AlbedoMetalFXDenoiser::configured_native_primary_edge_direct() ? 2 : 1;
+ 
+   path_trace_work->swap_render_buffers(native_edge_buffers_);
+   const auto restore_state = make_scoped_defer([&]() {
+diff --git a/intern/cycles/kernel/film/denoising_passes.h b/intern/cycles/kernel/film/denoising_passes.h
+index 07837671..d1e9eea0 100644
+--- a/intern/cycles/kernel/film/denoising_passes.h
++++ b/intern/cycles/kernel/film/denoising_passes.h
+@@ -281,9 +281,16 @@ ccl_device_forceinline void film_write_denoising_features_surface(KernelGlobals
+   }
+ 
+   if (is_first_bounce && kernel_data.film.pass_denoising_backward_motion != PASS_UNUSED) {
+-    const float3 backward_motion = primitive_motion_vector_backward_depth_delta(kg, sd);
+-    film_write_pass_float3(buffer + kernel_data.film.pass_denoising_backward_motion,
+-                           backward_motion);
++    /* Weight by opaque_fraction * denoising_feature_throughput so transparent surfaces
++     * (e.g. storefront glazing) partition motion cleanly with geometry behind them instead
++     * of summing 2x-3x backward motion vectors across transparent bounces. */
++    const float motion_weight = opaque_fraction * average(denoising_feature_throughput);
++    if (motion_weight > 0.0f) {
++      const float3 backward_motion = ensure_finite(
++          primitive_motion_vector_backward_depth_delta(kg, sd) * motion_weight);
++      film_write_pass_float3(buffer + kernel_data.film.pass_denoising_backward_motion,
++                             backward_motion);
++    }
+   }
+ 
+   /* Portion deferred to the next bounce. Specularity uses the feature weight, transparent
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index c85ee0b1..f74c0da7 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -1387,11 +1387,22 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     }
+ 
+ #if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NATIVE_EDGE)
+-    /* Native-resolution 1 spp primary edge & direct-emission guide pass: stop immediately
+-     * after emission and primary G-buffer writes (zero shadow rays, zero indirect bounces). */
+-    if (kernel_data.integrator.albedo_native_primary_only && !(sd.flag & SD_TRANSPARENT)) {
+-      return LABEL_NONE;
++    /* Native-resolution primary edge & direct-emission guide pass:
++     *   mode 1: primary G-buffers + direct emission only (zero shadow rays, zero indirect bounces;
++     *           transparent surfaces continue only transparent pass-through without NEE/reflections).
++     *   mode 2 (ALBEDO_NATIVE_PRIMARY_EDGE_DIRECT=1): also evaluate primary direct-light NEE
++     *           before terminating (still zero indirect bounces). */
++    const int native_primary_mode = kernel_data.integrator.albedo_native_primary_only;
++    if (native_primary_mode != 0) {
++      if (INTEGRATOR_STATE(state, path, bounce) > 0) {
++        return LABEL_NONE;
++      }
++      if (native_primary_mode == 1 && !(sd.flag & SD_TRANSPARENT)) {
++        return LABEL_NONE;
++      }
+     }
++#else
++    constexpr int native_primary_mode = 0;
+ #endif
+ 
+     /* Load random number state. */
+@@ -1399,7 +1410,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     path_state_rng_load(state, &rng_state);
+ 
+ #if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
+-    if (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) {
++    if (native_primary_mode == 0 && (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
+       surface_shader_prepare_guiding(kg, state, &sd, &rng_state);
+       guiding_write_debug_passes(kg, state, &sd, render_buffer);
+     }
+@@ -1408,30 +1419,56 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     /* Online spatial hash-grid radiance cache (opt-in via CYCLES_ALBEDO_NRC=1):
+      * during warmup training (anchors != nullptr) or when pre-SVM early-exit was bypassed,
+      * populates or queries the cache at bounce >= 2. */
+-    if (!nrc_pre_svm_checked &&
++    if (native_primary_mode == 0 && !nrc_pre_svm_checked &&
+         integrate_surface_albedo_nrc(kg, state, &sd, nrc_dir, render_buffer))
+     {
+       return LABEL_NONE;
+     }
+ #endif
+ 
+-    /* Direct light. */
+-    PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
+-    const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
+-        kg, state, &sd, &rng_state);
+-    if (result == SHADER_EVAL_CACHE_MISS) {
+-      return LABEL_CACHE_MISS;
++    /* Direct light (skipped for mode 1 transparent pass-through; executed for mode 0 & mode 2). */
++    if (native_primary_mode != 1) {
++      PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
++      const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
++          kg, state, &sd, &rng_state);
++      if (result == SHADER_EVAL_CACHE_MISS) {
++        return LABEL_CACHE_MISS;
++      }
++    }
++
++    if (native_primary_mode == 2 && !(sd.flag & SD_TRANSPARENT)) {
++      return LABEL_NONE;
+     }
+ 
+ #if defined(__AO__)
+     /* Ambient occlusion pass. */
+-    if (kernel_data.kernel_features & KERNEL_FEATURE_AO) {
++    if (native_primary_mode == 0 && (kernel_data.kernel_features & KERNEL_FEATURE_AO)) {
+       PROFILING_EVENT(PROFILING_SHADE_SURFACE_AO);
+       integrate_surface_ao(kg, state, &sd, &rng_state);
+     }
+ #endif
+ 
+     PROFILING_EVENT(PROFILING_SHADE_SURFACE_INDIRECT_LIGHT);
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NATIVE_EDGE)
++    if (native_primary_mode != 0) {
++      /* Deterministically continue through mixed transparent/glass layers (e.g. storefront
++       * glazing) using exact analytical transparency instead of stochastically sampling a
++       * glossy lobe and dropping the path with zero interior albedo. */
++      if (sd.flag & SD_TRANSPARENT) {
++        const Spectrum trans = surface_shader_transparency(&sd);
++        if (!is_zero(trans) &&
++            INTEGRATOR_STATE(state, path, transparent_bounce) <
++                kernel_data.integrator.transparent_max_bounce)
++        {
++          INTEGRATOR_STATE_WRITE(state, ray, tmin) = intersection_t_offset(sd.ray_length);
++          INTEGRATOR_STATE_WRITE(state, path, throughput) *= trans;
++          path_state_next(kg, state, LABEL_TRANSMIT | LABEL_TRANSPARENT, sd.flag);
++          return LABEL_TRANSMIT | LABEL_TRANSPARENT;
++        }
++      }
++      return LABEL_NONE;
++    }
++#endif
+     continue_path_label = integrate_surface_bsdf_bssrdf_bounce(kg, state, &sd, &rng_state);
+ #ifdef __VOLUME__
+   }

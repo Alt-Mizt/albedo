@@ -1,0 +1,3370 @@
+diff --git a/intern/cycles/device/metal/bvh.h b/intern/cycles/device/metal/bvh.h
+index b9489409..30e5af5c 100644
+--- a/intern/cycles/device/metal/bvh.h
++++ b/intern/cycles/device/metal/bvh.h
+@@ -37,6 +37,10 @@ class BVHMetal : public BVH {
+ 
+   bool extended_limits = false;
+ 
++  /* True when every TLAS instance visibility fits strictly in the 8-bit hardware mask
++   * (non-zero, no bits above bit 7), so MetalRT hardware culling is exact. */
++  bool tlas_mask_exact = false;
++
+   bool build(Progress &progress, id<MTLDevice> device, id<MTLCommandQueue> queue, bool refit);
+ 
+   BVHMetal(const BVHParams &params,
+diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
+index a38eec2d..ff44e393 100644
+--- a/intern/cycles/device/metal/bvh.mm
++++ b/intern/cycles/device/metal/bvh.mm
+@@ -1133,6 +1133,7 @@ static MTLComponentTransform component_transform_make_unit()
+ 
+     uint32_t instance_index = 0;
+     uint32_t motion_transform_index = 0;
++    tlas_mask_exact = true;
+ 
+     blas_array.clear();
+     blas_array.reserve(num_instances);
+@@ -1160,7 +1161,13 @@ static MTLComponentTransform component_transform_make_unit()
+       uint32_t accel_struct_index = get_blas_index(blas);
+ 
+       /* The MetalRT visibility mask can only contain 8 bits by default. */
+-      uint32_t mask = ob->visibility_for_tracing() & 0xFF;
++      const uint32_t ob_vis = ob->visibility_for_tracing();
++      uint32_t mask = ob_vis & 0xFF;
++
++      /* Only traceable geometry BLAS instances can trigger intersection functions. */
++      if (blas != nullptr && (0 == mask || (ob_vis & ~0xFFu) != 0)) {
++        tlas_mask_exact = false;
++      }
+ 
+       /* Have to have at least one bit in the mask, or else instance would always be culled. */
+       if (0 == mask) {
+diff --git a/intern/cycles/device/metal/device_impl.h b/intern/cycles/device/metal/device_impl.h
+index 0faaa124..14dd19ad 100644
+--- a/intern/cycles/device/metal/device_impl.h
++++ b/intern/cycles/device/metal/device_impl.h
+@@ -44,6 +44,7 @@ class MetalDevice : public Device {
+   bool use_metalrt_extended_limits = false;
+   bool motion_blur = false;
+   bool use_pcmi = false;
++  bool metalrt_tlas_mask_exact = false;
+ 
+   id<MTLBuffer> blas_buffer = nil;
+ 
+@@ -104,10 +105,12 @@ class MetalDevice : public Device {
+ 
+   MetalPipelineType kernel_specialization_level = PSO_GENERIC;
+ 
+-  /* Scene-bounded capacities specialized into PSO_SPECIALIZED_SHADE only
++  /* Scene-bounded capacities and feature masks specialized into PSO_SPECIALIZED_*
+    * (protected by existing_devices_mutex). */
+   int specialized_max_closure = MAX_CLOSURE;
+   int specialized_svm_stack_size = SVM_STACK_SIZE;
++  uint32_t specialized_bsdf_mask = ALBEDO_BSDF_ALL;
++  bool specialized_curve_transparent_shadows = true;
+ 
+   int device_id = 0;
+ 
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index bd5585c9..4b07bdc7 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -13,6 +13,7 @@
+ #  include <unistd.h>
+ #  include <mutex>
+ 
++#  include "device/metal/albedo_metalfx_denoiser.h"
+ #  include "device/metal/albedo_sparse.h"
+ #  include "device/metal/device.h"
+ #  include "device/metal/device_impl.h"
+@@ -21,13 +22,14 @@
+ #    include "integrator/albedo_prb_host.h"
+ #    include "scene/image.h"
+ #    include "scene/light.h"
+-#    include "scene/object.h"
+-#    include "scene/shader.h"
+-#    include "scene/shader_graph.h"
+-#    include "scene/shader_nodes.h"
+ #  endif
+ 
++#  include "scene/hair.h"
++#  include "scene/object.h"
+ #  include "scene/scene.h"
++#  include "scene/shader.h"
++#  include "scene/shader_graph.h"
++#  include "scene/shader_nodes.h"
+ #  include "scene/svm.h"
+ 
+ #  include "session/display_driver.h"
+@@ -551,13 +553,261 @@ static int bucket_svm_stack_size(const int required)
+   return DebugFlags().metal.use_local_atomic_sort;
+ }
+ 
++static bool albedo_env_restir_di_enabled()
++{
++  const char *env = getenv("CYCLES_ALBEDO_RESTIR_DI");
++  if (!env || env[0] == '\0') {
++    return false;
++  }
++  char *end = nullptr;
++  const long value = strtol(env, &end, 10);
++  return (end != env && *end == '\0' && value > 0);
++}
++
++static uint32_t albedo_compute_scene_bsdf_mask(Scene *scene)
++{
++  if (!scene || !scene->shader_manager || scene->shader_manager->use_osl()) {
++    return ALBEDO_BSDF_ALL;
++  }
++
++  auto socket_may_be_nonzero_float = [](ShaderNode *n, const char *socket_name) {
++    const ShaderInput *in = n->input(socket_name);
++    if (!in || in->link != nullptr || in->constant_folded_in) {
++      return true;
++    }
++    return fabsf(n->get_float(in->socket_type)) > 0.0f;
++  };
++  auto socket_may_be_nonzero_int = [](ShaderNode *n, const char *socket_name) {
++    const ShaderInput *in = n->input(socket_name);
++    if (!in || in->link != nullptr || in->constant_folded_in) {
++      return true;
++    }
++    return n->get_int(in->socket_type) != 0;
++  };
++  auto socket_may_be_lt_one_float = [](ShaderNode *n, const char *socket_name) {
++    const ShaderInput *in = n->input(socket_name);
++    if (!in || in->link != nullptr || in->constant_folded_in) {
++      return true;
++    }
++    return n->get_float(in->socket_type) < 1.0f;
++  };
++
++  uint32_t mask = 0;
++
++  for (const Shader *shader : scene->shaders) {
++    if (!shader) {
++      continue;
++    }
++    if (shader->reference_count() == 0 && shader != scene->default_surface &&
++        shader != scene->default_light && shader != scene->default_background)
++    {
++      continue;
++    }
++    if (!shader->graph) {
++      return ALBEDO_BSDF_ALL;
++    }
++
++    for (ShaderNode *node : shader->graph->nodes) {
++      if (!node) {
++        continue;
++      }
++      if (node->type == PrincipledHairBsdfNode::get_node_type()) {
++        const auto *hair_node = static_cast<const PrincipledHairBsdfNode *>(node);
++        if (hair_node->get_model() == NODE_PRINCIPLED_HAIR_HUANG) {
++          mask |= ALBEDO_BSDF_HAIR_HUANG | ALBEDO_BSDF_TRANSPARENT;
++        }
++        else {
++          mask |= ALBEDO_BSDF_HAIR_CHIANG;
++        }
++        continue;
++      }
++
++      const ClosureType ct = node->get_closure_type();
++      if (ct == CLOSURE_NONE_ID) {
++        continue;
++      }
++
++      switch (ct) {
++        case CLOSURE_BSDF_PRINCIPLED_ID: {
++          mask |= ALBEDO_BSDF_PRINCIPLED | ALBEDO_BSDF_GGX;
++          if (node->type != PrincipledBsdfNode::get_node_type()) {
++            return ALBEDO_BSDF_ALL;
++          }
++          if (socket_may_be_lt_one_float(node, "Alpha")) {
++            mask |= ALBEDO_BSDF_TRANSPARENT;
++          }
++          if (socket_may_be_nonzero_float(node, "Metallic")) {
++            mask |= ALBEDO_BSDF_FRESNEL_F82;
++          }
++          if (socket_may_be_nonzero_float(node, "Coat Weight")) {
++            mask |= ALBEDO_BSDF_FRESNEL_DIELECTRIC;
++          }
++          if (socket_may_be_nonzero_float(node, "Sheen Weight")) {
++            mask |= ALBEDO_BSDF_SHEEN;
++          }
++          if (socket_may_be_nonzero_float(node, "Diffuse Roughness")) {
++            mask |= ALBEDO_BSDF_OREN_NAYAR;
++          }
++          if (socket_may_be_nonzero_float(node, "Anisotropic")) {
++            mask |= ALBEDO_BSDF_MICROFACET_ANISO;
++          }
++          if (socket_may_be_nonzero_float(node, "Thin Film Thickness")) {
++            mask |= ALBEDO_BSDF_THIN_FILM;
++          }
++          const bool thin_wall = socket_may_be_nonzero_int(node, "Thin Wall");
++          if (socket_may_be_nonzero_float(node, "Transmission Weight")) {
++            mask |= ALBEDO_BSDF_GGX_TRANSMIT;
++            if (thin_wall) {
++              mask |= ALBEDO_BSDF_THIN_GLASS | ALBEDO_BSDF_TRANSPARENT;
++            }
++          }
++          if (socket_may_be_nonzero_float(node, "Subsurface Weight") && thin_wall) {
++            mask |= ALBEDO_BSDF_TRANSLUCENT | ALBEDO_BSDF_OREN_NAYAR;
++          }
++          break;
++        }
++        case CLOSURE_BSDF_DIFFUSE_ID:
++        case CLOSURE_BSDF_OREN_NAYAR_ID:
++          if (socket_may_be_nonzero_float(node, "Roughness")) {
++            mask |= ALBEDO_BSDF_OREN_NAYAR;
++          }
++          break;
++        case CLOSURE_BSDF_TRANSLUCENT_ID:
++          mask |= ALBEDO_BSDF_TRANSLUCENT;
++          break;
++        case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
++          mask |= ALBEDO_BSDF_TRANSLUCENT | ALBEDO_BSDF_OREN_NAYAR;
++          break;
++        case CLOSURE_BSDF_TRANSPARENT_ID:
++          mask |= ALBEDO_BSDF_TRANSPARENT;
++          break;
++        case CLOSURE_BSDF_RAY_PORTAL_ID:
++          mask |= ALBEDO_BSDF_RAY_PORTAL;
++          break;
++        case CLOSURE_BSDF_MICROFACET_GGX_ID:
++        case CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID:
++          mask |= ALBEDO_BSDF_GGX;
++          if (node->input("Anisotropy") && socket_may_be_nonzero_float(node, "Anisotropy")) {
++            mask |= ALBEDO_BSDF_MICROFACET_ANISO;
++          }
++          break;
++        case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
++          mask |= ALBEDO_BSDF_GGX | ALBEDO_BSDF_GGX_TRANSMIT;
++          break;
++        case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
++        case CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID:
++          mask |= ALBEDO_BSDF_GGX | ALBEDO_BSDF_GGX_TRANSMIT | ALBEDO_BSDF_FRESNEL_DIELECTRIC;
++          if (node->input("Thin Film Thickness") &&
++              socket_may_be_nonzero_float(node, "Thin Film Thickness"))
++          {
++            mask |= ALBEDO_BSDF_THIN_FILM;
++          }
++          break;
++        case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
++          mask |= ALBEDO_BSDF_BECKMANN;
++          if (node->input("Anisotropy") && socket_may_be_nonzero_float(node, "Anisotropy")) {
++            mask |= ALBEDO_BSDF_MICROFACET_ANISO;
++          }
++          break;
++        case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
++        case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
++          mask |= ALBEDO_BSDF_BECKMANN | ALBEDO_BSDF_GGX_TRANSMIT |
++                  ALBEDO_BSDF_FRESNEL_DIELECTRIC | ALBEDO_BSDF_THIN_FILM;
++          break;
++        case CLOSURE_BSDF_PHYSICAL_CONDUCTOR:
++          mask |= ALBEDO_BSDF_GGX | ALBEDO_BSDF_BECKMANN | ALBEDO_BSDF_FRESNEL_CONDUCTOR |
++                  ALBEDO_BSDF_MICROFACET_ANISO | ALBEDO_BSDF_THIN_FILM;
++          break;
++        case CLOSURE_BSDF_F82_CONDUCTOR:
++          mask |= ALBEDO_BSDF_GGX | ALBEDO_BSDF_BECKMANN | ALBEDO_BSDF_FRESNEL_F82 |
++                  ALBEDO_BSDF_MICROFACET_ANISO | ALBEDO_BSDF_THIN_FILM;
++          break;
++        case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
++          mask |= ALBEDO_BSDF_ASHIKHMIN_SHIRLEY | ALBEDO_BSDF_MICROFACET_ANISO;
++          break;
++        case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
++          mask |= ALBEDO_BSDF_VELVET;
++          break;
++        case CLOSURE_BSDF_SHEEN_ID:
++          mask |= ALBEDO_BSDF_SHEEN;
++          break;
++        case CLOSURE_BSDF_DIFFUSE_TOON_ID:
++        case CLOSURE_BSDF_GLOSSY_TOON_ID:
++          mask |= ALBEDO_BSDF_TOON;
++          break;
++        case CLOSURE_BSDF_HAIR_REFLECTION_ID:
++        case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
++          mask |= ALBEDO_BSDF_HAIR_KAJIYA;
++          break;
++        case CLOSURE_BSDF_HAIR_CHIANG_ID:
++          mask |= ALBEDO_BSDF_HAIR_CHIANG;
++          break;
++        case CLOSURE_BSDF_HAIR_HUANG_ID:
++          mask |= ALBEDO_BSDF_HAIR_HUANG | ALBEDO_BSDF_TRANSPARENT;
++          break;
++        case CLOSURE_BSSRDF_BURLEY_ID:
++        case CLOSURE_BSSRDF_RANDOM_WALK_ID:
++        case CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID:
++        case CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID:
++        case CLOSURE_HOLDOUT_ID:
++        case CLOSURE_VOLUME_ABSORPTION_ID:
++        case CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID:
++        case CLOSURE_VOLUME_FOURNIER_FORAND_ID:
++        case CLOSURE_VOLUME_RAYLEIGH_ID:
++        case CLOSURE_VOLUME_DRAINE_ID:
++        case CLOSURE_VOLUME_MIE_ID:
++          break;
++        default:
++          return ALBEDO_BSDF_ALL;
++      }
++    }
++  }
++
++  return mask;
++}
++
++static bool albedo_scene_has_curve_transparent_shadows(Scene *scene)
++{
++  if (!scene) {
++    return true;
++  }
++  for (const Object *ob : scene->objects) {
++    if (!ob || !ob->get_geometry() || !ob->get_geometry()->is_hair()) {
++      continue;
++    }
++    const array<Node *> &used_shaders = ob->get_geometry()->get_used_shaders();
++    if (used_shaders.empty()) {
++      const Shader *def = scene->default_surface;
++      if (def &&
++          ((def->has_surface_transparent && def->get_use_transparent_shadow()) || def->has_volume))
++      {
++        return true;
++      }
++      continue;
++    }
++    for (const Node *shader_node : used_shaders) {
++      const Shader *shader = static_cast<const Shader *>(shader_node);
++      if (shader && ((shader->has_surface_transparent && shader->get_use_transparent_shadow()) ||
++                     shader->has_volume))
++      {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
+                                       const uint kernel_features,
+                                       string *source)
+ {
+   string global_defines;
+-  if (use_adaptive_compilation()) {
+-    global_defines += "#define __KERNEL_FEATURES__ " + to_string(kernel_features) + "\n";
++  const uint effective_features = (pso_type != PSO_GENERIC && launch_params &&
++                                   launch_params->data.kernel_features != 0) ?
++                                      launch_params->data.kernel_features :
++                                      kernel_features;
++  if (use_adaptive_compilation() || pso_type != PSO_GENERIC) {
++    global_defines += "#define __KERNEL_FEATURES__ " + to_string(effective_features) + "\n";
+   }
+ 
+   if (use_local_atomic_sort()) {
+@@ -578,6 +828,7 @@ static int bucket_svm_stack_size(const int required)
+   global_defines += "#define WITH_CYCLES_DEBUG\n";
+ #  endif
+ 
++  bool prb_env_active = false;
+ #  ifdef WITH_ALBEDO_PRB
+   /* Leave all adjoint instructions out of ordinary render pipelines. Keep
+    * the launch parameter layout identical to the host in both variants. */
+@@ -586,13 +837,36 @@ static int bucket_svm_stack_size(const int required)
+   const char *output = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
+   if (target && *target && output && *output) {
+     global_defines += "#define WITH_ALBEDO_PRB\n";
++    prb_env_active = true;
+   }
+ #  endif
+-  /* Keep the directional histogram and its register pressure out of generic
+-   * pipelines unless guiding was explicitly requested at process launch. */
++  /* Strip opt-in Albedo subsystems out of default E0 Metal PSOs so register pressure
++   * and instruction footprint stay minimal unless explicitly requested via env vars. */
+   const char *guide = getenv("CYCLES_ALBEDO_GI_GUIDE");
+-  if (guide && guide[0] == '1' && guide[1] == '\0') {
++  const bool guide_env_active = (guide && guide[0] == '1' && guide[1] == '\0' && !prb_env_active);
++  if (guide_env_active) {
+     global_defines += "#define WITH_ALBEDO_GI_GUIDE\n";
++    global_defines += "#define WITH_ALBEDO_NRC\n";
++  }
++  else if (!prb_env_active) {
++    const char *nrc_env = getenv("CYCLES_ALBEDO_NRC");
++    if (nrc_env && nrc_env[0] != '\0' && nrc_env[0] != '0') {
++      global_defines += "#define WITH_ALBEDO_NRC\n";
++      global_defines += "#define WITH_ALBEDO_NRC_CACHE\n";
++    }
++  }
++  if (albedo_env_restir_di_enabled()) {
++    global_defines += "#define WITH_ALBEDO_RESTIR_DI\n";
++  }
++  if (const char *restir_temporal_env = getenv("ALBEDO_RESTIR_TEMPORAL")) {
++    if (restir_temporal_env[0] != '\0' && restir_temporal_env[0] != '0') {
++      global_defines += "#define WITH_ALBEDO_RESTIR_TEMPORAL\n";
++    }
++  }
++  if (AlbedoMetalFXDenoiser::is_enabled() &&
++      AlbedoMetalFXDenoiser::configured_native_primary_edge())
++  {
++    global_defines += "#define WITH_ALBEDO_NATIVE_EDGE\n";
+   }
+   global_defines += "#define __KERNEL_METAL_APPLE__\n";
+   if (@available(macos 14.0, *)) {
+@@ -615,13 +889,30 @@ static int bucket_svm_stack_size(const int required)
+   global_defines += "#define __KERNEL_METAL_TARGET_CPU_ARM64__\n";
+ #  endif
+ 
++  if (pso_type == PSO_SPECIALIZED_INTERSECT) {
++    global_defines += "#define __ALBEDO_METAL_INTERSECT_ONLY__\n";
++    if (use_metalrt && metalrt_tlas_mask_exact &&
++        (effective_features & KERNEL_FEATURE_SHADOW_CATCHER) == 0)
++    {
++      global_defines += "#define __ALBEDO_METALRT_TLAS_MASK_EXACT__\n";
++    }
++    if (!specialized_curve_transparent_shadows) {
++      global_defines += "#define __ALBEDO_CURVE_TRANSPARENT_SHADOWS__ 0\n";
++    }
++  }
++
+   if (pso_type == PSO_SPECIALIZED_SHADE) {
++    global_defines += "#define __ALBEDO_METAL_SHADE_ONLY__\n";
+     const int clamped_max_closure = max(CAUSTICS_MAX_CLOSURE,
+                                         min(specialized_max_closure, MAX_CLOSURE));
+     const int clamped_svm_stack_size = max(32, min(specialized_svm_stack_size, SVM_STACK_SIZE));
+     global_defines += "#define __ALBEDO_MAX_CLOSURE__ " + to_string(clamped_max_closure) + "\n";
+     global_defines += "#define __ALBEDO_SVM_STACK_SIZE__ " + to_string(clamped_svm_stack_size) +
+                       "\n";
++    global_defines += "#define __ALBEDO_BSDF_MASK__ " + to_string(specialized_bsdf_mask) + "U\n";
++    if (launch_params && launch_params->data.integrator.use_albedo_compact_opaque == 2) {
++      global_defines += "#define __ALBEDO_ALL_COMPACT_OPAQUE__ 1\n";
++    }
+   }
+ 
+   /* Replace specific KernelData "dot" dereferences with a Metal function_constant identifier of
+@@ -1412,9 +1703,13 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+    * closure_alloc_extra() never indexes past ShaderData::closure[MAX_CLOSURE]. */
+   int new_max_closure = MAX_CLOSURE;
+   int new_svm_stack_size = SVM_STACK_SIZE;
++  uint32_t new_bsdf_mask = ALBEDO_BSDF_ALL;
++  bool new_curve_transparent_shadows = true;
+   if (scene) {
+     const int data_closures = int(scene->dscene.data.max_closures);
+     new_max_closure = bucket_max_closure(data_closures + 2);
++    new_bsdf_mask = albedo_compute_scene_bsdf_mask(scene);
++    new_curve_transparent_shadows = albedo_scene_has_curve_transparent_shadows(scene);
+ 
+     if (scene->shader_manager && !scene->shader_manager->use_osl()) {
+       if (const auto *svm_manager = dynamic_cast<const SVMShaderManager *>(
+@@ -1432,26 +1727,55 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+     thread_scoped_lock lock(existing_devices_mutex);
+     new_max_closure = max(new_max_closure,
+                           bucket_max_closure(int(launch_params->data.max_closures)));
+-    if (specialized_max_closure != new_max_closure ||
+-        specialized_svm_stack_size != new_svm_stack_size)
+-    {
++    const bool intersect_changed = (specialized_curve_transparent_shadows !=
++                                    new_curve_transparent_shadows);
++    const bool shade_changed = (specialized_max_closure != new_max_closure ||
++                                specialized_svm_stack_size != new_svm_stack_size ||
++                                specialized_bsdf_mask != new_bsdf_mask);
++    if (intersect_changed || shade_changed) {
+       specialized_max_closure = new_max_closure;
+       specialized_svm_stack_size = new_svm_stack_size;
+-      metal_printf("Scene-bounded PSO_SPECIALIZED_SHADE: MAX_CLOSURE=%d, SVM_STACK_SIZE=%d",
+-                   specialized_max_closure,
+-                   specialized_svm_stack_size);
+-      if (kernel_specialization_level >= PSO_SPECIALIZED_SHADE) {
++      specialized_bsdf_mask = new_bsdf_mask;
++      specialized_curve_transparent_shadows = new_curve_transparent_shadows;
++      metal_printf(
++          "Scene-specialized Metal PSOs: MAX_CLOSURE=%d, SVM_STACK_SIZE=%d, BSDF_MASK=0x%x, "
++          "tlas_mask_exact=%d, curve_trans_shadows=%d",
++          specialized_max_closure,
++          specialized_svm_stack_size,
++          specialized_bsdf_mask,
++          int(metalrt_tlas_mask_exact),
++          int(specialized_curve_transparent_shadows));
++      if (intersect_changed && kernel_specialization_level >= PSO_SPECIALIZED_INTERSECT) {
++        refresh_source_and_kernels_md5(PSO_SPECIALIZED_INTERSECT);
++      }
++      if (shade_changed && kernel_specialization_level >= PSO_SPECIALIZED_SHADE) {
+         refresh_source_and_kernels_md5(PSO_SPECIALIZED_SHADE);
+       }
+     }
+   }
+ 
+   /* For responsive rendering, specialize the kernels in the background, and only if there isn't an
+-   * existing "optimize_for_scene" request in flight. */
++   * existing "optimize_for_scene" request in flight. Compile PSO_SPECIALIZED_INTERSECT and
++   * PSO_SPECIALIZED_SHADE concurrently so specialized shade kernels swap in early on short
++   * renders instead of waiting sequentially behind intersect front-end compilation. */
+   int this_device_id = this->device_id;
+   auto specialize_kernels_fn = ^() {
+-    for (int level = 1; level <= int(specialization_level); level++) {
+-      compile_and_load(this_device_id, MetalPipelineType(level));
++    if (int(specialization_level) >= int(PSO_SPECIALIZED_SHADE)) {
++      dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
++      dispatch_group_t group = dispatch_group_create();
++      for (int level = 1; level <= int(specialization_level); level++) {
++        const MetalPipelineType pso_level = MetalPipelineType(level);
++        dispatch_group_async(group, q, ^{
++          compile_and_load(this_device_id, pso_level);
++        });
++      }
++      dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++      dispatch_release(group);
++    }
++    else {
++      for (int level = 1; level <= int(specialization_level); level++) {
++        compile_and_load(this_device_id, MetalPipelineType(level));
++      }
+     }
+   };
+ 
+@@ -1487,23 +1811,19 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+   if (strcmp(name, "data") == 0) {
+     assert(size == sizeof(KernelData));
+ 
+-#  ifdef WITH_ALBEDO_PRB
+-    /* Allow toggling PRB on/off inside a resident worker without restarting Blender.
+-     * Ordinary renders stay on zero-PRB PSOs cached in ShaderCache; when PRB env vars
+-     * change, drain any in-flight shader compilations before updating launch_params->data
+-     * and refreshing MD5 digests so no older compile can read mutating launch_params->data
+-     * or publish under the refreshed PRB digest. */
+-    bool prb_defines_changed = false;
++    /* Allow toggling opt-in Albedo env vars (PRB, NRC, GI guide, ReSTIR, native edge) inside a
++     * resident worker without restarting Blender. Drain any in-flight shader compilations before
++     * updating launch_params->data and refreshing MD5 digests. */
++    bool generic_defines_changed = false;
+     {
+       thread_scoped_lock lock(existing_devices_mutex);
+       const string generic_defines_md5 = preprocess_source(PSO_GENERIC, kernel_features);
+-      prb_defines_changed = !global_defines_md5[PSO_GENERIC].empty() &&
+-                            global_defines_md5[PSO_GENERIC] != generic_defines_md5;
++      generic_defines_changed = !global_defines_md5[PSO_GENERIC].empty() &&
++                                global_defines_md5[PSO_GENERIC] != generic_defines_md5;
+     }
+-    if (prb_defines_changed) {
++    if (generic_defines_changed) {
+       MetalDeviceKernels::wait_for_all();
+     }
+-#  endif
+ 
+     bool need_load_generic = false;
+     {
+@@ -1516,7 +1836,6 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+         specialized_max_closure = bucket_max_closure(int(launch_params->data.max_closures));
+       }
+ 
+-#  ifdef WITH_ALBEDO_PRB
+       const string generic_defines_md5 = preprocess_source(PSO_GENERIC, kernel_features);
+       if (!global_defines_md5[PSO_GENERIC].empty() &&
+           global_defines_md5[PSO_GENERIC] != generic_defines_md5)
+@@ -1524,7 +1843,6 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+         refresh_source_and_kernels_md5(PSO_GENERIC);
+         need_load_generic = MetalDeviceKernels::should_load_kernels(this, PSO_GENERIC);
+       }
+-#  endif
+ 
+       /* Refresh the kernels_md5 checksums for specialized kernel sets. */
+       for (int level = 1; level <= int(kernel_specialization_level); level++) {
+@@ -1532,12 +1850,10 @@ static size_t metal_nocopy_min_bytes(const size_t page_size)
+       }
+     }
+ 
+-#  ifdef WITH_ALBEDO_PRB
+     if (need_load_generic) {
+       compile_and_load(this->device_id, PSO_GENERIC);
+       MetalDeviceKernels::wait_for_all();
+     }
+-#  endif
+     return;
+   }
+ 
+@@ -1962,9 +2278,22 @@ static MTLPixelFormat metal_compressed_pixel_format(id<MTLDevice> device,
+   free_bvh();
+ 
+   if (!bvh_metal) {
++    thread_scoped_lock lock(existing_devices_mutex);
++    metalrt_tlas_mask_exact = false;
+     return;
+   }
+ 
++  {
++    thread_scoped_lock lock(existing_devices_mutex);
++    const bool tlas_changed = (metalrt_tlas_mask_exact != bvh_metal->tlas_mask_exact);
++    metalrt_tlas_mask_exact = bvh_metal->tlas_mask_exact;
++    if (tlas_changed && kernel_specialization_level >= PSO_SPECIALIZED_INTERSECT &&
++        !global_defines_md5[PSO_SPECIALIZED_INTERSECT].empty())
++    {
++      refresh_source_and_kernels_md5(PSO_SPECIALIZED_INTERSECT);
++    }
++  }
++
+   accel_struct = bvh_metal->accel_struct;
+   unique_blas_array = bvh_metal->unique_blas_array;
+   blas_array = bvh_metal->blas_array;
+diff --git a/intern/cycles/device/metal/kernel.h b/intern/cycles/device/metal/kernel.h
+index 777620dc..47584278 100644
+--- a/intern/cycles/device/metal/kernel.h
++++ b/intern/cycles/device/metal/kernel.h
+@@ -70,6 +70,7 @@ class MetalKernelPipeline {
+ 
+   KernelData kernel_data_;
+   bool use_metalrt;
++  bool motion_blur = false;
+   uint32_t kernel_features = 0;
+ 
+   int threads_per_threadgroup;
+diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
+index da4919df..33032bb2 100644
+--- a/intern/cycles/device/metal/kernel.mm
++++ b/intern/cycles/device/metal/kernel.mm
+@@ -294,6 +294,30 @@ bool should_load_kernel(DeviceKernel device_kernel,
+     if (is_shade_pso != is_shade_kernel) {
+       return false;
+     }
++
++    /* Skip specialized compilation of kernels unused by this scene. */
++    const uint scene_features = (device->launch_params &&
++                                 device->launch_params->data.kernel_features != 0) ?
++                                    device->launch_params->data.kernel_features :
++                                    device->kernel_features;
++    if (device_kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE &&
++        (scene_features & KERNEL_FEATURE_SUBSURFACE) == 0)
++    {
++      return false;
++    }
++    if ((device_kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK ||
++         device_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME ||
++         device_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING) &&
++        (scene_features & KERNEL_FEATURE_VOLUME) == 0)
++    {
++      return false;
++    }
++    if ((device_kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT ||
++         device_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT) &&
++        (scene_features & KERNEL_FEATURE_SHADOW_LINKING) == 0)
++    {
++      return false;
++    }
+   }
+ 
+   {
+@@ -366,7 +390,11 @@ bool should_load_kernel(DeviceKernel device_kernel,
+ 
+   /* metalrt options */
+   pipeline->use_metalrt = device->use_metalrt;
+-  pipeline->kernel_features = device->kernel_features;
++  pipeline->motion_blur = device->motion_blur;
++  pipeline->kernel_features = (pso_type != PSO_GENERIC && device->launch_params &&
++                               device->launch_params->data.kernel_features != 0) ?
++                                  device->launch_params->data.kernel_features :
++                                  device->kernel_features;
+ 
+   {
+     thread_scoped_lock lock(cache_mutex);
+@@ -519,19 +547,24 @@ bool should_load_kernel(DeviceKernel device_kernel,
+     free_intersection_function_tables();
+ 
+     for (int table = 0; table < METALRT_TABLE_NUM; table++) {
++      const int size = int([best_pipeline->table_functions[table] count]);
++      if (size == 0) {
++        continue;
++      }
+       @autoreleasepool {
+         MTLIntersectionFunctionTableDescriptor *ift_desc =
+             [[MTLIntersectionFunctionTableDescriptor alloc] init];
+-        ift_desc.functionCount = best_pipeline->table_functions[table].count;
++        ift_desc.functionCount = size;
+         intersection_func_table[table] = [this->pipeline
+             newIntersectionFunctionTableWithDescriptor:ift_desc];
+ 
+         /* Finally write the function handles into this pipeline's table */
+-        int size = int([best_pipeline->table_functions[table] count]);
+         for (int i = 0; i < size; i++) {
+-          id<MTLFunctionHandle> handle = [pipeline
+-              functionHandleWithFunction:best_pipeline->table_functions[table][i]];
+-          [intersection_func_table[table] setFunction:handle atIndex:i];
++          id entry = best_pipeline->table_functions[table][i];
++          if (entry != [NSNull null]) {
++            id<MTLFunctionHandle> handle = [pipeline functionHandleWithFunction:entry];
++            [intersection_func_table[table] setFunction:handle atIndex:i];
++          }
+         }
+ 
+         /* Bind launch_params into the intersection function table once, when the table is
+@@ -612,38 +645,126 @@ bool should_load_kernel(DeviceKernel device_kernel,
+ 
+     NSMutableSet *unique_functions = [[NSMutableSet alloc] init];
+ 
++    const bool link_curves = (pso_type == PSO_GENERIC) ||
++                             ((kernel_features & KERNEL_FEATURE_HAIR) != 0) ||
++                             (kernel_data_.bvh.have_curves != 0);
++    const bool link_points = (pso_type == PSO_GENERIC) ||
++                             ((kernel_features & KERNEL_FEATURE_POINTCLOUD) != 0) ||
++                             (kernel_data_.bvh.have_points != 0);
++
+     auto add_intersection_functions = [&](int table_index,
+                                           const char *tri_fn,
+                                           const char *curve_fn = nullptr,
+                                           const char *point_fn = nullptr) {
+-      table_functions[table_index] = [NSArray
+-          arrayWithObjects:make_intersection_function(tri_fn),
+-                           curve_fn ? make_intersection_function(curve_fn) : nil,
+-                           point_fn ? make_intersection_function(point_fn) : nil,
+-                           nil];
++      NSMutableArray *entries = [[NSMutableArray alloc] initWithCapacity:3];
++      id<MTLFunction> f_tri = make_intersection_function(tri_fn);
++      if (f_tri) {
++        [entries addObject:f_tri];
++        [unique_functions addObject:f_tri];
++      }
+ 
+-      [unique_functions addObjectsFromArray:table_functions[table_index]];
++      const bool want_curve = (curve_fn != nullptr) && link_curves;
++      const bool want_point = (point_fn != nullptr) && link_points;
++      if (want_curve || want_point) {
++        if (want_curve) {
++          id<MTLFunction> f_curve = make_intersection_function(curve_fn);
++          if (f_curve) {
++            [entries addObject:f_curve];
++            [unique_functions addObject:f_curve];
++          }
++        }
++        else {
++          /* Preserve IFT index 2 for pointcloud geometry when curves are absent. */
++          [entries addObject:[NSNull null]];
++        }
++        if (want_point) {
++          id<MTLFunction> f_point = make_intersection_function(point_fn);
++          if (f_point) {
++            [entries addObject:f_point];
++            [unique_functions addObject:f_point];
++          }
++        }
++      }
++
++      table_functions[table_index] = [NSArray arrayWithArray:entries];
++      [entries release];
+     };
+ 
+-    add_intersection_functions(METALRT_TABLE_DEFAULT,
+-                               "__intersection__tri",
+-                               "__intersection__curve",
+-                               "__intersection__point");
+-    add_intersection_functions(METALRT_TABLE_SHADOW,
+-                               "__intersection__tri_shadow",
+-                               "__intersection__curve_shadow",
+-                               "__intersection__point_shadow");
+-    add_intersection_functions(METALRT_TABLE_SHADOW_ALL,
+-                               "__intersection__tri_shadow_all",
+-                               "__intersection__curve_shadow_all",
+-                               "__intersection__point_shadow_all");
+-    add_intersection_functions(METALRT_TABLE_VOLUME, "__intersection__volume_tri");
+-    add_intersection_functions(METALRT_TABLE_LOCAL, "__intersection__local_tri");
+-    add_intersection_functions(METALRT_TABLE_LOCAL_MBLUR, "__intersection__local_tri_mblur");
+-    add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT,
+-                               "__intersection__local_tri_single_hit");
+-    add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT_MBLUR,
+-                               "__intersection__local_tri_single_hit_mblur");
++    switch (device_kernel) {
++      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST:
++      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT:
++        add_intersection_functions(METALRT_TABLE_DEFAULT,
++                                   "__intersection__tri",
++                                   "__intersection__curve",
++                                   "__intersection__point");
++        break;
++      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW:
++        if (pso_type == PSO_GENERIC || !kernel_data_.integrator.transparent_shadows) {
++          add_intersection_functions(METALRT_TABLE_SHADOW,
++                                     "__intersection__tri_shadow",
++                                     "__intersection__curve_shadow",
++                                     "__intersection__point_shadow");
++        }
++        if (pso_type == PSO_GENERIC || kernel_data_.integrator.transparent_shadows) {
++          add_intersection_functions(METALRT_TABLE_SHADOW_ALL,
++                                     "__intersection__tri_shadow_all",
++                                     "__intersection__curve_shadow_all",
++                                     "__intersection__point_shadow_all");
++        }
++        break;
++      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE:
++        if (motion_blur) {
++          add_intersection_functions(METALRT_TABLE_LOCAL_MBLUR, "__intersection__local_tri_mblur");
++          add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT_MBLUR,
++                                     "__intersection__local_tri_single_hit_mblur");
++        }
++        else {
++          add_intersection_functions(METALRT_TABLE_LOCAL, "__intersection__local_tri");
++          add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT,
++                                     "__intersection__local_tri_single_hit");
++        }
++        if (pso_type == PSO_GENERIC || (kernel_features & KERNEL_FEATURE_VOLUME) != 0) {
++          add_intersection_functions(METALRT_TABLE_VOLUME, "__intersection__volume_tri");
++        }
++        break;
++      case DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK:
++        add_intersection_functions(METALRT_TABLE_VOLUME, "__intersection__volume_tri");
++        break;
++      case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
++        add_intersection_functions(METALRT_TABLE_DEFAULT,
++                                   "__intersection__tri",
++                                   "__intersection__curve",
++                                   "__intersection__point");
++        if (motion_blur) {
++          add_intersection_functions(METALRT_TABLE_LOCAL_MBLUR, "__intersection__local_tri_mblur");
++        }
++        else {
++          add_intersection_functions(METALRT_TABLE_LOCAL, "__intersection__local_tri");
++        }
++        break;
++      default:
++        /* Conservative fallback (e.g. MNEE): link all tables. */
++        add_intersection_functions(METALRT_TABLE_DEFAULT,
++                                   "__intersection__tri",
++                                   "__intersection__curve",
++                                   "__intersection__point");
++        add_intersection_functions(METALRT_TABLE_SHADOW,
++                                   "__intersection__tri_shadow",
++                                   "__intersection__curve_shadow",
++                                   "__intersection__point_shadow");
++        add_intersection_functions(METALRT_TABLE_SHADOW_ALL,
++                                   "__intersection__tri_shadow_all",
++                                   "__intersection__curve_shadow_all",
++                                   "__intersection__point_shadow_all");
++        add_intersection_functions(METALRT_TABLE_VOLUME, "__intersection__volume_tri");
++        add_intersection_functions(METALRT_TABLE_LOCAL, "__intersection__local_tri");
++        add_intersection_functions(METALRT_TABLE_LOCAL_MBLUR, "__intersection__local_tri_mblur");
++        add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT,
++                                   "__intersection__local_tri_single_hit");
++        add_intersection_functions(METALRT_TABLE_LOCAL_SINGLE_HIT_MBLUR,
++                                   "__intersection__local_tri_single_hit_mblur");
++        break;
++    }
+ 
+     linked_functions = [[NSArray arrayWithArray:[unique_functions allObjects]]
+         sortedArrayUsingComparator:^NSComparisonResult(id<MTLFunction> f1, id<MTLFunction> f2) {
+diff --git a/intern/cycles/kernel/closure/bsdf.h b/intern/cycles/kernel/closure/bsdf.h
+index 8bb0f67f..c21e6c1b 100644
+--- a/intern/cycles/kernel/closure/bsdf.h
++++ b/intern/cycles/kernel/closure/bsdf.h
+@@ -195,14 +195,18 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
+       *eta = 1.0f;
+       break;
+ #if defined(__SVM__) || defined(__OSL__)
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
+     case CLOSURE_BSDF_OREN_NAYAR_ID:
+       label = bsdf_oren_nayar_sample(
+           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT) && ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
+     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+       label = bsdf_rough_translucent_sample(
+           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+       break;
++#  endif
+ #  ifdef __OSL__
+     case CLOSURE_BSDF_BURLEY_ID:
+       label = bsdf_burley_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+@@ -219,46 +223,65 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
+       *eta = 1.0f;
+       break;
+ #  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT)
+     case CLOSURE_BSDF_TRANSLUCENT_ID:
+       label = bsdf_translucent_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+       *sampled_roughness = one_float2();
+       *eta = 1.0f;
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSPARENT)
+     case CLOSURE_BSDF_TRANSPARENT_ID:
+       label = bsdf_transparent_sample(sc, Ng, sd->wi, eval, wo, pdf);
+       *sampled_roughness = zero_float2();
+       *eta = 1.0f;
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_RAY_PORTAL)
+     case CLOSURE_BSDF_RAY_PORTAL_ID:
+       /* ray portals are not handled by the BSDF code, we should never get here */
+       kernel_assert(false);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX)
+     case CLOSURE_BSDF_MICROFACET_GGX_ID:
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
++#    endif
+       label = bsdf_microfacet_ggx_sample(
+           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+       label = bsdf_thin_glass_transmission_sample(
+           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN)
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+       label = bsdf_microfacet_beckmann_sample(
+           kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_ASHIKHMIN_SHIRLEY)
+     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+       label = bsdf_ashikhmin_shirley_sample(
+           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+       *eta = 1.0f;
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_VELVET)
+     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+       label = bsdf_ashikhmin_velvet_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+       *sampled_roughness = one_float2();
+       *eta = 1.0f;
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TOON)
+     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+       label = bsdf_diffuse_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+       *sampled_roughness = one_float2();
+@@ -270,6 +293,8 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
+       *sampled_roughness = one_float2();
+       *eta = 1.0f;
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_KAJIYA)
+     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+       label = bsdf_hair_reflection_sample(
+           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+@@ -280,21 +305,28 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
+           sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+       *eta = 1.0f;
+       break;
++#  endif
+ #  ifdef __PRINCIPLED_HAIR__
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
+     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+       label = bsdf_hair_chiang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
+       *eta = 1.0f;
+       break;
++#    endif
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_HUANG)
+     case CLOSURE_BSDF_HAIR_HUANG_ID:
+       label = bsdf_hair_huang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
+       *eta = 1.0f;
+       break;
++#    endif
+ #  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_SHEEN)
+     case CLOSURE_BSDF_SHEEN_ID:
+       label = bsdf_sheen_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+       *sampled_roughness = one_float2();
+       *eta = 1.0f;
+       break;
++#  endif
+ #endif
+     default:
+       label = LABEL_NONE;
+@@ -571,12 +603,16 @@ ccl_device_inline
+       eval = bsdf_diffuse_eval(sc, sd->wi, wo, pdf);
+       break;
+ #if defined(__SVM__) || defined(__OSL__)
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
+     case CLOSURE_BSDF_OREN_NAYAR_ID:
+       eval = bsdf_oren_nayar_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT) && ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
+     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
+       eval = bsdf_rough_translucent_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
+ #  ifdef __OSL__
+     case CLOSURE_BSDF_BURLEY_ID:
+       eval = bsdf_burley_eval(sc, sd->wi, wo, pdf);
+@@ -588,57 +624,85 @@ ccl_device_inline
+       eval = bsdf_diffuse_ramp_eval(sc, sd->wi, wo, pdf);
+       break;
+ #  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT)
+     case CLOSURE_BSDF_TRANSLUCENT_ID:
+       eval = bsdf_translucent_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSPARENT)
+     case CLOSURE_BSDF_TRANSPARENT_ID:
+       eval = bsdf_transparent_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_RAY_PORTAL)
+     case CLOSURE_BSDF_RAY_PORTAL_ID:
+       eval = bsdf_ray_portal_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX)
+     case CLOSURE_BSDF_MICROFACET_GGX_ID:
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
++#    endif
+       eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+       eval = bsdf_thin_glass_transmission_eval(kg, sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN)
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+       eval = bsdf_microfacet_beckmann_eval(kg, sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_ASHIKHMIN_SHIRLEY)
+     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
+       eval = bsdf_ashikhmin_shirley_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_VELVET)
+     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+       eval = bsdf_ashikhmin_velvet_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TOON)
+     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
+       eval = bsdf_diffuse_toon_eval(sc, sd->wi, wo, pdf);
+       break;
+     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+       eval = bsdf_glossy_toon_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
+ #  ifdef __PRINCIPLED_HAIR__
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
+     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+       eval = bsdf_hair_chiang_eval(kg, sd, sc, wo, pdf);
+       break;
++#    endif
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_HUANG)
+     case CLOSURE_BSDF_HAIR_HUANG_ID:
+       eval = bsdf_hair_huang_eval(kg, sd, sc, wo, pdf);
+       break;
++#    endif
+ #  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_KAJIYA)
+     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+       eval = bsdf_hair_reflection_eval(sc, sd->wi, wo, pdf);
+       break;
+     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
+       eval = bsdf_hair_transmission_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_SHEEN)
+     case CLOSURE_BSDF_SHEEN_ID:
+       eval = bsdf_sheen_eval(sc, sd->wi, wo, pdf);
+       break;
++#  endif
+ #endif
+     default:
+       break;
+@@ -682,12 +746,16 @@ ccl_device void bsdf_blur(ccl_private ShaderClosure *sc, const float roughness)
+       bsdf_ashikhmin_shirley_blur(sc, roughness);
+       break;
+ #  ifdef __PRINCIPLED_HAIR__
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
+     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+       bsdf_hair_chiang_blur(sc, roughness);
+       break;
++#    endif
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_HUANG)
+     case CLOSURE_BSDF_HAIR_HUANG_ID:
+       bsdf_hair_huang_blur(sc, roughness);
+       break;
++#    endif
+ #  endif
+     default:
+       break;
+@@ -717,14 +785,18 @@ ccl_device_inline Spectrum bsdf_albedo(KernelGlobals kg,
+         kg, sd->wi, (const ccl_private MicrofacetBsdf *)sc, reflection, transmission);
+   }
+ #  ifdef __PRINCIPLED_HAIR__
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
+   else if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
+     /* TODO(lukas): Principled Hair could also be split into a glossy and a transmission component,
+      * similar to Glass BSDFs. */
+     albedo *= bsdf_hair_chiang_albedo(sd, sc);
+   }
++#    endif
++#    if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_HUANG)
+   else if (sc->type == CLOSURE_BSDF_HAIR_HUANG_ID) {
+     albedo *= bsdf_hair_huang_albedo(sd, sc);
+   }
++#    endif
+ #  endif
+ #endif
+   return albedo;
+diff --git a/intern/cycles/kernel/closure/bsdf_microfacet.h b/intern/cycles/kernel/closure/bsdf_microfacet.h
+index 4fa21d9f..e45b7f3d 100644
+--- a/intern/cycles/kernel/closure/bsdf_microfacet.h
++++ b/intern/cycles/kernel/closure/bsdf_microfacet.h
+@@ -271,6 +271,7 @@ ccl_device_forceinline void generalized_schlick_fresnel(
+     ccl_private Spectrum *r_transmittance)
+ {
+   Spectrum F;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_FILM)
+   if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+     /* Iridescence doesn't combine well with the general case. We only expose it through the
+      * Principled BSDF for now, so it's fine to not support custom exponents and F90. */
+@@ -296,7 +297,12 @@ ccl_device_forceinline void generalized_schlick_fresnel(
+       }
+     }
+   }
+-  else if (fresnel->exponent < 0.0f) {
++  else
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_SCHLICK_POS_EXP)
++      if (fresnel->exponent < 0.0f)
++#endif
++  {
+     /* Special case: Use real Fresnel curve to determine the interpolation between F0 and F90.
+      * Used by Principled BSDF. */
+     const float F_real = fresnel_dielectric(cos_theta_i, ior, r_cos_theta_t);
+@@ -304,6 +310,7 @@ ccl_device_forceinline void generalized_schlick_fresnel(
+     const float s = saturatef(inverse_lerp(F0_real, 1.0f, F_real));
+     F = mix(fresnel->f0, fresnel->f90, s);
+   }
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_SCHLICK_POS_EXP)
+   else {
+     /* Regular case: Generalized Schlick term. */
+     const float cos_theta_t_sq = 1.0f - (1.0f - sqr(cos_theta_i)) / sqr(ior);
+@@ -324,8 +331,13 @@ ccl_device_forceinline void generalized_schlick_fresnel(
+     const float s = powf(1.0f - fresnel_angle, fresnel->exponent);
+     F = mix(fresnel->f0, fresnel->f90, s);
+   }
++#endif
+   *r_reflectance = F * fresnel->reflection_tint;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT) || ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+   *r_transmittance = (one_spectrum() - F) * fresnel->transmission_tint;
++#else
++  *r_transmittance = zero_spectrum();
++#endif
+ }
+ 
+ /* Computes the Fresnel reflectance and transmittance given the Microfacet BSDF and the cosine of
+@@ -340,14 +352,24 @@ ccl_device_forceinline void microfacet_fresnel(KernelGlobals kg,
+                                                ccl_private Spectrum *r_transmittance)
+ {
+   /* Whether the closure has reflective or transmissive lobes. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   const bool has_reflection = !CLOSURE_IS_REFRACTION(bsdf->type);
+   const bool has_transmission = CLOSURE_IS_GLASS(bsdf->type) || !has_reflection;
++#else
++  const bool has_reflection = true;
++  const bool has_transmission = false;
++#endif
+ 
+-  if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC) {
++  if (false) {
++  }
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC)
++  else if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC) {
+     const Spectrum F = make_spectrum(fresnel_dielectric(cos_theta_i, bsdf->ior, r_cos_theta_t));
+     *r_reflectance = F;
+     *r_transmittance = one_spectrum() - F;
+   }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC_TINT)
+   else if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
+     ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
+                                                      bsdf->fresnel;
+@@ -355,9 +377,12 @@ ccl_device_forceinline void microfacet_fresnel(KernelGlobals kg,
+     *r_reflectance = F * fresnel->reflection_tint;
+     *r_transmittance = (1.0f - F) * fresnel->transmission_tint;
+   }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_CONDUCTOR)
+   else if (bsdf->fresnel_type == MicrofacetFresnel::CONDUCTOR) {
+     ccl_private FresnelConductor *fresnel = (ccl_private FresnelConductor *)bsdf->fresnel;
+ 
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_FILM)
+     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+       /* One channel at a time to reduce GPU register pressure. */
+       FOREACH_SPECTRUM_CHANNEL (i) {
+@@ -373,18 +398,23 @@ ccl_device_forceinline void microfacet_fresnel(KernelGlobals kg,
+             r_cos_theta_t);
+       }
+     }
+-    else {
++    else
++#  endif
++    {
+       *r_reflectance = fresnel_conductor(cos_theta_i, fresnel->ior);
+     }
+ 
+     *r_transmittance = zero_spectrum();
+   }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_F82)
+   else if (bsdf->fresnel_type == MicrofacetFresnel::F82_TINT) {
+     /* F82-Tint model, described in "Novel aspects of the Adobe Standard Material" by Kutz et al.
+      * Essentially, this is the usual Schlick Fresnel with an additional cosI*(1-cosI)^6
+      * term which modulates the reflectivity around acos(1/7) degrees (ca. 82°). */
+     ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
+ 
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_FILM)
+     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+       /* Estimate n and k by reinterpreting F0 and F82 as r and g from "Artist Friendly Metallic
+        * Fresnel" by Ole Gulbrandsen.
+@@ -402,12 +432,15 @@ ccl_device_forceinline void microfacet_fresnel(KernelGlobals kg,
+             kg, i, 1.0f, fresnel->thin_film, n, k, g, cos_theta_i, r_cos_theta_t);
+       }
+     }
+-    else {
++    else
++#  endif
++    {
+       *r_reflectance = fresnel_f82(cos_theta_i, fresnel->f0, fresnel->b);
+     }
+ 
+     *r_transmittance = zero_spectrum();
+   }
++#endif
+   else if (bsdf->fresnel_type == MicrofacetFresnel::GENERALIZED_SCHLICK) {
+     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
+                                                          bsdf->fresnel;
+@@ -439,6 +472,7 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
+ 
+   float E;
+   float E_avg;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   if (bsdf->type == CLOSURE_BSDF_MICROFACET_GGX_ID ||
+       bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+   {
+@@ -464,6 +498,10 @@ ccl_device_inline void microfacet_ggx_preserve_energy(KernelGlobals kg,
+     E = 1.0f;
+     E_avg = 1.0f;
+   }
++#else
++  E = lookup_table_read_2D(kg, rough, mu, kernel_data.tables.ggx_E, 32, 32);
++  E_avg = lookup_table_read(kg, rough, kernel_data.tables.ggx_Eavg, 32);
++#endif
+ 
+   const float missing_factor = ((1.0f - E) / E);
+   bsdf->energy_scale = 1.0f + missing_factor;
+@@ -510,13 +548,17 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
+     ccl_private FresnelGeneralizedSchlick *fresnel = (ccl_private FresnelGeneralizedSchlick *)
+                                                          bsdf->fresnel;
+ 
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_FILM)
+     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+       /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
+        * reflection approximation from the microfacet_fresnel call above in that case. */
+     }
+-    else {
++    else
++#endif
++    {
+       const float rough = sqrtf(sqrtf(bsdf->alpha_x * bsdf->alpha_y));
+       float s;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_SCHLICK_POS_EXP)
+       if (fresnel->exponent < 0.0f) {
+         const float z = sqrtf(fabsf((bsdf->ior - 1.0f) / (bsdf->ior + 1.0f)));
+         s = lookup_table_read_3D(
+@@ -527,21 +569,34 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
+         s = lookup_table_read_3D(
+             kg, rough, cos_NI, z, kernel_data.tables.ggx_gen_schlick_s, 16, 16, 16);
+       }
++#else
++      const float z = sqrtf(fabsf((bsdf->ior - 1.0f) / (bsdf->ior + 1.0f)));
++      s = lookup_table_read_3D(
++          kg, rough, cos_NI, z, kernel_data.tables.ggx_gen_schlick_ior_s, 16, 16, 16);
++#endif
+       const Spectrum F = mix(fresnel->f0, fresnel->f90, s);
+       const Spectrum reflectance = F * fresnel->reflection_tint * float(eval_reflection);
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+       const Spectrum transmittance = (one_spectrum() - F) * fresnel->transmission_tint *
+                                      float(eval_transmission);
+       return reflectance + transmittance;
++#else
++      return reflectance;
++#endif
+     }
+   }
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_F82)
+   else if (bsdf->fresnel_type == MicrofacetFresnel::F82_TINT) {
+     ccl_private FresnelF82Tint *fresnel = (ccl_private FresnelF82Tint *)bsdf->fresnel;
+ 
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_FILM)
+     if (fresnel->thin_film.thickness > THINFILM_THICKNESS_CUTOFF) {
+       /* Precomputing LUTs for thin-film iridescence isn't viable, so fall back to the specular
+        * reflection approximation from the microfacet_fresnel call above in that case. */
+     }
+-    else {
++    else
++#  endif
++    {
+       const float rough = sqrtf(sqrtf(bsdf->alpha_x * bsdf->alpha_y));
+       const float s = lookup_table_read_3D(
+           kg, rough, cos_NI, 0.5f, kernel_data.tables.ggx_gen_schlick_s, 16, 16, 16);
+@@ -550,6 +605,9 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
+       return reflectance;
+     }
+   }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC) || \
++    ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC_TINT)
+   else if ((bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC ||
+             bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) &&
+            bsdf->ior > 1.0f)
+@@ -562,6 +620,7 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
+         kg, rough, cos_NI, z, kernel_data.tables.ggx_gen_schlick_ior_s, 16, 16, 16);
+     const float F = mix(F0_from_ior(bsdf->ior), 1.0f, s);
+     Spectrum reflectance = make_spectrum(F) * float(eval_reflection);
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC_TINT)
+     /* Tinted dielectric. */
+     if (bsdf->fresnel_type == MicrofacetFresnel::DIELECTRIC_TINT) {
+       ccl_private FresnelDielectricTint *fresnel = (ccl_private FresnelDielectricTint *)
+@@ -571,16 +630,22 @@ ccl_device Spectrum bsdf_microfacet_estimate_albedo(KernelGlobals kg,
+                                      float(eval_transmission);
+       return reflectance + transmittance;
+     }
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+     /* Untinted dielectric. */
+     if (CLOSURE_IS_GLASS(bsdf->type)) {
+       const Spectrum transmittance = make_spectrum(1.0f - F) * float(eval_transmission);
+       return reflectance + transmittance;
+     }
++#  endif
+     return reflectance;
+   }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+   else if (bsdf->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) {
+     return eval_transmission ? one_spectrum() : zero_spectrum();
+   }
++#endif
+ 
+   /* Simpler case without the lookup tables. */
+   Spectrum reflectance;
+@@ -694,8 +759,13 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
+   const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+ 
+   /* Whether the closure has reflective or transmissive lobes. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   const bool has_reflection = !CLOSURE_IS_REFRACTION(bsdf->type);
+   const bool has_transmission = CLOSURE_IS_GLASS(bsdf->type) || !has_reflection;
++#else
++  const bool has_reflection = true;
++  const bool has_transmission = false;
++#endif
+ 
+   const float3 N = bsdf->N;
+   const float cos_NI = dot(N, wi);
+@@ -722,7 +792,11 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
+   /* TODO: deal with the case when `bsdf->ior` is close to one. */
+   /* TODO: check if the refraction configuration is valid. See `btdf_ggx()` in
+    * `eevee_bxdf_lib.glsl`. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   float3 H = is_transmission ? -(bsdf->ior * wo + wi) : (wi + wo);
++#else
++  float3 H = wi + wo;
++#endif
+   const float inv_len_H = safe_divide(1.0f, len(H));
+   H *= inv_len_H;
+ 
+@@ -743,6 +817,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
+ 
+   /* NOTE: we could add support for anisotropic transmission, although it will make dispersion
+    * harder to compute. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_MICROFACET_ANISO)
+   if (alpha_x == alpha_y || is_transmission) { /* Isotropic. */
+     const float alpha2 = alpha_x * alpha_y;
+     D = bsdf_D<m_type>(alpha2, cos_NH);
+@@ -763,7 +838,16 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
+     lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+     lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
+   }
++#else
++  {
++    const float alpha2 = alpha_x * alpha_y;
++    D = bsdf_D<m_type>(alpha2, cos_NH);
++    lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
++    lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
++  }
++#endif
+ 
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   const float common = D / cos_NI *
+                        (is_transmission ? sqr(bsdf->ior * inv_len_H) * fabsf(cos_HI * dot(H, wo)) :
+                                           0.25f);
+@@ -773,6 +857,11 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
+ 
+   *pdf = common * lobe_pdf / (1.0f + lambdaI);
+   return (is_transmission ? transmittance : reflectance) * common / (1.0f + lambdaO + lambdaI);
++#else
++  const float common = D / cos_NI * 0.25f;
++  *pdf = common / (1.0f + lambdaI);
++  return reflectance * common / (1.0f + lambdaO + lambdaI);
++#endif
+ }
+ 
+ template<MicrofacetType m_type>
+@@ -813,12 +902,16 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
+   else {
+     float3 X;
+     float3 Y;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_MICROFACET_ANISO)
+     if (alpha_x == alpha_y) {
+       make_orthonormals(N, &X, &Y);
+     }
+     else {
+       make_orthonormals_tangent(N, bsdf->T, &X, &Y);
+     }
++#else
++    make_orthonormals(N, &X, &Y);
++#endif
+ 
+     /* Importance sampling with distribution of visible normals. Vectors are transformed to local
+      * space before and after sampling. */
+@@ -836,22 +929,34 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
+   const float cos_HI = dot(H, wi);
+ 
+   /* The angle between the half vector and the refracted ray. Not used when sampling reflection. */
+-  float cos_HO;
++  float cos_HO = 0.0f;
+   /* Compute Fresnel coefficients. */
+   Spectrum reflectance;
+   Spectrum transmittance;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   microfacet_fresnel(kg, bsdf, cos_HI, &cos_HO, &reflectance, &transmittance);
++#else
++  microfacet_fresnel(kg, bsdf, cos_HI, nullptr, &reflectance, &transmittance);
++#endif
+ 
+   if (is_zero(reflectance) && is_zero(transmittance)) {
+     return LABEL_NONE;
+   }
+ 
+   /* Decide between refraction and reflection based on the energy. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   const float pdf_reflect = average(reflectance) / average(reflectance + transmittance);
+   const bool do_refract = (rand.z >= pdf_reflect);
+ 
+   /* Compute actual reflected or refracted direction. */
+   *wo = do_refract ? refract_angle(wi, H, cos_HO, m_inv_eta) : 2.0f * cos_HI * H - wi;
++#else
++  const float pdf_reflect = 1.0f;
++  const bool do_refract = false;
++  (void)m_inv_eta;
++  (void)cos_HO;
++  *wo = 2.0f * cos_HI * H - wi;
++#endif
+ 
+   /* Ensure that the sampled direction lies in the correct hemisphere.
+    * Note that the check against Ng is only performed in the sampling code, not the evaluation.
+@@ -865,13 +970,16 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
+     return LABEL_NONE;
+   }
+ 
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+   if (do_refract) {
+     *eval = transmittance;
+     *pdf = 1.0f - pdf_reflect;
+     /* If the IOR is close enough to 1.0, just treat the interaction as specular. */
+     m_singular = m_singular || (fabsf(m_eta - 1.0f) < 1e-4f);
+   }
+-  else {
++  else
++#endif
++  {
+     *eval = reflectance;
+     *pdf = pdf_reflect;
+   }
+@@ -887,6 +995,7 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
+     float lambdaO;
+ 
+     /* TODO: add support for anisotropic transmission. */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_MICROFACET_ANISO)
+     if (alpha_x == alpha_y || do_refract) { /* Isotropic. */
+       const float alpha2 = alpha_x * alpha_y;
+       const float cos_NH = local_H.z;
+@@ -904,10 +1013,24 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
+       lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
+       lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+     }
++#else
++    {
++      const float alpha2 = alpha_x * alpha_y;
++      const float cos_NH = local_H.z;
++
++      D = bsdf_D<m_type>(alpha2, cos_NH);
++      lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
++      lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
++    }
++#endif
+ 
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT)
+     const float common = D / cos_NI *
+                          (do_refract ? fabsf(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) :
+                                        0.25f);
++#else
++    const float common = D / cos_NI * 0.25f;
++#endif
+ 
+     *pdf *= common / (1.0f + lambdaI);
+     *eval *= common / (1.0f + lambdaI + lambdaO);
+@@ -960,7 +1083,7 @@ ccl_device void bsdf_microfacet_setup_fresnel_dielectric_tint(
+   }
+ }
+ 
+-ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
++ccl_device Spectrum bsdf_microfacet_setup_fresnel_generalized_schlick_albedo(
+     KernelGlobals kg,
+     ccl_private MicrofacetBsdf *bsdf,
+     const float3 wi,
+@@ -970,7 +1093,8 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
+   fresnel->f0 = saturate(fresnel->f0);
+   bsdf->fresnel_type = MicrofacetFresnel::GENERALIZED_SCHLICK;
+   bsdf->fresnel = fresnel;
+-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
++  const Spectrum est_albedo = bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true);
++  bsdf->sample_weight *= average(est_albedo);
+ 
+   if (preserve_energy) {
+     Spectrum Fss = one_spectrum();
+@@ -997,6 +1121,18 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
+ 
+     microfacet_ggx_preserve_energy(kg, bsdf, wi, Fss);
+   }
++  return bsdf->weight * est_albedo;
++}
++
++ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
++    KernelGlobals kg,
++    ccl_private MicrofacetBsdf *bsdf,
++    const float3 wi,
++    ccl_private FresnelGeneralizedSchlick *fresnel,
++    const bool preserve_energy)
++{
++  (void)bsdf_microfacet_setup_fresnel_generalized_schlick_albedo(
++      kg, bsdf, wi, fresnel, preserve_energy);
+ }
+ 
+ ccl_device void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
+@@ -1035,15 +1171,23 @@ ccl_device void bsdf_microfacet_setup_fresnel_constant(KernelGlobals kg,
+   microfacet_ggx_preserve_energy(kg, bsdf, wi, color);
+ }
+ 
+-ccl_device void bsdf_microfacet_setup_fresnel_dielectric(KernelGlobals kg,
+-                                                         ccl_private MicrofacetBsdf *bsdf,
+-                                                         const float3 wi)
++ccl_device Spectrum bsdf_microfacet_setup_fresnel_dielectric_albedo(
++    KernelGlobals kg, ccl_private MicrofacetBsdf *bsdf, const float3 wi)
+ {
+   bsdf->fresnel_type = MicrofacetFresnel::DIELECTRIC;
+-  bsdf->sample_weight *= average(bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true));
++  const Spectrum est_albedo = bsdf_microfacet_estimate_albedo(kg, wi, bsdf, true, true);
++  bsdf->sample_weight *= average(est_albedo);
+ 
+   const float Fss = fresnel_dielectric_Fss(bsdf->ior);
+   microfacet_ggx_preserve_energy(kg, bsdf, wi, make_spectrum(Fss));
++  return bsdf->weight * est_albedo;
++}
++
++ccl_device void bsdf_microfacet_setup_fresnel_dielectric(KernelGlobals kg,
++                                                         ccl_private MicrofacetBsdf *bsdf,
++                                                         const float3 wi)
++{
++  (void)bsdf_microfacet_setup_fresnel_dielectric_albedo(kg, bsdf, wi);
+ }
+ 
+ /* GGX microfacet with Smith shadow-masking from:
+diff --git a/intern/cycles/kernel/device/gpu/kernel.h b/intern/cycles/kernel/device/gpu/kernel.h
+index aa567ee4..3ec18412 100644
+--- a/intern/cycles/kernel/device/gpu/kernel.h
++++ b/intern/cycles/kernel/device/gpu/kernel.h
+@@ -28,12 +28,16 @@
+ 
+ #include "kernel/integrator/init_from_bake.h"
+ #include "kernel/integrator/init_from_camera.h"
++
++#include "kernel/geom/shader_data.h"
++
+ #include "kernel/integrator/intersect_closest.h"
+ #include "kernel/integrator/intersect_dedicated_light.h"
+ #include "kernel/integrator/intersect_mnee.h"
+ #include "kernel/integrator/intersect_shadow.h"
+ #include "kernel/integrator/intersect_subsurface.h"
+ #include "kernel/integrator/intersect_volume_stack.h"
++
+ #include "kernel/integrator/shade_background.h"
+ #include "kernel/integrator/shade_dedicated_light.h"
+ #include "kernel/integrator/shade_light.h"
+@@ -58,6 +62,7 @@
+  * Integrator.
+  */
+ 
++#if !defined(__ALBEDO_METAL_INTERSECT_ONLY__) && !defined(__ALBEDO_METAL_SHADE_ONLY__)
+ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+     ccl_gpu_kernel_signature(integrator_reset, const int num_states)
+ {
+@@ -157,8 +162,9 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+       integrator_init_from_bake(nullptr, state, tile, render_buffer, x, y, sample));
+ }
+ ccl_gpu_kernel_postfix
++#endif /* !__ALBEDO_METAL_INTERSECT_ONLY__ && !__ALBEDO_METAL_SHADE_ONLY__ */
+ 
+-#if !defined(__KERNEL_HIPRT__)
++#if !defined(__KERNEL_HIPRT__) && !defined(__ALBEDO_METAL_SHADE_ONLY__)
+ 
+ /* Intersection kernels need access to the kernel handler for specialization constants to work
+  * properly. */
+@@ -201,12 +207,14 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+                              const ccl_global int *path_index_array,
+                              const int work_size)
+ {
++#  if defined(__SUBSURFACE__) || !defined(__ALBEDO_METAL_INTERSECT_ONLY__)
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+     ccl_gpu_kernel_call(integrator_intersect_subsurface(nullptr, state));
+   }
++#  endif
+ }
+ ccl_gpu_kernel_postfix
+ 
+@@ -231,12 +239,14 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+                              const ccl_global int *path_index_array,
+                              const int work_size)
+ {
++#  if defined(__SHADOW_LINKING__) || !defined(__ALBEDO_METAL_INTERSECT_ONLY__)
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+     ccl_gpu_kernel_call(integrator_intersect_dedicated_light(nullptr, state));
+   }
++#  endif
+ }
+ ccl_gpu_kernel_postfix
+ 
+@@ -262,6 +272,7 @@ ccl_gpu_kernel_postfix
+ 
+ #endif
+ 
++#if !defined(__ALBEDO_METAL_INTERSECT_ONLY__)
+ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+     ccl_gpu_kernel_signature(integrator_shade_background,
+                              const ccl_global int *path_index_array,
+@@ -341,7 +352,7 @@ ccl_gpu_kernel_postfix
+ constant int __dummy_constant [[function_constant(Kernel_DummyConstant)]];
+ #endif
+ 
+-#if !defined(__KERNEL_HIPRT__)
++#if !defined(__KERNEL_HIPRT__) && (defined(__SHADER_RAYTRACE__) || !defined(__ALBEDO_METAL_SHADE_ONLY__))
+ 
+ /* Kernels using intersections need access to the kernel handler for specialization constants to
+  * work properly. */
+@@ -385,12 +396,14 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+                              ccl_global float *render_buffer,
+                              const int work_size)
+ {
++#if defined(__VOLUME__) || !defined(__ALBEDO_METAL_SHADE_ONLY__)
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+     ccl_gpu_kernel_call(integrator_shade_volume(nullptr, state, render_buffer));
+   }
++#endif
+ }
+ ccl_gpu_kernel_postfix
+ 
+@@ -400,12 +413,14 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+                              ccl_global float *render_buffer,
+                              const int work_size)
+ {
++#if defined(__VOLUME__) || !defined(__ALBEDO_METAL_SHADE_ONLY__)
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+     ccl_gpu_kernel_call(integrator_shade_volume_ray_marching(nullptr, state, render_buffer));
+   }
++#endif
+ }
+ ccl_gpu_kernel_postfix
+ 
+@@ -415,15 +430,19 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+                              ccl_global float *render_buffer,
+                              const int work_size)
+ {
++#if defined(__SHADOW_LINKING__) || !defined(__ALBEDO_METAL_SHADE_ONLY__)
+   const int global_index = ccl_gpu_global_id_x();
+ 
+   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+     ccl_gpu_kernel_call(integrator_shade_dedicated_light(nullptr, state, render_buffer));
+   }
++#endif
+ }
+ ccl_gpu_kernel_postfix
++#endif /* !__ALBEDO_METAL_INTERSECT_ONLY__ */
+ 
++#if !defined(__ALBEDO_METAL_INTERSECT_ONLY__) && !defined(__ALBEDO_METAL_SHADE_ONLY__)
+ ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
+     ccl_gpu_kernel_signature(integrator_queued_paths_array,
+                              const int num_states,
+@@ -1376,3 +1395,5 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+   }
+ }
+ ccl_gpu_kernel_postfix
++
++#endif /* !__ALBEDO_METAL_INTERSECT_ONLY__ && !__ALBEDO_METAL_SHADE_ONLY__ */
+diff --git a/intern/cycles/kernel/device/metal/bvh.h b/intern/cycles/kernel/device/metal/bvh.h
+index 5ca3ebfc..ff1d4e44 100644
+--- a/intern/cycles/kernel/device/metal/bvh.h
++++ b/intern/cycles/kernel/device/metal/bvh.h
+@@ -367,11 +367,10 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals /*kg*/,
+ 
+   metalrt_intersect.assume_geometry_type(metal::raytracing::geometry_type::triangle);
+ 
+-  if (single_hit) {
++  if constexpr (single_hit) {
++#  if defined(__METALRT_MOTION__)
+     MetalRTIntersectionLocalPayload_single_hit payload;
+     payload.self_prim = ray->self.prim - primitive_id_offset;
+-
+-#  if defined(__METALRT_MOTION__)
+     /* We can't skip over the top-level BVH in the motion blur case, so still need to do
+      * the self-object check. */
+     payload.self_object = local_object;
+@@ -383,16 +382,24 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals /*kg*/,
+                                                metal_ancillaries->ift_local_single_hit_mblur,
+                                                payload);
+ #  else
+-    /* We only need custom intersection filtering (i.e. non_opaque) if we are performing a
+-     * self-primitive intersection check. */
+-    metalrt_intersect.force_opacity((ray->self.prim == PRIM_NONE) ?
+-                                        metal::raytracing::forced_opacity::opaque :
+-                                        metal::raytracing::forced_opacity::non_opaque);
+-    intersection = metalrt_intersect.intersect(
+-        r,
+-        metal_ancillaries->blas_accel_structs[local_object].blas,
+-        metal_ancillaries->ift_local_single_hit,
+-        payload);
++    /* We only need custom intersection filtering (i.e. non_opaque + IFT) when performing a
++     * self-primitive intersection check (bounce 0). Subsequent random-walk bounces have
++     * ray->self.prim == PRIM_NONE and can trace directly against the opaque BLAS. */
++    if (ray->self.prim == PRIM_NONE) {
++      metalrt_intersect.force_opacity(metal::raytracing::forced_opacity::opaque);
++      intersection = metalrt_intersect.intersect(
++          r, metal_ancillaries->blas_accel_structs[local_object].blas);
++    }
++    else {
++      MetalRTIntersectionLocalPayload_single_hit payload;
++      payload.self_prim = ray->self.prim - primitive_id_offset;
++      metalrt_intersect.force_opacity(metal::raytracing::forced_opacity::non_opaque);
++      intersection = metalrt_intersect.intersect(
++          r,
++          metal_ancillaries->blas_accel_structs[local_object].blas,
++          metal_ancillaries->ift_local_single_hit,
++          payload);
++    }
+ #  endif
+ 
+     if (intersection.type == intersection_type::none) {
+@@ -410,13 +417,6 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals /*kg*/,
+     local_isect->hits[0].u = intersection.triangle_barycentric_coord.x;
+     local_isect->hits[0].v = intersection.triangle_barycentric_coord.y;
+     local_isect->hits[0].t = intersection.distance;
+-
+-    const int position_offset = kernel_data_fetch(objects, local_object).position_offset;
+-    const packed_uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
+-    const float3 tri_a = float3(kernel_data_fetch(tri_verts, position_offset + tri_vindex.x));
+-    const float3 tri_b = float3(kernel_data_fetch(tri_verts, position_offset + tri_vindex.y));
+-    const float3 tri_c = float3(kernel_data_fetch(tri_verts, position_offset + tri_vindex.z));
+-    local_isect->Ng[0] = normalize(cross(tri_b - tri_a, tri_c - tri_a));
+     return true;
+   }
+   else {
+diff --git a/intern/cycles/kernel/device/metal/kernel.metal b/intern/cycles/kernel/device/metal/kernel.metal
+index 3225e41b..3c7b5dce 100644
+--- a/intern/cycles/kernel/device/metal/kernel.metal
++++ b/intern/cycles/kernel/device/metal/kernel.metal
+@@ -20,7 +20,9 @@
+ 
+ /* MetalRT intersection handlers. */
+ 
+-#ifdef __KERNEL_METALRT__
++#if defined(__KERNEL_METALRT__) && \
++    (!defined(__ALBEDO_METAL_SHADE_ONLY__) || defined(__SHADER_RAYTRACE__) || \
++     defined(WITH_ALBEDO_RESTIR_DI) || defined(WITH_ALBEDO_RESTIR_TEMPORAL))
+ 
+ /* Intersection return types. */
+ 
+@@ -221,7 +223,8 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
+                             const ccl_private Ray *ray = nullptr)
+ {
+ #  if defined(__TRANSPARENT_SHADOWS__)
+-#    if defined(__VISIBILITY_FLAG__)
++#    if defined(__VISIBILITY_FLAG__) && \
++        (!defined(__ALBEDO_METALRT_TLAS_MASK_EXACT__) || defined(__SHADOW_CATCHER__))
+   if ((kernel_data_fetch(objects, object).visibility & payload.base.ray_visibility) == 0) {
+     return true;
+   }
+@@ -236,11 +239,15 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
+   }
+ #    endif
+ 
+-  const bool is_opaque_object = (kernel_data_fetch(object_flag, object) &
+-                                 SD_OBJECT_HAS_TRANSPARENT_SHADOW) == 0;
+-
+ #    ifdef __HAIR__
+   if constexpr (intersection_type == METALRT_HIT_CURVE) {
++#      if defined(__ALBEDO_CURVE_TRANSPARENT_SHADOWS__) && \
++          (__ALBEDO_CURVE_TRANSPARENT_SHADOWS__ == 0)
++    constexpr bool is_opaque_object = true;
++#      else
++    const bool is_opaque_object = (kernel_data_fetch(object_flag, object) &
++                                   SD_OBJECT_HAS_TRANSPARENT_SHADOW) == 0;
++#      endif
+     const bool distance_safe = metalrt_curve_ribbon_distance_safe(launch_params_metal, t, ray->D);
+     if (is_opaque_object && payload.base.ray_self.object != (int)object &&
+         payload.base.ray_self.light_object != (int)object && uv.x != 0.0f && uv.x != 1.0f &&
+@@ -274,6 +281,8 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
+       return false;
+     }
+ 
++#      if !defined(__ALBEDO_CURVE_TRANSPARENT_SHADOWS__) || \
++          (__ALBEDO_CURVE_TRANSPARENT_SHADOWS__ != 0)
+     Intersection isect;
+     isect.t = t;
+     isect.u = uv.x;
+@@ -284,9 +293,15 @@ bool metalrt_shadow_all_hit(constant KernelParamsMetal &launch_params_metal,
+     return context.bvh_shadow_all_anyhit_filter<MetalKernelContext::ISECT_TEST_NONE,
+                                                 PRIMITIVE_CURVE>(
+         kg, payload.state, payload, payload.base.ray_self, payload.base.ray_visibility, isect);
++#      else
++    return false;
++#      endif
+   }
+ #    endif /* __HAIR__ */
+ 
++  const bool is_opaque_object = (kernel_data_fetch(object_flag, object) &
++                                 SD_OBJECT_HAS_TRANSPARENT_SHADOW) == 0;
++
+   if (context.intersection_skip_self_shadow(payload.base.ray_self, object, prim)) {
+     return true;
+   }
+@@ -368,11 +383,13 @@ inline TReturnType metalrt_visibility_test(
+ {
+   TReturnType result;
+ 
++#  if !defined(__ALBEDO_METALRT_TLAS_MASK_EXACT__) || defined(__SHADOW_CATCHER__)
+   if ((kernel_data_fetch(objects, object).visibility & payload.visibility) == 0) {
+     result.accept = false;
+     result.continue_search = true;
+     return result;
+   }
++#  endif
+ 
+ #  ifdef __HAIR__
+   if constexpr (intersection_type == METALRT_HIT_CURVE) {
+@@ -437,11 +454,13 @@ inline TReturnType metalrt_visibility_test_shadow(
+ {
+   TReturnType result;
+ 
++#  if !defined(__ALBEDO_METALRT_TLAS_MASK_EXACT__) || defined(__SHADOW_CATCHER__)
+   if ((kernel_data_fetch(objects, object).visibility & payload.visibility) == 0) {
+     result.accept = false;
+     result.continue_search = true;
+     return result;
+   }
++#  endif
+ 
+   MetalKernelContext context(launch_params_metal);
+ 
+@@ -518,10 +537,12 @@ __intersection__tri(constant KernelParamsMetal &launch_params_metal [[buffer(1)]
+   PrimitiveIntersectionResult result;
+   result.continue_search = true;
+ 
++#  if !defined(__ALBEDO_METALRT_TLAS_MASK_EXACT__) || defined(__SHADOW_CATCHER__)
+   if ((kernel_data_fetch(objects, object).visibility & payload.visibility) == 0) {
+     result.accept = false;
+     return result;
+   }
++#  endif
+ 
+   result.accept = (payload.self_object != object ||
+                    payload.self_prim != (primitive_id + primitive_id_offset));
+@@ -689,6 +710,8 @@ ccl_device_inline void metalrt_intersection_point_shadow_all(
+   }
+ }
+ 
++#  endif /* __POINTCLOUD__ */
++
+ [[intersection(bounding_box,
+                triangle_data,
+                curve_data,
+@@ -700,20 +723,21 @@ __intersection__point(constant KernelParamsMetal &launch_params_metal [[buffer(1
+                       const uint primitive_id_offset [[user_instance_id]],
+                       const float3 ray_origin [[origin]],
+                       const float3 ray_direction [[direction]],
+-#    if defined(__METALRT_MOTION__)
++#  if defined(__METALRT_MOTION__)
+                       const float time [[time]],
+-#    endif
++#  endif
+                       const float ray_tmin [[min_distance]],
+                       const float ray_tmax [[max_distance]])
+ {
+-  const uint prim = primitive_id + primitive_id_offset;
+-  const int type = kernel_data_fetch(objects, object).primitive_type;
+-
+   BoundingBoxIntersectionResult result;
+   result.accept = false;
+   result.continue_search = true;
+   result.distance = ray_tmax;
+ 
++#  ifdef __POINTCLOUD__
++  const uint prim = primitive_id + primitive_id_offset;
++  const int type = kernel_data_fetch(objects, object).primitive_type;
++
+   Intersection isect;
+   isect.t = ray_tmax;
+ 
+@@ -731,11 +755,10 @@ __intersection__point(constant KernelParamsMetal &launch_params_metal [[buffer(1
+       result.distance = isect.t;
+     }
+   }
++#  endif /* __POINTCLOUD__ */
+   return result;
+ }
+ 
+-#  endif /* __POINTCLOUD__ */
+-
+ [[intersection(bounding_box,
+                triangle_data,
+                curve_data,
+diff --git a/intern/cycles/kernel/features.h b/intern/cycles/kernel/features.h
+index 18151d05..97a536ea 100644
+--- a/intern/cycles/kernel/features.h
++++ b/intern/cycles/kernel/features.h
+@@ -213,8 +213,44 @@ CCL_NAMESPACE_BEGIN
+ #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_SHADOW_LINKING)
+ #    undef __SHADOW_LINKING__
+ #  endif
++#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_NODE_RAYTRACE)
++#    undef __SHADER_RAYTRACE__
++#  endif
++#endif
++
++/* Scene-exact BSDF feature bitmask (specialized into Metal PSO_SPECIALIZED_SHADE).
++ * Defaults to ALBEDO_BSDF_ALL everywhere else for full backward compatibility. */
++#define ALBEDO_BSDF_OREN_NAYAR (1U << 0U)
++#define ALBEDO_BSDF_TRANSLUCENT (1U << 1U)
++#define ALBEDO_BSDF_TRANSPARENT (1U << 2U)
++#define ALBEDO_BSDF_RAY_PORTAL (1U << 3U)
++#define ALBEDO_BSDF_GGX (1U << 4U)
++#define ALBEDO_BSDF_GGX_TRANSMIT (1U << 5U)
++#define ALBEDO_BSDF_THIN_GLASS (1U << 6U)
++#define ALBEDO_BSDF_BECKMANN (1U << 7U)
++#define ALBEDO_BSDF_ASHIKHMIN_SHIRLEY (1U << 8U)
++#define ALBEDO_BSDF_VELVET (1U << 9U)
++#define ALBEDO_BSDF_TOON (1U << 10U)
++#define ALBEDO_BSDF_HAIR_KAJIYA (1U << 11U)
++#define ALBEDO_BSDF_HAIR_CHIANG (1U << 12U)
++#define ALBEDO_BSDF_HAIR_HUANG (1U << 13U)
++#define ALBEDO_BSDF_SHEEN (1U << 14U)
++#define ALBEDO_BSDF_MICROFACET_ANISO (1U << 15U)
++#define ALBEDO_BSDF_THIN_FILM (1U << 16U)
++#define ALBEDO_BSDF_FRESNEL_CONDUCTOR (1U << 17U)
++#define ALBEDO_BSDF_FRESNEL_F82 (1U << 18U)
++#define ALBEDO_BSDF_FRESNEL_DIELECTRIC_TINT (1U << 19U)
++#define ALBEDO_BSDF_FRESNEL_SCHLICK_POS_EXP (1U << 20U)
++#define ALBEDO_BSDF_FRESNEL_DIELECTRIC (1U << 21U)
++#define ALBEDO_BSDF_PRINCIPLED (1U << 22U)
++#define ALBEDO_BSDF_ALL 0xFFFFFFFFU
++
++#ifndef __ALBEDO_BSDF_MASK__
++#  define __ALBEDO_BSDF_MASK__ ALBEDO_BSDF_ALL
+ #endif
+ 
++#define ALBEDO_HAS_BSDF(bit) (((__ALBEDO_BSDF_MASK__) & (bit)) != 0U)
++
+ #ifdef WITH_CYCLES_DEBUG_NAN
+ #  define __KERNEL_DEBUG_NAN__
+ #endif
+diff --git a/intern/cycles/kernel/geom/shader_data.h b/intern/cycles/kernel/geom/shader_data.h
+index dbd789d0..e4b0ef64 100644
+--- a/intern/cycles/kernel/geom/shader_data.h
++++ b/intern/cycles/kernel/geom/shader_data.h
+@@ -38,6 +38,7 @@ ccl_device void shader_setup_object_transforms(KernelGlobals kg,
+  * global memory as we write it to shader-data.
+  *
+  * HIP on Linux currently needs noinline to sidestep a probable compiler bug. */
++template<bool need_dpdu = true>
+ #ifdef __KERNEL_HIP__
+ ccl_device_noinline
+ #else
+@@ -89,23 +90,35 @@ ccl_device_inline
+   else
+ #endif
+   {
++#ifdef __OBJECT_MOTION__
+     if (sd->type == PRIMITIVE_TRIANGLE) {
+       /* static triangle */
+-      triangle_shader_setup(kg, sd);
++      triangle_shader_setup<need_dpdu>(kg, sd);
+     }
+     else {
+       kernel_assert(sd->type == PRIMITIVE_MOTION_TRIANGLE);
+       /* motion triangle */
+       motion_triangle_shader_setup(kg, sd);
+     }
++#else
++    kernel_assert(sd->type == PRIMITIVE_TRIANGLE);
++    triangle_shader_setup<need_dpdu>(kg, sd);
++#endif
+ 
+     if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+       /* instance transform */
+-      object_normal_transform(kg, sd, &sd->N);
+       object_normal_transform(kg, sd, &sd->Ng);
++      if (sd->shader & SHADER_SMOOTH_NORMAL) {
++        object_normal_transform(kg, sd, &sd->N);
++      }
++      else {
++        sd->N = sd->Ng;
++      }
+ #ifdef __DPDU__
+-      object_dir_transform(kg, sd, &sd->dPdu);
+-      object_dir_transform(kg, sd, &sd->dPdv);
++      if constexpr (need_dpdu) {
++        object_dir_transform(kg, sd, &sd->dPdu);
++        object_dir_transform(kg, sd, &sd->dPdv);
++      }
+ #endif
+     }
+   }
+@@ -120,8 +133,10 @@ ccl_device_inline
+     sd->Ng = -sd->Ng;
+     sd->N = -sd->N;
+ #ifdef __DPDU__
+-    sd->dPdu = -sd->dPdu;
+-    sd->dPdv = -sd->dPdv;
++    if constexpr (need_dpdu) {
++      sd->dPdu = -sd->dPdu;
++      sd->dPdv = -sd->dPdv;
++    }
+ #endif
+   }
+ 
+@@ -129,7 +144,9 @@ ccl_device_inline
+   /* differentials */
+   sd->dP = differential_transfer_compact(ray->dP, ray->D, ray->dD, sd->ray_length);
+   sd->dI = differential_incoming_compact(ray->dD);
+-  differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
++  if constexpr (need_dpdu) {
++    differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
++  }
+ #endif
+ }
+ 
+diff --git a/intern/cycles/kernel/geom/triangle.h b/intern/cycles/kernel/geom/triangle.h
+index a3c0bbb0..be74bb65 100644
+--- a/intern/cycles/kernel/geom/triangle.h
++++ b/intern/cycles/kernel/geom/triangle.h
+@@ -141,6 +141,34 @@ ccl_device_inline void triangle_vertices_and_normals(KernelGlobals kg,
+ 
+ /* Interpolate smooth vertex normal from vertices */
+ 
++ccl_device_inline float3 triangle_smooth_normal_with_vindex(KernelGlobals kg,
++                                                            float3 Ng,
++                                                            int object,
++                                                            int object_flag,
++                                                            int prim,
++                                                            uint3 tri_vindex,
++                                                            float u,
++                                                            float v)
++{
++  const int normal_offset = kernel_data_fetch(objects, object).normal_offset;
++  int i0, i1, i2;
++
++  if (object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
++    i0 = prim * 3 + 0;
++    i1 = prim * 3 + 1;
++    i2 = prim * 3 + 2;
++  }
++  else {
++    i0 = tri_vindex.x;
++    i1 = tri_vindex.y;
++    i2 = tri_vindex.z;
++  }
++
++  const float3 N = safe_normalize(
++      attribute_data_interpolate_normals(kg, normal_offset, i0, i1, i2, u, v));
++  return is_zero(N) ? Ng : N;
++}
++
+ ccl_device_inline float3 triangle_smooth_normal(
+     KernelGlobals kg, float3 Ng, int object, int object_flag, int prim, float u, float v)
+ {
+diff --git a/intern/cycles/kernel/geom/triangle_intersect.h b/intern/cycles/kernel/geom/triangle_intersect.h
+index f35d9867..56e3460a 100644
+--- a/intern/cycles/kernel/geom/triangle_intersect.h
++++ b/intern/cycles/kernel/geom/triangle_intersect.h
+@@ -165,25 +165,47 @@ ccl_device_inline float3 triangle_point_from_uv_and_verts(KernelGlobals kg,
+   return P;
+ }
+ 
++template<bool need_dpdu = true>
+ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private ShaderData *sd)
+ {
+   sd->shader = kernel_data_fetch(tri_shader, sd->prim);
+ 
+-  sd->P = triangle_point_from_uv(kg, sd, sd->prim, sd->u, sd->v);
++  /* Load triangle vertices once and reuse for P, Ng, smooth normal index, and dPdu/dPdv. */
++  const int position_offset = kernel_data_fetch(objects, sd->object).position_offset;
++  const uint3 tri_vindex = kernel_data_fetch(tri_vindex, sd->prim);
++  const float3 v0 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
++  const float3 v1 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
++  const float3 v2 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.z);
++
++  const float3 e1 = v1 - v0;
++  const float3 e2 = v2 - v0;
++
++  /* Position (matches triangle_point_from_uv arithmetic exactly). */
++  float3 P = v0 + sd->u * e1 + sd->v * e2;
++  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
++    const Transform tfm = object_get_transform(kg, sd);
++    P = transform_point(&tfm, P);
++  }
++  sd->P = P;
+ 
+   /* Normals. */
+-  const float3 Ng = triangle_normal(kg, sd);
++  const float3 Ng = object_negative_scale_applied(sd->object_flag) ? normalize(cross(e2, e1)) :
++                                                                     normalize(cross(e1, e2));
+   sd->Ng = Ng;
+   sd->N = Ng;
+ 
+   /* Smooth normal. */
+   if (sd->shader & SHADER_SMOOTH_NORMAL) {
+-    sd->N = triangle_smooth_normal(kg, Ng, sd->object, sd->object_flag, sd->prim, sd->u, sd->v);
++    sd->N = triangle_smooth_normal_with_vindex(
++        kg, Ng, sd->object, sd->object_flag, sd->prim, tri_vindex, sd->u, sd->v);
+   }
+ 
+ #ifdef __DPDU__
+-  /* dPdu/dPdv */
+-  triangle_dPdudv(kg, sd->object, sd->prim, &sd->dPdu, &sd->dPdv);
++  if constexpr (need_dpdu) {
++    /* dPdu/dPdv */
++    sd->dPdu = e1;
++    sd->dPdv = e2;
++  }
+ #endif
+ }
+ 
+diff --git a/intern/cycles/kernel/integrator/albedo_nrc.h b/intern/cycles/kernel/integrator/albedo_nrc.h
+index de9464e9..9e9af5e2 100644
+--- a/intern/cycles/kernel/integrator/albedo_nrc.h
++++ b/intern/cycles/kernel/integrator/albedo_nrc.h
+@@ -176,6 +176,8 @@ static_assert(sizeof(AlbedoNrcPathAnchor) == 16, "AlbedoNrcPathAnchor must be 16
+ 
+ #endif /* CYCLES_ALBEDO_NRC_TYPES_DEFINED */
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
++
+ #define ALBEDO_NRC_MIN_ROUGHNESS 0.18f
+ #define ALBEDO_NRC_DEFAULT_BASE_CELL 0.02f
+ #define ALBEDO_NRC_DEFAULT_DIST_SCALE 0.015f
+@@ -1111,4 +1113,57 @@ ccl_device_inline void albedo_nrc_publish_slots(KernelGlobals kg,
+ 
+ #endif /* !ALBEDO_NRC_STANDALONE */
+ 
++#else /* defined(__KERNEL_METAL__) && !defined(WITH_ALBEDO_NRC) */
++
++#  if !defined(ALBEDO_NRC_STANDALONE)
++ccl_device_forceinline void albedo_nrc_init_path(KernelGlobals kg, IntegratorState state)
++{
++  (void)kg;
++  (void)state;
++}
++
++ccl_device_forceinline void albedo_nrc_copy_to_shadow(KernelGlobals kg,
++                                                      IntegratorShadowState shadow_state,
++                                                      ConstIntegratorState state)
++{
++  (void)kg;
++  (void)shadow_state;
++  (void)state;
++}
++
++ccl_device_forceinline void albedo_nrc_record_contribution(KernelGlobals kg,
++                                                           ConstIntegratorState state,
++                                                           const Spectrum contribution)
++{
++  (void)kg;
++  (void)state;
++  (void)contribution;
++}
++
++ccl_device_forceinline void albedo_nrc_record_shadow_contribution(
++    KernelGlobals kg, ConstIntegratorShadowState state, const Spectrum contribution)
++{
++  (void)kg;
++  (void)state;
++  (void)contribution;
++}
++
++ccl_device_forceinline void albedo_nrc_train_commit(KernelGlobals kg, IntegratorState state)
++{
++  (void)kg;
++  (void)state;
++}
++
++ccl_device_inline void albedo_nrc_publish_slots(KernelGlobals kg,
++                                                const int state,
++                                                const int num_states)
++{
++  (void)kg;
++  (void)state;
++  (void)num_states;
++}
++#  endif /* !ALBEDO_NRC_STANDALONE */
++
++#endif /* !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC) */
++
+ CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/intersect_shadow.h b/intern/cycles/kernel/integrator/intersect_shadow.h
+index a448e116..7f56d9a8 100644
+--- a/intern/cycles/kernel/integrator/intersect_shadow.h
++++ b/intern/cycles/kernel/integrator/intersect_shadow.h
+@@ -203,6 +203,7 @@ ccl_device void integrator_intersect_shadow(KernelGlobals kg,
+     }
+ #endif
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
+     if (can_fuse_write && kernel_data.integrator.use_albedo_nrc) {
+       const uint32_t shadow_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+       if ((shadow_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_FOR_AO)) ==
+@@ -211,6 +212,7 @@ ccl_device void integrator_intersect_shadow(KernelGlobals kg,
+         can_fuse_write = false;
+       }
+     }
++#endif
+ 
+     if (can_fuse_write) {
+       film_write_direct_light(kg, state, render_buffer);
+diff --git a/intern/cycles/kernel/integrator/shade_shadow.h b/intern/cycles/kernel/integrator/shade_shadow.h
+index a421f824..3e277747 100644
+--- a/intern/cycles/kernel/integrator/shade_shadow.h
++++ b/intern/cycles/kernel/integrator/shade_shadow.h
+@@ -292,6 +292,7 @@ ccl_device void integrator_shade_shadow(KernelGlobals kg,
+   }
+ 
+   guiding_record_direct_light(kg, state);
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
+   if (kernel_data.integrator.use_albedo_nrc) {
+     const uint32_t shadow_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+     if ((shadow_flag & (PATH_RAY_ALBEDO_NRC_TRAIN | PATH_RAY_SHADOW_FOR_AO)) ==
+@@ -302,6 +303,7 @@ ccl_device void integrator_shade_shadow(KernelGlobals kg,
+       albedo_nrc_record_shadow_contribution(kg, state, nrc_contrib);
+     }
+   }
++#endif
+   film_write_direct_light(kg, state, render_buffer);
+   integrator_shadow_path_terminate(state, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+ }
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index 1f596999..c85ee0b1 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -32,6 +32,7 @@ CCL_NAMESPACE_BEGIN
+ #  include "kernel/integrator/albedo_prb.h"
+ #endif
+ 
++template<bool need_dpdu = true>
+ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
+                                                            ConstIntegratorState state,
+                                                            ccl_private ShaderData *sd)
+@@ -42,7 +43,7 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
+   Ray ray ccl_optional_struct_init;
+   integrator_state_read_ray(state, &ray);
+ 
+-  shader_setup_from_ray(kg, sd, &ray, &isect);
++  shader_setup_from_ray<need_dpdu>(kg, sd, &ray, &isect);
+ }
+ 
+ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+@@ -75,6 +76,7 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+    * this method isn't ideal for them. */
+ 
+   float3 verts[3];
++#ifdef __OBJECT_MOTION__
+   if (sd->type == PRIMITIVE_TRIANGLE) {
+     triangle_vertices(kg, sd->object, sd->prim, verts);
+   }
+@@ -82,6 +84,10 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+     kernel_assert(sd->type == PRIMITIVE_MOTION_TRIANGLE);
+     motion_triangle_vertices(kg, sd->object, sd->prim, sd->time, verts);
+   }
++#else
++  kernel_assert(sd->type == PRIMITIVE_TRIANGLE);
++  triangle_vertices(kg, sd->object, sd->prim, verts);
++#endif
+ 
+   float3 local_ray_P = ray_P;
+   float3 local_ray_D = ray_D;
+@@ -100,7 +106,10 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
+ 
+ CCL_NAMESPACE_END
+ 
+-#include "kernel/light/albedo_restir_di.h"
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI) || \
++    defined(WITH_ALBEDO_RESTIR_TEMPORAL)
++#  include "kernel/light/albedo_restir_di.h"
++#endif
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+@@ -319,6 +328,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
+   return shadow_state;
+ }
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_TEMPORAL)
+ /* Check whether a primary hit qualifies for temporal ReSTIR-DI:
+  * opaque, non-transmission/BSSRDF/holdout/portal, non-singular diffuse/glossy with roughness > 0.15. */
+ ccl_device_inline bool integrate_surface_restir_temporal_eligible(const ccl_private ShaderData *sd)
+@@ -355,6 +365,7 @@ ccl_device_inline bool integrate_surface_restir_temporal_eligible(const ccl_priv
+   }
+   return has_bsdf;
+ }
++#endif /* !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_TEMPORAL) */
+ 
+ /* Path tracing: sample point on light and evaluate light shader, then
+  * queue shadow ray to be traced. */
+@@ -378,8 +389,11 @@ ccl_device
+ 
+   LightSample ls ccl_optional_struct_init;
+   int mnee_vertex_count = 0;  // NOLINT
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI) || \
++    defined(WITH_ALBEDO_RESTIR_TEMPORAL)
+   bool use_restir = false;
+   float restir_weight = 0.0f;
++#endif
+ 
+   Spectrum light_shader_eval ccl_optional_struct_init;
+   bool is_constant_light_shader = false;
+@@ -400,11 +414,14 @@ ccl_device
+     /* Sample position on a light. */
+     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+     const uint bounce = INTEGRATOR_STATE(state, path, bounce);
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI)
+     const int restir_candidates_base = kernel_data.integrator.albedo_restir_candidates;
+     const int restir_candidates = (bounce > 0 && restir_candidates_base > 2) ?
+                                       2 :
+                                       restir_candidates_base;
++#endif
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_TEMPORAL)
+     /* Only reuse/update the per-pixel temporal reservoir on the designated frame sample
+      * (albedo_restir_write_sample). At 1 spp/frame (interactive / multi-subframe MetalFX), 100%
+      * of samples reuse history (M <= 8); at multi-spp frames, remaining samples stay independent
+@@ -433,7 +450,11 @@ ccl_device
+       }
+       use_restir = true;
+     }
+-    else if (restir_candidates > 1 && !albedo_restir_is_single_emitter(kg)) {
++    else
++#endif
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI)
++        if (restir_candidates > 1 && !albedo_restir_is_single_emitter(kg))
++    {
+       if (!albedo_restir_sample_direct_light(kg,
+                                              state,
+                                              sd,
+@@ -455,7 +476,9 @@ ccl_device
+       }
+       use_restir = true;
+     }
+-    else {
++    else
++#endif
++    {
+       const float3 rand_light = path_state_rng_3D(kg, rng_state, PRNG_LIGHT);
+ 
+       if (!light_sample_from_position(kg,
+@@ -478,7 +501,11 @@ ccl_device
+ 
+   const bool is_transmission = dot(ls.D, sd->N) < 0.0f;
+ 
+-  if (!use_restir) {
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI) || \
++    defined(WITH_ALBEDO_RESTIR_TEMPORAL)
++  if (!use_restir)
++#endif
++  {
+     if (ls.prim != PRIM_NONE && ls.prim == sd->prim && ls.object == sd->object) {
+       /* Skip self intersection if light direction lies in the same hemisphere as the geometric
+        * normal. */
+@@ -531,10 +558,14 @@ ccl_device
+ #endif /* __MNEE__ */
+   {
+     const float mis_weight = light_sample_mis_weight_nee(kg, ls.pdf, bsdf_pdf);
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_RESTIR_DI) || \
++    defined(WITH_ALBEDO_RESTIR_TEMPORAL)
+     if (use_restir) {
+       bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac * restir_weight * mis_weight);
+     }
+-    else {
++    else
++#endif
++    {
+       bsdf_eval_mul(&bsdf_eval, light_shader_eval * ls.eval_fac / ls.pdf * mis_weight);
+     }
+ 
+@@ -636,9 +667,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+     return subsurface_bounce(kg, state, sd, sc);
+   }
+ #endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_RAY_PORTAL)
+   if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
+     return integrate_surface_ray_portal(kg, state, sd, sc);
+   }
++#endif
+ 
+   /* BSDF closure, sample direction. */
+   float bsdf_pdf = 0.0f;
+@@ -900,6 +933,7 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
+ }
+ #endif /* defined(__AO__) */
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC_CACHE)
+ ccl_device_inline float integrate_surface_albedo_nrc_min_roughness(
+     const ccl_private ShaderData *sd, ccl_private bool *out_has_cacheable)
+ {
+@@ -1229,6 +1263,7 @@ ccl_device_inline bool integrate_surface_albedo_nrc(KernelGlobals kg,
+   return false;
+ #endif
+ }
++#endif /* !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC_CACHE) */
+ 
+ template<uint node_feature_mask>
+ ccl_device int integrate_surface(KernelGlobals kg,
+@@ -1240,7 +1275,21 @@ ccl_device int integrate_surface(KernelGlobals kg,
+ 
+   /* Setup shader data. */
+   ShaderData sd;
+-  integrate_surface_shader_setup(kg, state, &sd);
++#if defined(__KERNEL_METAL__) && !defined(__HAIR__) && !defined(WITH_ALBEDO_PRB) && \
++    !defined(WITH_ALBEDO_NRC_CACHE)
++#  if defined(__ALBEDO_ALL_COMPACT_OPAQUE__)
++  integrate_surface_shader_setup<false>(kg, state, &sd);
++#  else
++  if (kernel_data.integrator.use_albedo_compact_opaque == 2) {
++    integrate_surface_shader_setup<false>(kg, state, &sd);
++  }
++  else {
++    integrate_surface_shader_setup<true>(kg, state, &sd);
++  }
++#  endif
++#else
++  integrate_surface_shader_setup<true>(kg, state, &sd);
++#endif
+ #if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
+   if (kernel_data.integrator.albedo_prb_active == 2) {
+     prb_begin();
+@@ -1253,22 +1302,24 @@ ccl_device int integrate_surface(KernelGlobals kg,
+   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC_CACHE)
+   /* Capture pre-SVM directional key (undirected hair tangent or smooth surface normal) so
+    * post-SVM training and pre-SVM query hash identically even on bump-mapped materials. */
+   float3 nrc_dir = zero_float3();
+   bool nrc_pre_svm_checked = false;
+   if (kernel_data.integrator.use_albedo_nrc == 1) {
+-#ifdef __DPDU__
++#  ifdef __DPDU__
+     nrc_dir = ((sd.type & PRIMITIVE_CURVE) != 0) ? sd.dPdu : sd.N;
+-#else
++#  else
+     nrc_dir = sd.N;
+-#endif
++#  endif
+     if (integrate_surface_albedo_nrc_pre_svm(
+             kg, state, &sd, nrc_dir, path_flag, &nrc_pre_svm_checked, render_buffer))
+     {
+       return LABEL_NONE;
+     }
+   }
++#endif
+ 
+   /* Skip most work for volume bounding surface. */
+ #ifdef __VOLUME__
+@@ -1281,7 +1332,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     {
+       /* Evaluate shader. */
+       PROFILING_EVENT(PROFILING_SHADE_SURFACE_EVAL);
+-      surface_shader_eval<node_feature_mask>(
++      surface_shader_eval<node_feature_mask, ConstIntegratorState, true>(
+           kg, state, &sd, render_buffer, path_visibility, path_flag);
+     }
+ 
+@@ -1335,11 +1386,13 @@ ccl_device int integrate_surface(KernelGlobals kg,
+ #endif
+     }
+ 
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NATIVE_EDGE)
+     /* Native-resolution 1 spp primary edge & direct-emission guide pass: stop immediately
+      * after emission and primary G-buffer writes (zero shadow rays, zero indirect bounces). */
+     if (kernel_data.integrator.albedo_native_primary_only && !(sd.flag & SD_TRANSPARENT)) {
+       return LABEL_NONE;
+     }
++#endif
+ 
+     /* Load random number state. */
+     RNGState rng_state;
+@@ -1351,6 +1404,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
+       guiding_write_debug_passes(kg, state, &sd, render_buffer);
+     }
+ #endif
++#if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC_CACHE)
+     /* Online spatial hash-grid radiance cache (opt-in via CYCLES_ALBEDO_NRC=1):
+      * during warmup training (anchors != nullptr) or when pre-SVM early-exit was bypassed,
+      * populates or queries the cache at bounce >= 2. */
+@@ -1359,6 +1413,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     {
+       return LABEL_NONE;
+     }
++#endif
+ 
+     /* Direct light. */
+     PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
+diff --git a/intern/cycles/kernel/integrator/state_util.h b/intern/cycles/kernel/integrator/state_util.h
+index c46764c4..2404368a 100644
+--- a/intern/cycles/kernel/integrator/state_util.h
++++ b/intern/cycles/kernel/integrator/state_util.h
+@@ -549,12 +549,14 @@ ccl_device_inline void integrator_state_move(KernelGlobals kg,
+ {
+   integrator_state_copy_only(kg, to_state, state);
+ 
++#  if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
+   if (kernel_data.integrator.use_albedo_nrc &&
+       kernel_integrator_state.albedo_nrc_path_state != nullptr)
+   {
+     kernel_integrator_state.albedo_nrc_path_state[to_state] =
+         kernel_integrator_state.albedo_nrc_path_state[state];
+   }
++#  endif
+ 
+   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+ 
+@@ -631,12 +633,14 @@ ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
+ {
+   integrator_shadow_state_copy_only(kg, to_state, state);
+ 
++#  if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
+   if (kernel_data.integrator.use_albedo_nrc &&
+       kernel_integrator_state.albedo_nrc_shadow_state != nullptr)
+   {
+     kernel_integrator_state.albedo_nrc_shadow_state[to_state] =
+         kernel_integrator_state.albedo_nrc_shadow_state[state];
+   }
++#  endif
+ 
+   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+ 
+@@ -663,12 +667,14 @@ ccl_device_inline IntegratorState integrator_state_shadow_catcher_split(KernelGl
+ 
+   integrator_state_copy_only(kg, to_state, state);
+ 
++#  if !defined(__KERNEL_METAL__) || defined(WITH_ALBEDO_NRC)
+   if (kernel_data.integrator.use_albedo_nrc &&
+       kernel_integrator_state.albedo_nrc_path_state != nullptr)
+   {
+     kernel_integrator_state.albedo_nrc_path_state[to_state].slot_index = kAlbedoNrcInvalidSlot;
+     INTEGRATOR_STATE_WRITE(to_state, path, flag) &= ~PATH_RAY_ALBEDO_NRC_TRAIN;
+   }
++#  endif
+ #else
+   IntegratorStateCPU *ccl_restrict to_state = state + 1;
+ 
+diff --git a/intern/cycles/kernel/integrator/surface_shader.h b/intern/cycles/kernel/integrator/surface_shader.h
+index 1ab04962..058f58a9 100644
+--- a/intern/cycles/kernel/integrator/surface_shader.h
++++ b/intern/cycles/kernel/integrator/surface_shader.h
+@@ -1311,6 +1311,7 @@ ccl_device_inline bool albedo_compact_opaque_eval(KernelGlobals kg,
+ #  endif
+ 
+     /* Metallic component. */
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_F82)
+     const float metallic = saturatef(m.metallic);
+     if (metallic > CLOSURE_WEIGHT_CUTOFF) {
+       if (reflective_caustics) {
+@@ -1338,6 +1339,7 @@ ccl_device_inline bool albedo_compact_opaque_eval(KernelGlobals kg,
+       }
+       weight *= (1.0f - metallic);
+     }
++#  endif
+ 
+     /* Dielectric specular component. */
+     const float specular_ior_level = max(m.specular_ior_level, 0.0f);
+@@ -1374,24 +1376,25 @@ ccl_device_inline bool albedo_compact_opaque_eval(KernelGlobals kg,
+         fresnel->thin_film.ior = 0.0f;
+ 
+         sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
+-        bsdf_microfacet_setup_fresnel_generalized_schlick(
++        const Spectrum albedo = bsdf_microfacet_setup_fresnel_generalized_schlick_albedo(
+             kg, bsdf, sd->wi, fresnel, is_multiggx);
+-
+-        const Spectrum albedo = bsdf_albedo(
+-            kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
+         weight = closure_layering_weight(albedo, weight);
+       }
+     }
+ 
+     /* Diffuse component. */
+-    const float diffuse_roughness = saturatef(m.diffuse_roughness);
+     const Spectrum diffuse_weight = base_color * weight;
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
++    const float diffuse_roughness = saturatef(m.diffuse_roughness);
+     if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
+       bsdf_diffuse_setup(sd, N, diffuse_weight);
+     }
+     else {
+       bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
+     }
++#  else
++    bsdf_diffuse_setup(sd, N, diffuse_weight);
++#  endif
+   }
+ 
+   return true;
+@@ -1400,7 +1403,9 @@ ccl_device_inline bool albedo_compact_opaque_eval(KernelGlobals kg,
+ 
+ /* Surface Evaluation */
+ 
+-template<uint node_feature_mask, typename ConstIntegratorGenericState>
++template<uint node_feature_mask,
++         typename ConstIntegratorGenericState,
++         bool allow_all_compact_opaque = false>
+ ccl_device void surface_shader_eval(KernelGlobals kg,
+                                     ConstIntegratorGenericState state,
+                                     ccl_private ShaderData *ccl_restrict sd,
+@@ -1437,11 +1442,32 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
+ #endif
+   {
+ #ifdef __SVM__
++    if constexpr (allow_all_compact_opaque) {
++#  if defined(__ALBEDO_ALL_COMPACT_OPAQUE__)
++      albedo_compact_opaque_eval<node_feature_mask>(kg, sd, path_visibility, path_flag);
++      return;
++#  else
++      if (kernel_data.integrator.use_albedo_compact_opaque == 2) {
++        albedo_compact_opaque_eval<node_feature_mask>(kg, sd, path_visibility, path_flag);
++        return;
++      }
++#  endif
++    }
++#  if !defined(__ALBEDO_ALL_COMPACT_OPAQUE__)
+     if (albedo_compact_opaque_eval<node_feature_mask>(kg, sd, path_visibility, path_flag)) {
+       return;
+     }
+     svm_eval_nodes<node_feature_mask, SHADER_TYPE_SURFACE>(
+         kg, state, sd, buffer, path_visibility, path_flag);
++#  else
++    if constexpr (!allow_all_compact_opaque) {
++      if (albedo_compact_opaque_eval<node_feature_mask>(kg, sd, path_visibility, path_flag)) {
++        return;
++      }
++      svm_eval_nodes<node_feature_mask, SHADER_TYPE_SURFACE>(
++          kg, state, sd, buffer, path_visibility, path_flag);
++    }
++#  endif
+ #else
+     if (sd->object == OBJECT_NONE) {
+       sd->closure_emission_background = make_spectrum(0.8f);
+diff --git a/intern/cycles/kernel/light/sample.h b/intern/cycles/kernel/light/sample.h
+index 008960f8..8a1c2ece 100644
+--- a/intern/cycles/kernel/light/sample.h
++++ b/intern/cycles/kernel/light/sample.h
+@@ -172,10 +172,13 @@ ccl_device_inline float3 shadow_ray_smooth_surface_offset(
+   float3 V[3];
+   float3 N[3];
+ 
++#ifdef __OBJECT_MOTION__
+   if (sd->type == PRIMITIVE_MOTION_TRIANGLE) {
+     motion_triangle_vertices_and_normals(kg, sd, V, N);
+   }
+-  else {
++  else
++#endif
++  {
+     kernel_assert(sd->type == PRIMITIVE_TRIANGLE);
+     triangle_vertices_and_normals(kg, sd, V, N);
+   }
+diff --git a/intern/cycles/kernel/light/tree.h b/intern/cycles/kernel/light/tree.h
+index 5fe9d289..227d4818 100644
+--- a/intern/cycles/kernel/light/tree.h
++++ b/intern/cycles/kernel/light/tree.h
+@@ -182,31 +182,43 @@ ccl_device void light_tree_importance(const float3 N_or_D,
+   /* cos(theta - theta_u) */
+   const float cos_theta_minus_theta_u = cos_theta * cos_theta_u + sin_theta * sin_theta_u;
+ 
+-  float cos_theta_o;
+-  float sin_theta_o;
+-  fast_sincosf(bcone.theta_o, &sin_theta_o, &cos_theta_o);
++  float cos_theta_o = 1.0f;
++  float sin_theta_o = 0.0f;
++  bool have_sincos_theta_o = (bcone.theta_o == 0.0f);
+ 
+   /* Minimum angle an emitter's axis would form with the direction to the shading point,
+    * cos(theta') in the paper. */
+   float cos_min_outgoing_angle;
+-  if ((cos_theta >= cos_theta_u) || (cos_theta_minus_theta_u >= cos_theta_o)) {
++  if (cos_theta >= cos_theta_u) {
+     /* theta - theta_o - theta_u <= 0 */
+     kernel_assert((fast_acosf(cos_theta) - bcone.theta_o - fast_acosf(cos_theta_u)) < 1e-3f);
+     cos_min_outgoing_angle = 1.0f;
+   }
+-  else if ((bcone.theta_o + bcone.theta_e > M_PI_F) ||
+-           (cos_theta_minus_theta_u > cosf(bcone.theta_o + bcone.theta_e)))
+-  {
+-    /* theta' = theta - theta_o - theta_u < theta_e */
+-    kernel_assert(
+-        (fast_acosf(cos_theta) - bcone.theta_o - fast_acosf(cos_theta_u) - bcone.theta_e) < 5e-4f);
+-    const float sin_theta_minus_theta_u = sin_from_cos(cos_theta_minus_theta_u);
+-    cos_min_outgoing_angle = cos_theta_minus_theta_u * cos_theta_o +
+-                             sin_theta_minus_theta_u * sin_theta_o;
+-  }
+   else {
+-    /* Cluster is invisible. */
+-    return;
++    if (!have_sincos_theta_o) {
++      fast_sincosf(bcone.theta_o, &sin_theta_o, &cos_theta_o);
++      have_sincos_theta_o = true;
++    }
++    if (cos_theta_minus_theta_u >= cos_theta_o) {
++      /* theta - theta_o - theta_u <= 0 */
++      kernel_assert((fast_acosf(cos_theta) - bcone.theta_o - fast_acosf(cos_theta_u)) < 1e-3f);
++      cos_min_outgoing_angle = 1.0f;
++    }
++    else if ((bcone.theta_o + bcone.theta_e > M_PI_F) ||
++             (cos_theta_minus_theta_u > cosf(bcone.theta_o + bcone.theta_e)))
++    {
++      /* theta' = theta - theta_o - theta_u < theta_e */
++      kernel_assert(
++          (fast_acosf(cos_theta) - bcone.theta_o - fast_acosf(cos_theta_u) - bcone.theta_e) <
++          5e-4f);
++      const float sin_theta_minus_theta_u = sin_from_cos(cos_theta_minus_theta_u);
++      cos_min_outgoing_angle = cos_theta_minus_theta_u * cos_theta_o +
++                               sin_theta_minus_theta_u * sin_theta_o;
++    }
++    else {
++      /* Cluster is invisible. */
++      return;
++    }
+   }
+ 
+   /* TODO: find a good approximation for f_a. */
+@@ -230,6 +242,9 @@ ccl_device void light_tree_importance(const float3 N_or_D,
+     min_importance = 0.0f;
+   }
+   else {
++    if (!have_sincos_theta_o) {
++      fast_sincosf(bcone.theta_o, &sin_theta_o, &cos_theta_o);
++    }
+     const float sin_theta_plus_theta_u = sin_from_cos(cos_theta_plus_theta_u);
+     cos_max_outgoing_angle = cos_theta_plus_theta_u * cos_theta_o -
+                              sin_theta_plus_theta_u * sin_theta_o;
+@@ -357,12 +372,15 @@ ccl_device void light_tree_node_importance(const float3 P,
+       /* Vector that forms a minimal angle with the emitter centroid. */
+       point_to_centroid = -compute_v(centroid, P, D, bcone.axis, t);
+       cos_theta_u = light_tree_cos_bound_subtended_angle(bbox, centroid, closest_point);
++      /* Clamp distance to half the radius of the cluster when splitting is disabled. */
++      distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
+     }
+     else {
+       const float3 N = N_or_D;
++      const float3 to_centroid = centroid - P;
+       const float3 bbox_extent = bbox.max - centroid;
+       const bool bbox_is_visible = has_transmission |
+-                                   (dot(N, centroid - P) + dot(fabs(N), fabs(bbox_extent)) > 0);
++                                   (dot(N, to_centroid) + dot(fabs(N), fabs(bbox_extent)) > 0);
+ 
+       /* If the node is guaranteed to be behind the surface we're sampling, and the surface is
+        * opaque, then we can give the node an importance of 0 as it contributes nothing to the
+@@ -371,12 +389,15 @@ ccl_device void light_tree_node_importance(const float3 P,
+         return;
+       }
+ 
+-      point_to_centroid = normalize_len(centroid - P, &distance);
+-      cos_theta_u = light_tree_cos_bound_subtended_angle(bbox, centroid, P);
++      const float dist_sq = len_squared(to_centroid);
++      const float radius_sq = len_squared(bbox_extent);
++      distance = sqrtf(dist_sq);
++      point_to_centroid = to_centroid * (1.0f / distance);
++      cos_theta_u = (dist_sq <= radius_sq) ? -1.0f : safe_sqrtf(1.0f - (radius_sq / dist_sq));
+       theta_d = 1.0f;
++      /* Clamp distance to half the radius of the cluster when splitting is disabled. */
++      distance = fmaxf(0.5f * sqrtf(radius_sq), distance);
+     }
+-    /* Clamp distance to half the radius of the cluster when splitting is disabled. */
+-    distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
+   }
+   /* TODO: currently max_distance = min_distance, max_importance = min_importance for the
+    * nodes. Do we need better weights for complex scenes? */
+@@ -937,6 +958,7 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
+                                 const uint emitter_id,
+                                 const int object_receiver)
+ {
++#ifdef __VOLUME__
+   if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
+     const float3 D_times_t = N;
+     const float3 D = normalize(D_times_t);
+@@ -944,6 +966,10 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
+     return light_tree_pdf<true>(
+         kg, P, D, dt, path_flag, emitter_object, emitter_id, object_receiver);
+   }
++#else
++  (void)dt;
++  (void)path_visibility;
++#endif
+ 
+   return light_tree_pdf<false>(
+       kg, P, N, 0.0f, path_flag, emitter_object, emitter_id, object_receiver);
+diff --git a/intern/cycles/kernel/light/triangle.h b/intern/cycles/kernel/light/triangle.h
+index 89da4886..96cc3895 100644
+--- a/intern/cycles/kernel/light/triangle.h
++++ b/intern/cycles/kernel/light/triangle.h
+@@ -24,11 +24,16 @@ ccl_device_inline bool triangle_world_space_vertices(
+   bool has_motion = false;
+   const uint object_flag = kernel_data_fetch(object_flag, object);
+ 
++#ifdef __OBJECT_MOTION__
+   if (object_flag & SD_OBJECT_HAS_VERTEX_MOTION && time >= 0.0f) {
+     motion_triangle_vertices(kg, object, prim, time, V);
+     has_motion = true;
+   }
+-  else {
++  else
++#else
++  (void)time;
++#endif
++  {
+     triangle_vertices(kg, object, prim, V);
+   }
+ 
+diff --git a/intern/cycles/kernel/svm/closure.h b/intern/cycles/kernel/svm/closure.h
+index ebe0dcd5..b6528084 100644
+--- a/intern/cycles/kernel/svm/closure.h
++++ b/intern/cycles/kernel/svm/closure.h
+@@ -115,6 +115,7 @@ principled_bsdf_emission(KernelGlobals kg,
+ 
+   /* First layer: Sheen */
+   const float coat_weight = fmaxf(stack_load(stack, data.coat_weight), 0.0f);
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_SHEEN)
+   const float sheen_weight = fmaxf(stack_load(stack, data.sheen_weight), 0.0f);
+ 
+   if (sheen_weight > CLOSURE_WEIGHT_CUTOFF) {
+@@ -143,8 +144,10 @@ principled_bsdf_emission(KernelGlobals kg,
+       }
+     }
+   }
++#endif
+ 
+   /* Second layer: Coat */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_DIELECTRIC)
+   if (coat_weight > CLOSURE_WEIGHT_CUTOFF) {
+     const float coat_roughness = saturatef(stack_load(stack, data.coat_roughness));
+     const float coat_ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
+@@ -167,33 +170,15 @@ principled_bsdf_emission(KernelGlobals kg,
+ 
+         /* setup bsdf */
+         sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
+-        bsdf_microfacet_setup_fresnel_dielectric(kg, bsdf, sd->wi);
++        const Spectrum albedo = bsdf_microfacet_setup_fresnel_dielectric_albedo(
++            kg, bsdf, sd->wi);
+ 
+         /* Attenuate lower layers */
+-        const Spectrum albedo = bsdf_albedo(
+-            kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
+         weight = closure_layering_weight(albedo, weight);
+       }
+     }
+ 
+     if (!isequal(coat_tint, one_float3())) {
+-      /* Tint is normalized to perpendicular incidence.
+-       * Therefore, if we define the coat thickness as length 1, the length along the ray is
+-       * t = sqrt(1+tan^2(angle(N, I))) = sqrt(1+tan^2(acos(dotNI))) = 1 / dotNI.
+-       * From Beer's law, we have T = exp(-sigma_e * t).
+-       * Therefore, tint = exp(-sigma_e * 1) (per def.), so -sigma_e = log(tint).
+-       * From this, T = exp(log(tint) * t) = exp(log(tint)) ^ t = tint ^ t;
+-       *
+-       * Note that this is only an approximation - it assumes that the outgoing ray follows the
+-       * same angle, and that there aren't multiple internal bounces. In particular, things that
+-       * could be improved:
+-       * - For transmissive materials, there should not be an outgoing path at all if the path is
+-       *   transmitted.
+-       * - For rough materials, we could blend towards a view-independent average path length
+-       *   (e.g. 2 for diffuse reflection) for the outgoing direction.
+-       * However, there's also an argument to be made for keeping parameters independent of each
+-       * other for more intuitive control, in particular main roughness not affecting the coat.
+-       */
+       const float cosNI = dot(sd->wi, valid_coat_normal);
+       /* Refract incoming direction into coat material.
+        * TIR is no concern here since we're always coming from the outside. */
+@@ -202,6 +187,9 @@ principled_bsdf_emission(KernelGlobals kg,
+       weight *= mix(one_spectrum(), power(rgb_to_spectrum(coat_tint), optical_depth), coat_weight);
+     }
+   }
++#else
++  (void)coat_weight;
++#endif
+ 
+   /* Emission (attenuated by sheen and coat) */
+   const Spectrum emission = rgb_to_spectrum(stack_load(stack, data.emission_color)) *
+@@ -307,6 +295,7 @@ ccl_device
+       float alpha_x = sqr(roughness);
+       float alpha_y = sqr(roughness);
+       float3 T = zero_float3();
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_MICROFACET_ANISO)
+       if (anisotropic > 0.0f && stack_valid(data.tangent_offset)) {
+         T = stack_load_float3(stack, data.tangent_offset);
+         const float aspect = sqrtf(1.0f - anisotropic * 0.9f);
+@@ -317,6 +306,9 @@ ccl_device
+           T = rotate_around_axis(T, N, anisotropic_rotation * M_2PI_F);
+         }
+       }
++#else
++      (void)anisotropic;
++#endif
+ 
+       /* Metallic component */
+       const float metallic = saturatef(stack_load(stack, data.metallic));
+@@ -325,6 +317,7 @@ ccl_device
+         prb_material(stack, data, sd->N, N, base_color, roughness, metallic, mix_weight);
+       }
+ #endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_F82)
+       if (metallic > CLOSURE_WEIGHT_CUTOFF) {
+         if (reflective_caustics) {
+           ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+@@ -356,6 +349,9 @@ ccl_device
+         /* Attenuate other components */
+         weight *= (1.0f - metallic);
+       }
++#else
++      (void)metallic;
++#endif
+ 
+ #ifdef __CAUSTICS_TRICKS__
+       const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
+@@ -366,11 +362,13 @@ ccl_device
+       const bool thin_wall = stack_load(stack, data.thin_wall);
+ 
+       /* Transmission component */
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT) || ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+       const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
+       if (transmission_weight > CLOSURE_WEIGHT_CUTOFF) {
+         if (reflective_caustics || refractive_caustics) {
+           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
+ 
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_THIN_GLASS)
+           if (thin_wall) {
+             Spectrum reflectance, transmittance;
+             bsdf_thin_glass_setup(kg,
+@@ -389,7 +387,9 @@ ccl_device
+                                   ray_visibility,
+                                   path_flag);
+           }
+-          else {
++          else
++#  endif
++          {
+             ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
+                 sd, sizeof(MicrofacetBsdf), transmission_weight * weight);
+             ccl_private FresnelGeneralizedSchlick *fresnel =
+@@ -427,6 +427,9 @@ ccl_device
+         /* Attenuate other components */
+         weight *= (1.0f - transmission_weight);
+       }
++#else
++      (void)refractive_caustics;
++#endif
+ 
+       /* Apply IOR adjustment */
+       const float specular_ior_level = max(stack_load(stack, data.specular_ior_level), 0.0f);
+@@ -467,12 +470,10 @@ ccl_device
+           /* setup bsdf */
+           sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
+           const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
+-          bsdf_microfacet_setup_fresnel_generalized_schlick(
++          const Spectrum albedo = bsdf_microfacet_setup_fresnel_generalized_schlick_albedo(
+               kg, bsdf, sd->wi, fresnel, is_multiggx);
+ 
+           /* Attenuate lower layers */
+-          const Spectrum albedo = bsdf_albedo(
+-              kg, sd, (ccl_private ShaderClosure *)bsdf, true, false);
+           weight = closure_layering_weight(albedo, weight);
+         }
+       }
+@@ -483,12 +484,15 @@ ccl_device
+       if (subsurface_weight > CLOSURE_WEIGHT_CUTOFF) {
+         const float anisotropy = stack_load(stack, data.subsurface_anisotropy);
+         const Spectrum closure_weight = clamped_base_color * subsurface_weight * weight;
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT)
+         if (thin_wall) {
+           const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
+           bsdf_thin_subsurface_setup(
+               sd, N, closure_weight, anisotropy, diffuse_roughness, clamped_base_color);
+         }
+-        else {
++        else
++#  endif
++        {
+           const ClosureType subsurface_method = data.subsurface_method;
+           ccl_private Bssrdf *bssrdf = bssrdf_alloc(sd, closure_weight);
+           if (bssrdf) {
+@@ -516,15 +520,20 @@ ccl_device
+ #else
+       const float subsurface_weight = 0.0f;
+ #endif
++      (void)thin_wall;
+ 
+-      const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
+       const Spectrum diffuse_weight = base_color * (1.0f - subsurface_weight) * weight;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
++      const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
+       if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
+         bsdf_diffuse_setup(sd, N, diffuse_weight);
+       }
+       else {
+         bsdf_oren_nayar_setup(sd, N, diffuse_weight, diffuse_roughness, base_color);
+       }
++#else
++      bsdf_diffuse_setup(sd, N, diffuse_weight);
++#endif
+ 
+       break;
+     }
+@@ -535,6 +544,7 @@ ccl_device
+       N = safe_normalize_fallback(N, sd->N);
+ 
+       const Spectrum weight = closure_weight * mix_weight;
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_OREN_NAYAR)
+       const float roughness = stack_load(stack, bsdf_data.roughness);
+       if (diffuse_roughness_is_almost_zero(roughness)) {
+         bsdf_diffuse_setup(sd, N, weight);
+@@ -543,8 +553,12 @@ ccl_device
+         const Spectrum color = saturate(rgb_to_spectrum(stack_load(stack, bsdf_data.color)));
+         bsdf_oren_nayar_setup(sd, N, weight, roughness, color);
+       }
++#else
++      bsdf_diffuse_setup(sd, N, weight);
++#endif
+       break;
+     }
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSLUCENT)
+     case CLOSURE_BSDF_TRANSLUCENT_ID: {
+       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
+           kg, &offset);
+@@ -557,12 +571,16 @@ ccl_device
+       bsdf_translucent_setup(sd, maybe_ensure_valid_specular_reflection(sd, N), weight);
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TRANSPARENT)
+     case CLOSURE_BSDF_TRANSPARENT_ID: {
+       svm_node_get<SVMNodeSimpleBsdfData>(kg, &offset);
+       const Spectrum weight = closure_weight * mix_weight;
+       bsdf_transparent_setup(sd, weight, path_flag);
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_CONDUCTOR) || ALBEDO_HAS_BSDF(ALBEDO_BSDF_FRESNEL_F82)
+     case CLOSURE_BSDF_PHYSICAL_CONDUCTOR:
+     case CLOSURE_BSDF_F82_CONDUCTOR: {
+       const ccl_global SVMNodeMetallicBsdfData &cdata = svm_node_get<SVMNodeMetallicBsdfData>(
+@@ -656,6 +674,8 @@ ccl_device
+       }
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_RAY_PORTAL)
+     case CLOSURE_BSDF_RAY_PORTAL_ID: {
+       const ccl_global SVMNodeRayPortalBsdfData &bsdf_data =
+           svm_node_get<SVMNodeRayPortalBsdfData>(kg, &offset);
+@@ -665,9 +685,16 @@ ccl_device
+       bsdf_ray_portal_setup(sd, weight, position, direction);
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX) || ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN) || \
++    ALBEDO_HAS_BSDF(ALBEDO_BSDF_ASHIKHMIN_SHIRLEY)
+     case CLOSURE_BSDF_MICROFACET_GGX_ID:
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN)
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_ASHIKHMIN_SHIRLEY)
+     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
++#  endif
+     case CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID: {
+       const ccl_global SVMNodeGlossyBsdfData &bsdf_data = svm_node_get<SVMNodeGlossyBsdfData>(
+           kg, &offset);
+@@ -696,6 +723,7 @@ ccl_device
+       bsdf->ior = 1.0f;
+ 
+       /* compute roughness */
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_MICROFACET_ANISO)
+       const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
+       if (!stack_valid(bsdf_data.tangent_offset) || fabsf(anisotropy) <= 1e-4f) {
+         /* Isotropic case. */
+@@ -721,15 +749,27 @@ ccl_device
+           bsdf->alpha_y = roughness / (1.0f - anisotropy);
+         }
+       }
++#  else
++      bsdf->T = zero_float3();
++      bsdf->alpha_x = roughness;
++      bsdf->alpha_y = roughness;
++#  endif
+ 
+       /* setup bsdf */
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN)
+       if (type == CLOSURE_BSDF_MICROFACET_BECKMANN_ID) {
+         sd->flag |= bsdf_microfacet_beckmann_setup(bsdf);
+       }
+-      else if (type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID) {
++      else
++#  endif
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_ASHIKHMIN_SHIRLEY)
++          if (type == CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)
++      {
+         sd->flag |= bsdf_ashikhmin_shirley_setup(bsdf);
+       }
+-      else {
++      else
++#  endif
++      {
+         sd->flag |= bsdf_microfacet_ggx_setup(bsdf);
+         if (type == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
+           const Spectrum color = max(rgb_to_spectrum(stack_load(stack, bsdf_data.color)),
+@@ -740,6 +780,8 @@ ccl_device
+ 
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_GGX_TRANSMIT) || ALBEDO_HAS_BSDF(ALBEDO_BSDF_BECKMANN)
+     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID: {
+       const ccl_global SVMNodeRefractionBsdfData &bsdf_data =
+@@ -843,6 +885,8 @@ ccl_device
+       }
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_VELVET)
+     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID: {
+       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
+           kg, &offset);
+@@ -861,6 +905,8 @@ ccl_device
+       }
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_SHEEN)
+     case CLOSURE_BSDF_SHEEN_ID: {
+       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
+           kg, &offset);
+@@ -879,6 +925,8 @@ ccl_device
+       }
+       break;
+     }
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_TOON)
+     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+     case CLOSURE_BSDF_DIFFUSE_TOON_ID: {
+       const ccl_global SVMNodeToonBsdfData &bsdf_data = svm_node_get<SVMNodeToonBsdfData>(kg,
+@@ -912,6 +960,7 @@ ccl_device
+       }
+       break;
+     }
++#endif
+     case CLOSURE_BSDF_HAIR_CHIANG_ID:
+     case CLOSURE_BSDF_HAIR_HUANG_ID: {
+       const ccl_global SVMNodePrincipledHairBsdfData &hdata =
+@@ -994,6 +1043,7 @@ ccl_device
+         }
+       }
+ 
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
+       if (type == CLOSURE_BSDF_HAIR_CHIANG_ID) {
+         ccl_private ChiangHairBSDF *bsdf = (ccl_private ChiangHairBSDF *)bsdf_alloc(
+             sd, sizeof(ChiangHairBSDF), weight);
+@@ -1012,7 +1062,12 @@ ccl_device
+           sd->flag |= bsdf_hair_chiang_setup(sd, bsdf);
+         }
+       }
+-      else {
++#endif
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_HUANG)
++#  if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_CHIANG)
++      else
++#  endif
++      {
+         kernel_assert(type == CLOSURE_BSDF_HAIR_HUANG_ID);
+         const float R = stack_load(stack, hdata.R);
+         const float TT = stack_load(stack, hdata.TT);
+@@ -1069,11 +1124,13 @@ ccl_device
+           sd->flag |= bsdf_hair_huang_setup(sd, bsdf, path_flag);
+         }
+       }
++#endif
+ #else
+       (void)hdata;
+ #endif
+       break;
+     }
++#if ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_KAJIYA)
+     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
+     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID: {
+       const ccl_global SVMNodeHairBsdfData &bsdf_data = svm_node_get<SVMNodeHairBsdfData>(kg,
+@@ -1115,6 +1172,7 @@ ccl_device
+ 
+       break;
+     }
++#endif /* ALBEDO_HAS_BSDF(ALBEDO_BSDF_HAIR_KAJIYA) */
+ 
+     case CLOSURE_BSSRDF_BURLEY_ID:
+     case CLOSURE_BSSRDF_RANDOM_WALK_ID:
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index 8f6bbd8b..f0ae250b 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <cctype>
+ #include <cstdlib>
++#include <unordered_set>
+ 
+ #include "device/device.h"
+ #if defined(WITH_METAL) && defined(__APPLE__)
+@@ -357,7 +358,48 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+     kintegrator->albedo_nrc_distance_scale = 0.015f;
+     const bool enable_compact = albedo_compact_opaque_enabled_from_env() &&
+                                 dscene->compact_opaque_shaders.size() > 0 && !prb_active;
+-    kintegrator->use_albedo_compact_opaque = enable_compact ? 1 : 0;
++    int compact_mode = enable_compact ? 1 : 0;
++    if (enable_compact && scene->shader_manager && !scene->shader_manager->use_osl() &&
++        dscene->shaders.size() == scene->shaders.size() && !scene->shaders.empty())
++    {
++      const KernelShader *kshaders = dscene->shaders.data();
++      std::unordered_set<const Shader *> compact_shaders;
++      compact_shaders.reserve(scene->shaders.size());
++      for (size_t i = 0; i < scene->shaders.size(); ++i) {
++        if ((kshaders[i].albedo_flags & SHADER_COMPACT_OPAQUE) != 0 &&
++            kshaders[i].compact_opaque_index >= 0)
++        {
++          compact_shaders.insert(scene->shaders[i]);
++        }
++      }
++      auto shader_is_compact_opaque = [&](const Shader *shader) -> bool {
++        return shader != nullptr && compact_shaders.find(shader) != compact_shaders.end();
++      };
++
++      bool all_surface_compact = shader_is_compact_opaque(scene->default_surface);
++      bool has_surface_object = false;
++      for (const Object *ob : scene->objects) {
++        if (!all_surface_compact) {
++          break;
++        }
++        if (!ob || !ob->get_geometry() || ob->get_geometry()->is_light()) {
++          continue;
++        }
++        has_surface_object = true;
++        const array<Node *> &used_shaders = ob->get_geometry()->get_used_shaders();
++        for (const Node *shader_node : used_shaders) {
++          const Shader *shader = static_cast<const Shader *>(shader_node);
++          if (!shader_is_compact_opaque(shader)) {
++            all_surface_compact = false;
++            break;
++          }
++        }
++      }
++      if (all_surface_compact && has_surface_object) {
++        compact_mode = 2;
++      }
++    }
++    kintegrator->use_albedo_compact_opaque = compact_mode;
+   }
+ 
+ #ifdef WITH_CYCLES_DEBUG
+diff --git a/intern/cycles/scene/shader_graph.cpp b/intern/cycles/scene/shader_graph.cpp
+index c8004cdc..b81fd616 100644
+--- a/intern/cycles/scene/shader_graph.cpp
++++ b/intern/cycles/scene/shader_graph.cpp
+@@ -1203,7 +1203,47 @@ int ShaderGraph::get_num_closures()
+       num_closures += 2;
+     }
+     else if (CLOSURE_IS_PRINCIPLED(closure_type)) {
+-      num_closures += 12;
++      if (node->type == PrincipledBsdfNode::get_node_type()) {
++        auto input_may_be_nonzero = [](ShaderNode *n, const char *socket_name) {
++          const ShaderInput *in = n->input(socket_name);
++          if (!in || in->link != nullptr || in->constant_folded_in) {
++            return true;
++          }
++          return n->get_float(in->socket_type) > CLOSURE_WEIGHT_CUTOFF;
++        };
++        auto alpha_may_be_transparent = [](ShaderNode *n) {
++          const ShaderInput *in = n->input("Alpha");
++          if (!in || in->link != nullptr || in->constant_folded_in) {
++            return true;
++          }
++          return n->get_float(in->socket_type) < 1.0f;
++        };
++
++        /* Base slots: Specular GGX + FresnelGeneralizedSchlick (2) + Diffuse/Oren-Nayar (1). */
++        int principled_closures = 3;
++        if (alpha_may_be_transparent(node)) {
++          principled_closures += 1;
++        }
++        if (input_may_be_nonzero(node, "Sheen Weight")) {
++          principled_closures += 1;
++        }
++        if (input_may_be_nonzero(node, "Coat Weight")) {
++          principled_closures += 1;
++        }
++        if (input_may_be_nonzero(node, "Metallic")) {
++          principled_closures += 2;
++        }
++        if (input_may_be_nonzero(node, "Transmission Weight")) {
++          principled_closures += 2;
++        }
++        if (input_may_be_nonzero(node, "Subsurface Weight")) {
++          principled_closures += 3;
++        }
++        num_closures += principled_closures;
++      }
++      else {
++        num_closures += 12;
++      }
+     }
+     else if (CLOSURE_IS_VOLUME(closure_type)) {
+       /* TODO(sergey): Verify this is still needed, since we have special minimized volume

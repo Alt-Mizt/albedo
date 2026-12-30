@@ -2,7 +2,22 @@
 
 ## Current status
 
-Wave 9 builds on `19079da`, the Wave 8 comparison point for Blender 5.2.6 at `7ff2de0bb2c1`. That baseline has 38 patches and 29 MCP tools. The recorded Wave 8 Rust suite had 92 tests. Wave 9 adds `0039`–`0043` for 43 patches in all. Run the current checks with an explicit upstream source and read their actual totals. Earlier milestone counts and timing tables below describe their own revisions, hardware state and quality settings.
+Wave 10 builds on Wave 9 (`b6fcc90`, 43 patches) and Wave 8 (`19079da`, 38 patches) for Blender 5.2.6 at `7ff2de0bb2c1`, extending the native patch queue to **47 patches (`0001`–`0047`)** with 29 MCP tools and 109 Rust tests. Wave 10 targets default-on strict `E0` M3 speed (`0044`), thin-edge demodulated reconstruction & reactive dynamic motion (`0045` + `albedo-metalfx`), true GPU-side correlated residual edits (`0046`), and opt-in unbiased spatiotemporal ReSTIR GI (`0047`). Earlier milestone counts and timing tables below describe their own revisions, hardware state and quality settings.
+
+### Wave 10 Live Measured Results (Apple M3, 8 GB RAM, Blender 5.2.6 LTS @ `7ff2de0bb2c1` + `0001`–`0047`)
+- **Static & Patch Gates (`scripts/check.sh`):** 6/6 green — `109/109` Rust tests, `0` Clippy warnings, `47/47` sequential patches on clean `7ff2de0bb2c1`, `albedo-metalfx` clean (`MTL_DEBUG_LAYER=1` 0 errors), Python GPU residual (`6/6`) and Wave 7 incremental tests passing.
+- **Patch `0044` — Default-ON Strict `E0` (ZERO opt-in env flags):**
+  - City skyline (`1280×640`, `64 spp` raw Cycles MetalRT, zero flags): **`6.80 s`** vs Stock `6.97–7.52 s` and Wave 8 `6.92–6.94 s`, **`123.48 dB`** linear PSNR, **`1.0000`** SSIM, signed bias `-0.0`; GPU kernel total dropped `11.56 s → 7.45 s` (`shade_surface` `5.43 → 3.68 s`, `intersect_closest` `3.49 → 2.25 s`, `intersect_shadow` `1.72 → 0.995 s`).
+  - Botanical honeybee (`1920×1440`, `96 spp` Adaptive + OIDN, zero flags): **`44.99 s`** vs Stock `66.39 s` (**`1.48×` faster**) and Wave 8 `98.78 s` (**`2.20×` faster**), **`44.29 dB`** display PSNR (`SSIM 0.9994`).
+- **Patch `0045` — Albedo-Demodulated `4× RGSS` Thin Edges & Reactive Dynamic Motion:**
+  - Skyline tower (`1280×640`, `4-sf` MetalFX vs `8.07 s` Stock `64 spp` OIDN): **`1.12 s`** (**`7.19×` faster** than Stock; `30%` faster than Wave 8 `1.60 s`), **`26.81 dB`** full frame (`+1.03 dB` over Wave 8 `25.78 dB`, `SSIM 0.9182`, bias `-0.00294`) / **`25.67 dB`** tower crop (`+0.59 dB`, sharpness `1.066×`).
+  - Animated street-to-skyline sequence (`640×360`, moving car reveal Frame 7 + hard camera cut Frame 97): after guarding unconditional `scene.render.engine` writes that tore down Cycles persistent data between frames, `sequence_render.py` (`inprocess_metalfx`, `4× RGSS` + reactive mask) hit **`278.5 ms` steady (`3.59 FPS`, `cache_hit=1, hist_len=2, disocc=0.427`)**, reveal RMSE **`0.04395`** (`9.3×` lower than external MetalFX `0.4106`), full-frame vs Stock 128 GT `+0.04 dB` over fresh (`16 spp`: `18.83 dB`, `+0.52 dB` full / `+0.72 dB` storefront glass after deterministic transparent pass-through), and Frame 97 cut `1.49e-8` max abs (`0/255` PNG diff).
+- **Patch `0046` — True GPU-Side Correlated Residual (Real `1280×720` Denoised OIDN GPU Street Scene):**
+  - `64 spp`: `move_car +1.5 m` (`11.0%` ROI) **`3.18 s`** vs `9.85 s` fresh (**`3.09×`**, `41.66 dB`, `delta_min = -104.58`, `3.23 ms` GPU); `repaint_car` (`gpu_cache_hit = true`) **`2.57 s`** vs `10.49 s` fresh (**`4.09×`**, `41.66 dB`).
+  - `128 spp`: capture **`18.98 s`** vs `18.81–23.14 s` fresh (**`1.00×` — zero capture tax**, vs Wave 9 `2.07×` / `25.48 s`, `2.69 ms` GPU); `move_car +1.5 m` **`3.96 s`** vs `23.14 s` fresh (**`5.85×`** / `4.75×` vs `18.81 s` min fresh, immediate Edit #1 break-even, **`44.52 dB`**, `bias = +0.000467`, `3.03 ms` GPU); `repaint_car` (`gpu_cache_hit = true`) **`4.69 s`** vs `18.81 s` fresh (**`4.01×`**, **`44.55 dB`**); hard camera cut cleanly invalidated.
+- **Patch `0047` — Opt-In Unbiased Spatiotemporal ReSTIR GI (`CYCLES_ALBEDO_RESTIR_GI=1`, `16 spp` × 4 seeds vs `256 spp` Stock GT):**
+  - Indirect alcove (`512×320` diffuse bounce-1 GI): **`4.92×`** raw variance reduction, **`2.97×`** equal-time (`MSE × s`) gain vs Stock (`2.81×` vs Wave 10 default), **`+6.92 dB`** linear / **`+5.53 dB`** display, `bias = -0.000276` (cleaner than Stock `-0.000356`).
+  - Direct-neon/wet-specular dusk street (`640×360`, lightgroups cleared): `1.00×` raw / `0.54×` equal-time (noise dominated by specular puddles, glass, and direct emission rather than diffuse bounce-1 GI — confirms keeping `0047` opt-in for diffuse/interior indirect lighting).
 
 [Current operating guide](README.md) · [RPC and MCP reference](PROTOCOL.md) · [Wave 9 experiments](docs/wave9.md)
 

@@ -1,0 +1,2749 @@
+diff --git a/intern/cycles/device/kernel.cpp b/intern/cycles/device/kernel.cpp
+index 13d3cc43..744f4c44 100644
+--- a/intern/cycles/device/kernel.cpp
++++ b/intern/cycles/device/kernel.cpp
+@@ -35,13 +35,18 @@ bool device_kernel_has_intersection(DeviceKernel kernel)
+           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE ||
+-          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
++          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE ||
++          kernel == DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE);
+ }
+ 
+ bool device_kernel_has_gpu_function(DeviceKernel kernel)
+ {
+   return !(kernel == DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL ||
+-           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING);
++           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING
++#ifndef WITH_METAL
++           || kernel == DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE
++#endif
++  );
+ }
+ 
+ const char *device_kernel_as_string(DeviceKernel kernel)
+@@ -185,6 +190,9 @@ const char *device_kernel_as_string(DeviceKernel kernel)
+     case DEVICE_KERNEL_PREFIX_SUM:
+       return "prefix_sum";
+ 
++    case DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE:
++      return "albedo_restir_gi_resample";
++
+     case DEVICE_KERNEL_NUM:
+       break;
+   };
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 4b07bdc7..1ab9742b 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -553,6 +553,31 @@ static int bucket_svm_stack_size(const int required)
+   return DebugFlags().metal.use_local_atomic_sort;
+ }
+ 
++bool metal_albedo_prb_env_active()
++{
++#  ifdef WITH_ALBEDO_PRB
++  const char *target = getenv("CYCLES_ALBEDO_PRB_TARGET");
++  const char *output = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++  return (target != nullptr && target[0] != '\0' && output != nullptr && output[0] != '\0');
++#  else
++  return false;
++#  endif
++}
++
++bool metal_restir_gi_compiled(const bool prb_active)
++{
++  if (prb_active) {
++    return false;
++  }
++  const char *restir_gi_env = getenv("CYCLES_ALBEDO_RESTIR_GI");
++  return (restir_gi_env != nullptr && restir_gi_env[0] == '1' && restir_gi_env[1] == '\0');
++}
++
++bool metal_restir_gi_compiled()
++{
++  return metal_restir_gi_compiled(metal_albedo_prb_env_active());
++}
++
+ static bool albedo_env_restir_di_enabled()
+ {
+   const char *env = getenv("CYCLES_ALBEDO_RESTIR_DI");
+@@ -828,16 +853,13 @@ static bool albedo_scene_has_curve_transparent_shadows(Scene *scene)
+   global_defines += "#define WITH_CYCLES_DEBUG\n";
+ #  endif
+ 
+-  bool prb_env_active = false;
++  const bool prb_env_active = metal_albedo_prb_env_active();
+ #  ifdef WITH_ALBEDO_PRB
+   /* Leave all adjoint instructions out of ordinary render pipelines. Keep
+    * the launch parameter layout identical to the host in both variants. */
+   global_defines += "#define __ALBEDO_PRB_LAYOUT__\n";
+-  const char *target = getenv("CYCLES_ALBEDO_PRB_TARGET");
+-  const char *output = getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
+-  if (target && *target && output && *output) {
++  if (prb_env_active) {
+     global_defines += "#define WITH_ALBEDO_PRB\n";
+-    prb_env_active = true;
+   }
+ #  endif
+   /* Strip opt-in Albedo subsystems out of default E0 Metal PSOs so register pressure
+@@ -868,6 +890,11 @@ static bool albedo_scene_has_curve_transparent_shadows(Scene *scene)
+   {
+     global_defines += "#define WITH_ALBEDO_NATIVE_EDGE\n";
+   }
++  /* Compile-guard spatiotemporal ReSTIR GI completely out of default E0 pipelines
++   * (zero instructions, zero registers, zero PSOs) unless explicitly requested at launch. */
++  if (metal_restir_gi_compiled(prb_env_active)) {
++    global_defines += "#define WITH_ALBEDO_RESTIR_GI\n";
++  }
+   global_defines += "#define __KERNEL_METAL_APPLE__\n";
+   if (@available(macos 14.0, *)) {
+     /* Use Program Scope Global Built-ins, when available. */
+diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
+index 33032bb2..3ed0734b 100644
+--- a/intern/cycles/device/metal/kernel.mm
++++ b/intern/cycles/device/metal/kernel.mm
+@@ -25,6 +25,9 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++/* Shared compile/load/dispatch predicate defined in device/metal/device_impl.mm. */
++bool metal_restir_gi_compiled();
++
+ const char *kernel_type_as_string(MetalPipelineType pso_type)
+ {
+   switch (pso_type) {
+@@ -280,6 +283,12 @@ bool should_load_kernel(DeviceKernel device_kernel,
+     }
+   }
+ 
++  if (device_kernel == DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE) {
++    if (!metal_restir_gi_compiled()) {
++      return false;
++    }
++  }
++
+   if (pso_type != PSO_GENERIC) {
+     /* Only specialize kernels where it can make an impact. */
+     if (device_kernel < DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST ||
+@@ -699,6 +708,7 @@ bool should_load_kernel(DeviceKernel device_kernel,
+                                    "__intersection__point");
+         break;
+       case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW:
++      case DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE:
+         if (pso_type == PSO_GENERIC || !kernel_data_.integrator.transparent_shadows) {
+           add_intersection_functions(METALRT_TABLE_SHADOW,
+                                      "__intersection__tri_shadow",
+diff --git a/intern/cycles/integrator/CMakeLists.txt b/intern/cycles/integrator/CMakeLists.txt
+index 6388924c..d219f3e5 100644
+--- a/intern/cycles/integrator/CMakeLists.txt
++++ b/intern/cycles/integrator/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(INC_SYS
+ 
+ set(SRC
+   adaptive_sampling.cpp
++  albedo_restir_gi_host.cpp
+   denoiser.cpp
+   denoiser_gpu.cpp
+   denoiser_oidn.cpp
+diff --git a/intern/cycles/integrator/albedo_restir_gi_host.cpp b/intern/cycles/integrator/albedo_restir_gi_host.cpp
+new file mode 100644
+index 00000000..8d1103d8
+--- /dev/null
++++ b/intern/cycles/integrator/albedo_restir_gi_host.cpp
+@@ -0,0 +1,409 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/* Host orchestration for Apple Metal Unbiased Spatiotemporal ReSTIR GI
++ * (CYCLES_ALBEDO_RESTIR_GI=1).
++ *
++ * Keeps PathTraceWorkGPU free of bloat: handles zero-cost conditional allocation, hard camera-cut
++ * & scene-hash invalidation, monotonic generation stamping, and multi-pass Metal compute dispatch
++ * (Temporal -> Coarse Spatial -> Fine Spatial + Visibility BSDF Resolve). */
++
++#include "integrator/path_trace_work_gpu.h"
++
++#include "scene/scene.h"
++
++#include <cmath>
++#include <cstdlib>
++
++CCL_NAMESPACE_BEGIN
++
++#ifdef WITH_METAL
++/* Shared compile/load/dispatch predicate defined in device/metal/device_impl.mm. */
++bool metal_restir_gi_compiled();
++#endif
++
++static bool albedo_restir_gi_runtime_compiled()
++{
++#ifdef WITH_METAL
++  return metal_restir_gi_compiled();
++#else
++  return false;
++#endif
++}
++
++static bool albedo_restir_gi_camera_cut(const Transform &curr_c2w, const Transform &prev_c2w)
++{
++  auto norm_col = [](const float3 v) -> float3 {
++    const float l = len(v);
++    return (l > 1e-6f) ? (v / l) : make_float3(0.0f, 0.0f, 1.0f);
++  };
++  const float3 cx = norm_col(make_float3(curr_c2w.x.x, curr_c2w.y.x, curr_c2w.z.x));
++  const float3 cy = norm_col(make_float3(curr_c2w.x.y, curr_c2w.y.y, curr_c2w.z.y));
++  const float3 cz = norm_col(make_float3(curr_c2w.x.z, curr_c2w.y.z, curr_c2w.z.z));
++  const float3 px = norm_col(make_float3(prev_c2w.x.x, prev_c2w.y.x, prev_c2w.z.x));
++  const float3 py = norm_col(make_float3(prev_c2w.x.y, prev_c2w.y.y, prev_c2w.z.y));
++  const float3 pz = norm_col(make_float3(prev_c2w.x.z, prev_c2w.y.z, prev_c2w.z.z));
++  if (dot(cx, px) < 0.5f || dot(cy, py) < 0.5f || dot(cz, pz) < 0.5f) {
++    return true;
++  }
++  const float3 curr_pos = make_float3(curr_c2w.x.w, curr_c2w.y.w, curr_c2w.z.w);
++  const float3 prev_pos = make_float3(prev_c2w.x.w, prev_c2w.y.w, prev_c2w.z.w);
++  const float delta = len(curr_pos - prev_pos);
++  const float ref_scale = max(1.0f, min(len(curr_pos), len(prev_pos)));
++  return (!isfinite(delta) || delta > 5.0f * ref_scale);
++}
++
++static int albedo_restir_gi_env_int(const char *name,
++                                    const int default_val,
++                                    const int min_val,
++                                    const int max_val)
++{
++  const char *env = std::getenv(name);
++  if (env == nullptr || env[0] == '\0') {
++    return default_val;
++  }
++  char *end = nullptr;
++  const long v = std::strtol(env, &end, 10);
++  if (end == env || *end != '\0') {
++    return default_val;
++  }
++  return clamp(int(v), min_val, max_val);
++}
++
++static float albedo_restir_gi_env_float(const char *name,
++                                        const float default_val,
++                                        const float min_val,
++                                        const float max_val)
++{
++  const char *env = std::getenv(name);
++  if (env == nullptr || env[0] == '\0') {
++    return default_val;
++  }
++  char *end = nullptr;
++  const float v = std::strtof(env, &end);
++  if (end == env || *end != '\0' || !isfinite(v)) {
++    return default_val;
++  }
++  return clamp(v, min_val, max_val);
++}
++
++void PathTraceWorkGPU::alloc_albedo_restir_gi()
++{
++  const bool enabled = (device_->info.type == DEVICE_METAL) &&
++                       albedo_restir_gi_runtime_compiled() &&
++                       (device_scene_->data.integrator.use_albedo_restir_gi != 0) &&
++                       !device_scene_->data.integrator.has_shadow_catcher &&
++                       (device_scene_->data.integrator.sample_clamp_indirect == FLT_MAX);
++  if (!enabled) {
++    if (albedo_restir_gi_samples_.data_size != 0) {
++      albedo_restir_gi_samples_.free();
++      albedo_restir_gi_receivers_.free();
++      albedo_restir_gi_reservoirs_a_.free();
++      albedo_restir_gi_reservoirs_b_.free();
++    }
++    restir_gi_flip_ = false;
++    restir_gi_has_prev_ = false;
++    restir_gi_has_curr_ = false;
++    restir_gi_width_ = 0;
++    restir_gi_height_ = 0;
++    restir_gi_last_sample_offset_ = -1;
++    restir_gi_pass_gen_ = 0u;
++    restir_gi_prev_frame_gen_ = 0u;
++    restir_gi_scene_hash_ = 0;
++    integrator_state_gpu_.albedo_restir_gi_samples = nullptr;
++    integrator_state_gpu_.albedo_restir_gi_receivers = nullptr;
++    integrator_state_gpu_.albedo_restir_gi_prev_reservoirs = nullptr;
++    integrator_state_gpu_.albedo_restir_gi_curr_reservoirs = nullptr;
++    return;
++  }
++
++  const int w = effective_buffer_params_.width;
++  const int h = effective_buffer_params_.height;
++  if (w <= 0 || h <= 0) {
++    return;
++  }
++  const size_t num_pixels = size_t(w) * size_t(h);
++  if (albedo_restir_gi_samples_.data_size != num_pixels) {
++    albedo_restir_gi_samples_.alloc_to_device(num_pixels);
++    albedo_restir_gi_receivers_.alloc_to_device(num_pixels);
++    albedo_restir_gi_reservoirs_a_.alloc_to_device(num_pixels);
++    albedo_restir_gi_reservoirs_b_.alloc_to_device(num_pixels);
++    queue_->zero_to_device(albedo_restir_gi_receivers_);
++    queue_->zero_to_device(albedo_restir_gi_reservoirs_a_);
++    queue_->zero_to_device(albedo_restir_gi_reservoirs_b_);
++    restir_gi_flip_ = false;
++    restir_gi_has_prev_ = false;
++    restir_gi_has_curr_ = false;
++    restir_gi_width_ = w;
++    restir_gi_height_ = h;
++    restir_gi_last_sample_offset_ = -1;
++    restir_gi_pass_gen_ = 0u;
++    restir_gi_prev_frame_gen_ = 0u;
++    restir_gi_scene_hash_ = 0;
++  }
++}
++
++bool PathTraceWorkGPU::can_run_albedo_restir_gi(const BufferParams &region) const
++{
++  if (device_->info.type != DEVICE_METAL || !albedo_restir_gi_runtime_compiled() ||
++      device_scene_->data.integrator.use_albedo_restir_gi == 0 ||
++      device_scene_->data.integrator.albedo_native_primary_only != 0 ||
++      device_scene_->data.integrator.has_shadow_catcher != 0 ||
++      device_scene_->data.integrator.sample_clamp_indirect != FLT_MAX)
++  {
++    return false;
++  }
++  /* Require contiguous full-buffer pixel indexing (supports both native and MetalFX half-res). */
++  if (region.width <= 0 || region.height <= 0 || region.offset != 0 || region.full_x != 0 ||
++      region.full_y != 0 || region.stride != region.width ||
++      region.width != effective_buffer_params_.width ||
++      region.height != effective_buffer_params_.height)
++  {
++    return false;
++  }
++  return true;
++}
++
++bool PathTraceWorkGPU::prepare_albedo_restir_gi_pass(const int sample_index,
++                                                     const int sample_offset,
++                                                     const bool is_first_batch_sample)
++{
++  alloc_albedo_restir_gi();
++  if (albedo_restir_gi_samples_.data_size == 0 || albedo_restir_gi_receivers_.data_size == 0 ||
++      albedo_restir_gi_reservoirs_a_.data_size == 0 ||
++      albedo_restir_gi_reservoirs_b_.data_size == 0)
++  {
++    return false;
++  }
++
++  const int w = effective_buffer_params_.width;
++  const int h = effective_buffer_params_.height;
++  const bool temporal_enabled =
++      (albedo_restir_gi_env_int("CYCLES_ALBEDO_RESTIR_GI_TEMPORAL", 1, 0, 1) != 0);
++  const bool intra_temporal =
++      (albedo_restir_gi_env_int("CYCLES_ALBEDO_RESTIR_GI_INTRA_TEMPORAL", 0, 0, 1) != 0);
++  const char *reset_env = std::getenv("CYCLES_ALBEDO_RESTIR_GI_RESET");
++  const bool explicit_reset = (reset_env != nullptr && reset_env[0] != '\0' && reset_env[0] != '0');
++  const uint64_t scene_hash = compute_albedo_nrc_scene_hash();
++  const Transform &curr_c2w = device_scene_->data.cam.cameratoworld;
++  const ProjectionTransform &curr_w2ndc = device_scene_->data.cam.worldtondc;
++
++  const bool is_new_frame = is_first_batch_sample &&
++                            (sample_index == 0 || sample_index == sample_offset ||
++                             sample_offset != restir_gi_last_sample_offset_ ||
++                             !restir_gi_has_curr_);
++  bool use_prev_this_pass = false;
++
++  /* Reservoir frame_gen packs generation into the low 16 bits (0 = invalid, 1..0xFFF0 valid),
++   * wrapping cleanly with a full buffer zero before reaching 0xFFFF. */
++  constexpr uint32_t kRestirGiGenWrapThreshold = 0xFFF0u;
++
++  if (is_new_frame) {
++    const bool gen_wrap = (restir_gi_pass_gen_ >= kRestirGiGenWrapThreshold);
++    const bool invalidate = explicit_reset || !restir_gi_has_curr_ || gen_wrap ||
++                            (w != restir_gi_width_) || (h != restir_gi_height_) ||
++                            (scene_hash != restir_gi_scene_hash_) ||
++                            albedo_restir_gi_camera_cut(curr_c2w, restir_gi_curr_cameratoworld_);
++    if (invalidate) {
++      queue_->zero_to_device(albedo_restir_gi_receivers_);
++      queue_->zero_to_device(albedo_restir_gi_reservoirs_a_);
++      queue_->zero_to_device(albedo_restir_gi_reservoirs_b_);
++      restir_gi_flip_ = false;
++      restir_gi_has_prev_ = false;
++      restir_gi_prev_frame_gen_ = 0u;
++      restir_gi_prev_world_to_ndc_ = curr_w2ndc;
++      restir_gi_pass_gen_ = (restir_gi_pass_gen_ == 0u || gen_wrap) ? 1u :
++                                                                      (restir_gi_pass_gen_ + 2u);
++    }
++    else {
++      /* Swap ping-pong buffers so the previous frame's clean temporal reservoir becomes prev. */
++      restir_gi_flip_ = !restir_gi_flip_;
++      restir_gi_has_prev_ = temporal_enabled && (restir_gi_prev_frame_gen_ != 0u);
++      restir_gi_prev_world_to_ndc_ = restir_gi_curr_world_to_ndc_;
++      restir_gi_pass_gen_ += 1u;
++    }
++
++    restir_gi_has_curr_ = true;
++    restir_gi_width_ = w;
++    restir_gi_height_ = h;
++    restir_gi_scene_hash_ = scene_hash;
++    restir_gi_last_sample_offset_ = sample_offset;
++    restir_gi_curr_world_to_ndc_ = curr_w2ndc;
++    restir_gi_curr_cameratoworld_ = curr_c2w;
++    use_prev_this_pass = restir_gi_has_prev_;
++  }
++  else {
++    /* Subsequent sample within the SAME frame: advance monotonic pass_gen so sky/miss pixels
++     * never alias previous samples; keep independent samples by default (intra_temporal == false)
++     * to prevent multi-spp correlation plateau while preserving cross-frame temporal reuse. */
++    if (restir_gi_pass_gen_ >= kRestirGiGenWrapThreshold) {
++      queue_->zero_to_device(albedo_restir_gi_receivers_);
++      queue_->zero_to_device(albedo_restir_gi_reservoirs_a_);
++      queue_->zero_to_device(albedo_restir_gi_reservoirs_b_);
++      restir_gi_has_prev_ = false;
++      restir_gi_pass_gen_ = 1u;
++      restir_gi_prev_frame_gen_ = 0u;
++    }
++    else {
++      restir_gi_pass_gen_ += 1u;
++    }
++    if (intra_temporal && temporal_enabled && restir_gi_prev_frame_gen_ != 0u) {
++      restir_gi_flip_ = !restir_gi_flip_;
++      restir_gi_prev_world_to_ndc_ = curr_w2ndc;
++      use_prev_this_pass = true;
++    }
++    else {
++      use_prev_this_pass = false;
++    }
++  }
++
++  AlbedoRestirGiSample *want_samples = (AlbedoRestirGiSample *)
++                                           albedo_restir_gi_samples_.device_pointer;
++  AlbedoRestirGiReceiver *want_receivers = (AlbedoRestirGiReceiver *)
++                                               albedo_restir_gi_receivers_.device_pointer;
++  AlbedoRestirGiReservoir *want_prev =
++      (AlbedoRestirGiReservoir *)(restir_gi_flip_ ? albedo_restir_gi_reservoirs_b_.device_pointer :
++                                                    albedo_restir_gi_reservoirs_a_.device_pointer);
++  AlbedoRestirGiReservoir *want_curr =
++      (AlbedoRestirGiReservoir *)(restir_gi_flip_ ? albedo_restir_gi_reservoirs_a_.device_pointer :
++                                                    albedo_restir_gi_reservoirs_b_.device_pointer);
++
++  /* Drain any prior sample's in-flight ReSTIR GI kernels before mutating shared launch_params
++   * (MTLResourceStorageModeShared) or swapping ping-pong reservoir bindings. */
++  queue_->synchronize();
++
++  if (integrator_state_gpu_.albedo_restir_gi_samples != want_samples ||
++      integrator_state_gpu_.albedo_restir_gi_receivers != want_receivers ||
++      integrator_state_gpu_.albedo_restir_gi_prev_reservoirs != want_prev ||
++      integrator_state_gpu_.albedo_restir_gi_curr_reservoirs != want_curr)
++  {
++    integrator_state_gpu_.albedo_restir_gi_samples = want_samples;
++    integrator_state_gpu_.albedo_restir_gi_receivers = want_receivers;
++    integrator_state_gpu_.albedo_restir_gi_prev_reservoirs = want_prev;
++    integrator_state_gpu_.albedo_restir_gi_curr_reservoirs = want_curr;
++    device_->const_copy_to(
++        "integrator_state", &integrator_state_gpu_, sizeof(integrator_state_gpu_));
++  }
++
++  KernelIntegrator &kint = device_scene_->data.integrator;
++  kint.albedo_restir_gi_width = w;
++  kint.albedo_restir_gi_height = h;
++  kint.albedo_restir_gi_has_prev = use_prev_this_pass ? 1 : 0;
++  kint.albedo_restir_gi_max_m = albedo_restir_gi_env_int("CYCLES_ALBEDO_RESTIR_GI_MAX_M", 20, 1, 32);
++  kint.albedo_restir_gi_spatial_k = albedo_restir_gi_env_int(
++      "CYCLES_ALBEDO_RESTIR_GI_SPATIAL_NEIGHBORS", 4, 0, 8);
++  kint.albedo_restir_gi_spatial_r = albedo_restir_gi_env_float(
++      "CYCLES_ALBEDO_RESTIR_GI_SPATIAL_RADIUS", 28.0f, 4.0f, 64.0f);
++  kint.albedo_restir_gi_pad0 = 0;
++  device_scene_->data.albedo_restir_gi_frame_gen = restir_gi_pass_gen_;
++  device_scene_->data.albedo_restir_gi_prev_world_to_ndc = restir_gi_prev_world_to_ndc_;
++  device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++  return true;
++}
++
++void PathTraceWorkGPU::enqueue_albedo_restir_gi_resample(const int sample_index)
++{
++  const int w = effective_buffer_params_.width;
++  const int h = effective_buffer_params_.height;
++  const int num_pixels = w * h;
++  if (num_pixels <= 0) {
++    return;
++  }
++
++  device_ptr d_render_buffer = buffers_->buffer.device_pointer;
++  const int32_t pass_gen = int32_t(restir_gi_pass_gen_);
++  const int32_t prev_expected_gen = device_scene_->data.integrator.albedo_restir_gi_has_prev ?
++                                        int32_t(restir_gi_prev_frame_gen_) :
++                                        0;
++  const int32_t max_m = device_scene_->data.integrator.albedo_restir_gi_max_m;
++  const int spatial_iters = albedo_restir_gi_env_int(
++      "CYCLES_ALBEDO_RESTIR_GI_SPATIAL_ITERS", 2, 0, 2);
++  const int32_t spatial_k = device_scene_->data.integrator.albedo_restir_gi_spatial_k;
++  const float spatial_r = device_scene_->data.integrator.albedo_restir_gi_spatial_r;
++  const uint32_t seed_base = uint32_t(device_scene_->data.integrator.seed) ^
++                             (uint32_t(sample_index + 1) * 0x9e3779b9u) ^
++                             (restir_gi_pass_gen_ * 0x27d4eb2du);
++
++  /* Pass 0: Temporal reuse (gi_samples + prev -> curr). */
++  {
++    const int32_t pass_mode = 0;
++    const int32_t k0 = 0;
++    const float r0 = 0.0f;
++    const int32_t seed0 = int32_t(seed_base);
++    const DeviceKernelArguments args(&d_render_buffer,
++                                     &w,
++                                     &h,
++                                     &pass_mode,
++                                     &pass_gen,
++                                     &prev_expected_gen,
++                                     &k0,
++                                     &r0,
++                                     &max_m,
++                                     &seed0);
++    queue_->enqueue(DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE, num_pixels, args);
++  }
++
++  if (spatial_iters >= 2 && spatial_k > 0) {
++    /* Pass 1: Coarse spatial Pairwise MIS gather (curr -> prev scratch; curr stays untouched!). */
++    {
++      const int32_t pass_mode = 1;
++      const int32_t zero_gen = 0;
++      const int32_t seed1 = int32_t(seed_base ^ 0x517cc1b7u);
++      const DeviceKernelArguments args(&d_render_buffer,
++                                       &w,
++                                       &h,
++                                       &pass_mode,
++                                       &pass_gen,
++                                       &zero_gen,
++                                       &spatial_k,
++                                       &spatial_r,
++                                       &max_m,
++                                       &seed1);
++      queue_->enqueue(DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE, num_pixels, args);
++    }
++    /* Pass 2: Fine spatial Pairwise MIS + MetalRT visibility + exact BSDF resolve
++     * (prev scratch -> render_buffer). */
++    {
++      const int32_t pass_mode = 3;
++      const int32_t zero_gen = 0;
++      const float r_fine = max(6.0f, spatial_r * 0.5f);
++      const int32_t seed2 = int32_t(seed_base ^ 0xa5a55a5au);
++      const DeviceKernelArguments args(&d_render_buffer,
++                                       &w,
++                                       &h,
++                                       &pass_mode,
++                                       &pass_gen,
++                                       &zero_gen,
++                                       &spatial_k,
++                                       &r_fine,
++                                       &max_m,
++                                       &seed2);
++      queue_->enqueue(DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE, num_pixels, args);
++    }
++  }
++  else {
++    /* Single spatial pass (or K=0 temporal-only resolve): curr -> render_buffer. */
++    const int32_t pass_mode = 2;
++    const int32_t zero_gen = 0;
++    const int32_t k_use = (spatial_iters == 1) ? max(spatial_k, 1) : 0;
++    const float r_use = (spatial_iters == 1) ? spatial_r : 0.0f;
++    const int32_t seed1 = int32_t(seed_base ^ 0x517cc1b7u);
++    const DeviceKernelArguments args(&d_render_buffer,
++                                     &w,
++                                     &h,
++                                     &pass_mode,
++                                     &pass_gen,
++                                     &zero_gen,
++                                     &k_use,
++                                     &r_use,
++                                     &max_m,
++                                     &seed1);
++    queue_->enqueue(DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE, num_pixels, args);
++  }
++
++  /* Record generation of the clean non-feedback temporal reservoir preserved in curr. */
++  restir_gi_prev_frame_gen_ = restir_gi_pass_gen_;
++}
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 7ae188b5..99a8077e 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -108,6 +108,10 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
+       albedo_nrc_shadow_state_(device, "albedo_nrc_shadow_state"),
+       albedo_restir_reservoirs_a_(device, "albedo_restir_reservoirs_a"),
+       albedo_restir_reservoirs_b_(device, "albedo_restir_reservoirs_b"),
++      albedo_restir_gi_samples_(device, "albedo_restir_gi_samples"),
++      albedo_restir_gi_receivers_(device, "albedo_restir_gi_receivers"),
++      albedo_restir_gi_reservoirs_a_(device, "albedo_restir_gi_reservoirs_a"),
++      albedo_restir_gi_reservoirs_b_(device, "albedo_restir_gi_reservoirs_b"),
+       queued_paths_(device, "queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
+@@ -717,6 +721,7 @@ void PathTraceWorkGPU::alloc_work_memory()
+   alloc_integrator_path_split();
+   alloc_albedo_nrc();
+   alloc_albedo_restir();
++  alloc_albedo_restir_gi();
+ }
+ 
+ void PathTraceWorkGPU::init_execution()
+@@ -1185,6 +1190,7 @@ bool PathTraceWorkGPU::render_albedo_residual_v2(RenderStatistics &statistics,
+       device_->info.type != DEVICE_METAL || data.bake.use || has_shadow_catcher() ||
+       data.background.transparent || p.use_transparent_background ||
+       data.integrator.use_albedo_nrc || data.integrator.use_albedo_restir_temporal ||
++      data.integrator.use_albedo_restir_gi ||
+       (r.mode == 2 && r.seed != data.integrator.seed) ||
+       (r.mode == 1 && start_sample != 0 && r.seed != data.integrator.seed) ||
+       getenv("CYCLES_ALBEDO_PRB_TARGET"))
+@@ -1434,6 +1440,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+         device_->info.type != DEVICE_METAL || data.film.pass_sample_count != PASS_UNUSED ||
+         data.film.pass_lightgroup != PASS_UNUSED || data.bake.use || has_shadow_catcher() ||
+         data.integrator.use_albedo_nrc || data.integrator.use_albedo_restir_temporal ||
++        data.integrator.use_albedo_restir_gi ||
+         (r.mode == 2 && r.seed != data.integrator.seed) ||
+         (r.mode == 1 && start_sample != 0 && r.seed != data.integrator.seed) ||
+         getenv("CYCLES_ALBEDO_PRB_TARGET"))
+@@ -1612,12 +1619,28 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+   }
+ 
+   /* Use a clean 2-sample warmup boundary only when warming up a cold cache with > 2 samples,
+-   * then run the remaining batch in pre-SVM query-only mode (0% training atomics). */
+-  const int nrc_warmup = (nrc_needs_warmup && samples_num > 2) ? 2 : 0;
++   * then run the remaining batch in pre-SVM query-only mode (0% training atomics).
++   * When spatiotemporal ReSTIR GI is active, sub-batch into 1-sample passes so each pixel has
++   * race-free bounce-0/1 capture followed by the dedicated Metal compute resampling & resolve. */
++  bool restir_gi_active = can_run_albedo_restir_gi(region);
++  if (restir_gi_active) {
++    alloc_albedo_restir_gi();
++    restir_gi_active = (albedo_restir_gi_samples_.data_size != 0 &&
++                        albedo_restir_gi_receivers_.data_size != 0 &&
++                        albedo_restir_gi_reservoirs_a_.data_size != 0 &&
++                        albedo_restir_gi_reservoirs_b_.data_size != 0);
++  }
++  if (!restir_gi_active && device_scene_->data.integrator.use_albedo_restir_gi != 0 &&
++      device_scene_->data.albedo_restir_gi_frame_gen != 0u)
++  {
++    device_scene_->data.albedo_restir_gi_frame_gen = 0u;
++    device_->const_copy_to("data", &device_scene_->data, sizeof(device_scene_->data));
++  }
++  const int nrc_warmup = (!restir_gi_active && nrc_needs_warmup && samples_num > 2) ? 2 : 0;
+   const int batch_starts[2] = {start_sample, start_sample + nrc_warmup};
+   const int batch_counts[2] = {(nrc_warmup > 0) ? nrc_warmup : samples_num,
+                                samples_num - nrc_warmup};
+-  const int num_batches = (nrc_warmup > 0) ? 2 : 1;
++  const int num_batches = restir_gi_active ? samples_num : ((nrc_warmup > 0) ? 2 : 1);
+ 
+   int num_iterations = 0;
+   uint64_t num_busy_accum = 0;
+@@ -1625,12 +1648,21 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+   for (int batch = 0; batch < num_batches; ++batch) {
+     /* Only enable training during a cold warmup batch; subsequent / persisted batches run
+      * strictly query-only so pre-SVM early-exit can skip SVM, closure setup, NEE, and bounces. */
+-    const bool batch_train = nrc_needs_warmup && (batch == 0);
++    const bool batch_train = !restir_gi_active && nrc_needs_warmup && (batch == 0);
+     if (nrc_allocated) {
+       set_nrc_bindings(nrc_active, batch_train);
+     }
+ 
+-    if (nrc_warmup > 0) {
++    if (restir_gi_active) {
++      const int gi_sample = start_sample + batch;
++      prepare_albedo_restir_gi_pass(gi_sample, sample_offset, batch == 0);
++      work_tile_scheduler_.reset(region,
++                                 gi_sample,
++                                 1,
++                                 sample_offset,
++                                 device_scene_->data.integrator.scrambling_distance);
++    }
++    else if (nrc_warmup > 0) {
+       work_tile_scheduler_.reset(region,
+                                  batch_starts[batch],
+                                  batch_counts[batch],
+@@ -1701,6 +1733,10 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+     }
+ 
+     if (is_cancel_requested() || device_->have_error()) {
++      if (restir_gi_active) {
++        restir_gi_prev_frame_gen_ = 0u;
++        restir_gi_has_prev_ = false;
++      }
+       if (nrc_active && batch_train) {
+         /* Discard partially staged training sums from a cancelled warmup wavefront batch. */
+         queue_->synchronize();
+@@ -1712,6 +1748,9 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+       break;
+     }
+ 
++    if (restir_gi_active) {
++      enqueue_albedo_restir_gi_resample(start_sample + batch);
++    }
+     else if (batch_train) {
+       /* All main and shadow paths for the warmup batch have drained; publish coherent NRC slots
+        * via lightweight publish-only pass (kAlbedoNrcTableSize threads, no full state reset). */
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.h b/intern/cycles/integrator/path_trace_work_gpu.h
+index 1efa30db..7d9ef098 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.h
++++ b/intern/cycles/integrator/path_trace_work_gpu.h
+@@ -105,6 +105,12 @@ class PathTraceWorkGPU : public PathTraceWork {
+   void alloc_albedo_nrc();
+   void alloc_albedo_restir();
+   void prepare_albedo_restir_frame(const int start_sample, const int sample_offset);
++  void alloc_albedo_restir_gi();
++  bool can_run_albedo_restir_gi(const BufferParams &region) const;
++  bool prepare_albedo_restir_gi_pass(const int sample_index,
++                                     const int sample_offset,
++                                     const bool is_first_batch_sample);
++  void enqueue_albedo_restir_gi_resample(const int sample_index);
+   uint64_t compute_albedo_nrc_scene_hash() const;
+ 
+   bool enqueue_work_tiles(bool &finished);
+@@ -211,6 +217,24 @@ class PathTraceWorkGPU : public PathTraceWork {
+   ProjectionTransform restir_curr_world_to_ndc_{};
+   Transform restir_curr_cameratoworld_{};
+ 
++  /* Opt-in unbiased spatiotemporal ReSTIR GI buffers (CYCLES_ALBEDO_RESTIR_GI=1). */
++  device_only_memory<AlbedoRestirGiSample> albedo_restir_gi_samples_;
++  device_only_memory<AlbedoRestirGiReceiver> albedo_restir_gi_receivers_;
++  device_only_memory<AlbedoRestirGiReservoir> albedo_restir_gi_reservoirs_a_;
++  device_only_memory<AlbedoRestirGiReservoir> albedo_restir_gi_reservoirs_b_;
++  bool restir_gi_flip_ = false;
++  bool restir_gi_has_prev_ = false;
++  bool restir_gi_has_curr_ = false;
++  int restir_gi_width_ = 0;
++  int restir_gi_height_ = 0;
++  int restir_gi_last_sample_offset_ = -1;
++  uint32_t restir_gi_pass_gen_ = 0u;
++  uint32_t restir_gi_prev_frame_gen_ = 0u;
++  uint64_t restir_gi_scene_hash_ = 0;
++  ProjectionTransform restir_gi_prev_world_to_ndc_{};
++  ProjectionTransform restir_gi_curr_world_to_ndc_{};
++  Transform restir_gi_curr_cameratoworld_{};
++
+   /* Temporary buffer to get an array of queued path for a particular kernel. */
+   device_vector<int> queued_paths_;
+   device_vector<int> num_queued_paths_;
+diff --git a/intern/cycles/kernel/CMakeLists.txt b/intern/cycles/kernel/CMakeLists.txt
+index f76e06e7..518508e2 100644
+--- a/intern/cycles/kernel/CMakeLists.txt
++++ b/intern/cycles/kernel/CMakeLists.txt
+@@ -191,6 +191,8 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
+   integrator/intersect_volume_stack.h
+   integrator/guiding.h
+   integrator/albedo_nrc.h
++  integrator/albedo_restir_gi.h
++  integrator/albedo_restir_gi_pass.h
+   integrator/albedo_restir_guide.h
+   integrator/megakernel.h
+   integrator/mnee.h
+diff --git a/intern/cycles/kernel/data_template.h b/intern/cycles/kernel/data_template.h
+index 28b0eb77..86e9d866 100644
+--- a/intern/cycles/kernel/data_template.h
++++ b/intern/cycles/kernel/data_template.h
+@@ -269,6 +269,23 @@ KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_write_sample)
+ KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, int, albedo_native_primary_only)
+ 
++/* Spatiotemporal ReSTIR GI (opt-in via CYCLES_ALBEDO_RESTIR_GI=1). */
++KERNEL_STRUCT_MEMBER(integrator, int, use_albedo_restir_gi)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_width)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_height)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_has_prev)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_max_m)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_spatial_k)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, float, albedo_restir_gi_spatial_r)
++KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
++KERNEL_STRUCT_MEMBER(integrator, int, albedo_restir_gi_pad0)
++
+ KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+ KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
+ KERNEL_STRUCT_END(KernelIntegrator)
+diff --git a/intern/cycles/kernel/device/gpu/kernel.h b/intern/cycles/kernel/device/gpu/kernel.h
+index 3ec18412..6c1dd9ab 100644
+--- a/intern/cycles/kernel/device/gpu/kernel.h
++++ b/intern/cycles/kernel/device/gpu/kernel.h
+@@ -1396,4 +1396,40 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+ }
+ ccl_gpu_kernel_postfix
+ 
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++/* --------------------------------------------------------------------
++ * Spatiotemporal ReSTIR GI dedicated resampling & visibility-resolve pass.
++ */
++
++ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
++    ccl_gpu_kernel_signature(albedo_restir_gi_resample,
++                             ccl_global float *render_buffer,
++                             const int width,
++                             const int height,
++                             const int pass_mode,
++                             const int pass_gen,
++                             const int prev_expected_gen,
++                             const int spatial_k,
++                             const float spatial_radius,
++                             const int max_m,
++                             const int rng_seed)
++{
++  const int pixel_index = ccl_gpu_global_id_x();
++  if (pixel_index < width * height) {
++    ccl_gpu_kernel_call(albedo_restir_gi_resample_pass(nullptr,
++                                                       render_buffer,
++                                                       width,
++                                                       height,
++                                                       pass_mode,
++                                                       uint32_t(pass_gen),
++                                                       uint32_t(prev_expected_gen),
++                                                       spatial_k,
++                                                       spatial_radius,
++                                                       max_m,
++                                                       uint32_t(rng_seed),
++                                                       pixel_index));
++  }
++}
++ccl_gpu_kernel_postfix
++#endif
+ #endif /* !__ALBEDO_METAL_INTERSECT_ONLY__ && !__ALBEDO_METAL_SHADE_ONLY__ */
+diff --git a/intern/cycles/kernel/device/oneapi/kernel.cpp b/intern/cycles/kernel/device/oneapi/kernel.cpp
+index 116980db..2cda687d 100644
+--- a/intern/cycles/kernel/device/oneapi/kernel.cpp
++++ b/intern/cycles/kernel/device/oneapi/kernel.cpp
+@@ -735,6 +735,7 @@ bool oneapi_enqueue_kernel(KernelContext *kernel_context,
+         case DEVICE_KERNEL_NUM:
+         case DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL:
+         case DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING:
++        case DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE:
+           kernel_assert(0);
+           break;
+       }
+diff --git a/intern/cycles/kernel/film/light_passes.h b/intern/cycles/kernel/film/light_passes.h
+index f1037c01..8809ee49 100644
+--- a/intern/cycles/kernel/film/light_passes.h
++++ b/intern/cycles/kernel/film/light_passes.h
+@@ -7,6 +7,7 @@
+ #include "kernel/film/write.h"
+ 
+ #include "kernel/integrator/albedo_nrc.h"
++#include "kernel/integrator/albedo_restir_gi.h"
+ #include "kernel/integrator/shadow_catcher.h"
+ 
+ #include "kernel/sample/pattern.h"
+@@ -493,6 +494,11 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
+ {
+   /* The throughput for shadow paths already contains the light shader evaluation. */
+   Spectrum contribution = INTEGRATOR_STATE(state, shadow_path, throughput);
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  if (albedo_restir_gi_intercept_shadow(kg, state, &contribution)) {
++    return;
++  }
++#endif
+   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+ 
+   ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
+@@ -641,6 +647,12 @@ ccl_device_inline void film_write_background(KernelGlobals kg,
+                                              ccl_global float *ccl_restrict render_buffer)
+ {
+   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L;
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  if (!is_transparent_background_ray && albedo_restir_gi_intercept_path(kg, state, &contribution))
++  {
++    return;
++  }
++#endif
+   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+ 
+   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+@@ -679,6 +691,11 @@ ccl_device_inline void film_write_volume_emission(KernelGlobals kg,
+                                                   const int lightgroup = LIGHTGROUP_NONE)
+ {
+   Spectrum contribution = L;
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  if (albedo_restir_gi_intercept_path(kg, state, &contribution)) {
++    return;
++  }
++#endif
+   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+ 
+   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+@@ -700,6 +717,11 @@ ccl_device_inline void film_write_surface_emission(KernelGlobals kg,
+                                                    const int lightgroup = LIGHTGROUP_NONE)
+ {
+   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L * mis_weight;
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  if (albedo_restir_gi_intercept_path(kg, state, &contribution)) {
++    return;
++  }
++#endif
+   film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) - 1);
+ #if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
+   if (kernel_data.integrator.albedo_prb_active) {
+diff --git a/intern/cycles/kernel/integrator/albedo_restir_gi.h b/intern/cycles/kernel/integrator/albedo_restir_gi.h
+new file mode 100644
+index 00000000..69a21af4
+--- /dev/null
++++ b/intern/cycles/kernel/integrator/albedo_restir_gi.h
+@@ -0,0 +1,223 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/* Unbiased Spatiotemporal ReSTIR GI (Ouyang et al. 2021 + GRIS Pairwise MIS) — Core Helpers &
++ * Wavefront Radiance Capture Intercepts.
++ *
++ * Opt-in via CYCLES_ALBEDO_RESTIR_GI=1 on Apple Metal. Compiled out completely (zero instructions,
++ * zero registers, zero memory) unless WITH_ALBEDO_RESTIR_GI is defined. */
++
++#pragma once
++
++#include "kernel/globals.h"
++#include "kernel/integrator/state.h"
++#include "kernel/types.h"
++#include "kernel/util/colorspace.h"
++#include "util/atomic.h"
++
++CCL_NAMESPACE_BEGIN
++
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++
++ccl_device_forceinline uint32_t albedo_restir_gi_pack_unorm16x2(const float u, const float v)
++{
++  const uint32_t qx = uint32_t(clamp(u, 0.0f, 1.0f) * 65535.0f + 0.5f);
++  const uint32_t qy = uint32_t(clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
++  return (qx & 0xFFFFu) | ((qy & 0xFFFFu) << 16u);
++}
++
++ccl_device_forceinline float2 albedo_restir_gi_unpack_unorm16x2(const uint32_t packed)
++{
++  return make_float2(float(packed & 0xFFFFu) * (1.0f / 65535.0f),
++                     float((packed >> 16u) & 0xFFFFu) * (1.0f / 65535.0f));
++}
++
++ccl_device_forceinline uint32_t albedo_restir_gi_pack_oct(const float3 n_in)
++{
++  const float3 n = safe_normalize(n_in);
++  const float inv_l1 = 1.0f / fmaxf(fabsf(n.x) + fabsf(n.y) + fabsf(n.z), 1e-8f);
++  float ox = n.x * inv_l1;
++  float oy = n.y * inv_l1;
++  if (n.z < 0.0f) {
++    const float tx = ox;
++    ox = (1.0f - fabsf(oy)) * ((tx >= 0.0f) ? 1.0f : -1.0f);
++    oy = (1.0f - fabsf(tx)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
++  }
++  return albedo_restir_gi_pack_unorm16x2(ox * 0.5f + 0.5f, oy * 0.5f + 0.5f);
++}
++
++ccl_device_forceinline float3 albedo_restir_gi_unpack_oct(const uint32_t packed)
++{
++  const float2 uv = albedo_restir_gi_unpack_unorm16x2(packed);
++  float ox = uv.x * 2.0f - 1.0f;
++  float oy = uv.y * 2.0f - 1.0f;
++  float oz = 1.0f - fabsf(ox) - fabsf(oy);
++  if (oz < 0.0f) {
++    const float tx = ox;
++    ox = (1.0f - fabsf(oy)) * ((tx >= 0.0f) ? 1.0f : -1.0f);
++    oy = (1.0f - fabsf(tx)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
++  }
++  return safe_normalize(make_float3(ox, oy, oz));
++}
++
++/* Bounded [0, 1] / receiver-parameter FP16 packers (used only for AlbedoRestirGiReceiver
++ * ratios and diffuse BSDF weights; HDR secondary radiance L_o is stored in full IEEE-754 FP32
++ * in both AlbedoRestirGiSample and AlbedoRestirGiReservoir so HDR values never clip before
++ * receiver attenuation). */
++ccl_device_forceinline uint16_t albedo_restir_gi_f32_to_f16(const float f)
++{
++  const float clamped = fminf(fmaxf(isfinite_safe(f) ? f : 0.0f, 0.0f), 65504.0f);
++  return as_type<uint16_t>(half(clamped));
++}
++
++ccl_device_forceinline float albedo_restir_gi_f16_to_f32(const uint16_t bits)
++{
++  return float(as_type<half>(bits));
++}
++
++ccl_device_forceinline uint32_t albedo_restir_gi_pack_half2(const float a, const float b)
++{
++  return as_type<uint32_t>(
++      half2(half(fminf(fmaxf(isfinite_safe(a) ? a : 0.0f, 0.0f), 65504.0f)),
++            half(fminf(fmaxf(isfinite_safe(b) ? b : 0.0f, 0.0f), 65504.0f))));
++}
++
++ccl_device_forceinline void albedo_restir_gi_unpack_half2(const uint32_t packed,
++                                                          ccl_private float *out_a,
++                                                          ccl_private float *out_b)
++{
++  const float2 v = float2(as_type<half2>(packed));
++  *out_a = v.x;
++  *out_b = v.y;
++}
++
++ccl_device_forceinline void albedo_restir_gi_atomic_add_f32(ccl_global float *ptr,
++                                                            const float delta)
++{
++#  if __METAL_VERSION__ >= 300
++  atomic_fetch_add_explicit((ccl_global atomic_float *)ptr, delta, memory_order_relaxed);
++#  else
++  atomic_add_and_fetch_float(ptr, delta);
++#  endif
++}
++
++ccl_device_forceinline uint32_t albedo_restir_gi_hash32(uint32_t x)
++{
++  x = (x ^ (x >> 16u)) * 0x7feb352du;
++  x = (x ^ (x >> 15u)) * 0x846ca68bu;
++  return x ^ (x >> 16u);
++}
++
++ccl_device_forceinline float albedo_restir_gi_rand_f32(ccl_private uint32_t *rng_state)
++{
++  *rng_state = (*rng_state) * 747796405u + 2891336453u;
++  uint32_t word = ((*rng_state >> ((*rng_state >> 28u) + 4u)) ^ *rng_state) * 277803737u;
++  word = (word >> 22u) ^ word;
++  return float(word) * (1.0f / 4294967296.0f);
++}
++
++/* Intercept a bounce >= 1 contribution on main or shadow paths belonging to a bounce-0
++ * ReSTIR GI pixel:
++ * - On PATH_RAY_ALBEDO_RESTIR_GI_CAPTURE: demodulates outgoing radiance L_o = contrib / s_1 into
++ *   the pixel's 64-byte GI sample buffer and replaces *contribution with the exact non-diffuse
++ *   residual (returning true if pure-diffuse so the caller skips writing to render_buffer).
++ * - On CANDIDATE (bounce-1 direct-MIS emission/bg/lamp) or FALLBACK (non-reconnectable bounce-1
++ *   mirror/glass/volume/transparent): restores the exact per-channel bounce-0 color ratio
++ *   c_ratio = T_1 / s_1 and returns false so standard Cycles writes the exact contribution. */
++ccl_device_inline bool albedo_restir_gi_intercept_common(KernelGlobals kg,
++                                                         const uint32_t pixel_index,
++                                                         const uint32_t path_flag,
++                                                         ccl_private Spectrum *contribution)
++{
++  if (!kernel_data.integrator.use_albedo_restir_gi) {
++    return false;
++  }
++
++  constexpr uint32_t kGiAnyMask = PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE |
++                                  PATH_RAY_ALBEDO_RESTIR_GI_CAPTURE |
++                                  PATH_RAY_ALBEDO_RESTIR_GI_FALLBACK;
++  if ((path_flag & kGiAnyMask) == 0u) {
++    return false;
++  }
++
++  ccl_global AlbedoRestirGiSample *samples = kernel_integrator_state.albedo_restir_gi_samples;
++  const ccl_global AlbedoRestirGiReceiver *receivers =
++      kernel_integrator_state.albedo_restir_gi_receivers;
++  const uint32_t num_pixels = uint32_t(max(0, kernel_data.integrator.albedo_restir_gi_width)) *
++                              uint32_t(max(0, kernel_data.integrator.albedo_restir_gi_height));
++  if (samples == nullptr || receivers == nullptr || pixel_index >= num_pixels) {
++    return false;
++  }
++
++  const AlbedoRestirGiReceiver recv = receivers[pixel_index];
++
++  if (path_flag & PATH_RAY_ALBEDO_RESTIR_GI_CAPTURE) {
++    /* Demodulate scalar bounce-0 throughput s_1 to recover full 3-channel RGB L_o(x_s)
++     * with zero channel loss across pure-red/green/blue albedo boundaries. ReSTIR GI is only
++     * enabled under unclamped indirect transport (sample_clamp_indirect == 0) so per-contribution
++     * indirect clamping semantics are preserved identically. */
++    float3 lo = spectrum_to_rgb(ensure_finite(*contribution * recv.inv_s1));
++    lo.x = fmaxf(lo.x, 0.0f);
++    lo.y = fmaxf(lo.y, 0.0f);
++    lo.z = fmaxf(lo.z, 0.0f);
++
++    ccl_global AlbedoRestirGiSample *sample = &samples[pixel_index];
++    if (lo.x > 0.0f) {
++      albedo_restir_gi_atomic_add_f32(&sample->Lo_r, lo.x);
++    }
++    if (lo.y > 0.0f) {
++      albedo_restir_gi_atomic_add_f32(&sample->Lo_g, lo.y);
++    }
++    if (lo.z > 0.0f) {
++      albedo_restir_gi_atomic_add_f32(&sample->Lo_b, lo.z);
++    }
++
++    /* Pass through any exact non-diffuse (rough GGX/coat) residual to Cycles film. */
++    float or_g = 0.0f;
++    float or_b = 0.0f;
++    const float or_r = albedo_restir_gi_f16_to_f32(uint16_t(recv.c_ratio_b_other_r >> 16u));
++    albedo_restir_gi_unpack_half2(recv.other_gb, &or_g, &or_b);
++    if (or_r <= 0.0f && or_g <= 0.0f && or_b <= 0.0f) {
++      *contribution = zero_spectrum();
++      return true;
++    }
++    *contribution *= rgb_to_spectrum(make_float3(or_r, or_g, or_b));
++    return false;
++  }
++
++  /* CANDIDATE (bounce-1 direct-MIS emission/background/lamp) or FALLBACK (non-reconnectable
++   * bounce-1 hit): restore exact per-channel bounce-0 throughput ratio T_1 / s_1. */
++  float cr_r = 0.0f;
++  float cr_g = 0.0f;
++  albedo_restir_gi_unpack_half2(recv.c_ratio_rg, &cr_r, &cr_g);
++  const float cr_b = albedo_restir_gi_f16_to_f32(uint16_t(recv.c_ratio_b_other_r & 0xFFFFu));
++  *contribution *= rgb_to_spectrum(make_float3(cr_r, cr_g, cr_b));
++  return false;
++}
++
++ccl_device_forceinline bool albedo_restir_gi_intercept_path(KernelGlobals kg,
++                                                            ConstIntegratorState state,
++                                                            ccl_private Spectrum *contribution)
++{
++  return albedo_restir_gi_intercept_common(kg,
++                                           INTEGRATOR_STATE(state, path, render_pixel_index),
++                                           INTEGRATOR_STATE(state, path, flag),
++                                           contribution);
++}
++
++ccl_device_forceinline bool albedo_restir_gi_intercept_shadow(KernelGlobals kg,
++                                                              ConstIntegratorShadowState state,
++                                                              ccl_private Spectrum *contribution)
++{
++  const uint32_t flag = INTEGRATOR_STATE(state, shadow_path, flag);
++  if (flag & PATH_RAY_SHADOW_FOR_AO) {
++    return false;
++  }
++  return albedo_restir_gi_intercept_common(
++      kg, INTEGRATOR_STATE(state, shadow_path, render_pixel_index), flag, contribution);
++}
++
++#endif /* __KERNEL_METAL__ && WITH_ALBEDO_RESTIR_GI */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/albedo_restir_gi_pass.h b/intern/cycles/kernel/integrator/albedo_restir_gi_pass.h
+new file mode 100644
+index 00000000..06c0b32d
+--- /dev/null
++++ b/intern/cycles/kernel/integrator/albedo_restir_gi_pass.h
+@@ -0,0 +1,1297 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++/* Unbiased Spatiotemporal ReSTIR GI (Ouyang et al. 2021 + Lin et al. 2022 GRIS Pairwise MIS):
++ * - Bounce-0 diffuse/rough primary hit capture (zero extra rays, exact diffuse/non-diffuse split).
++ * - Bounce-1 secondary hit reconnection capture / fallback classification.
++ * - Dedicated Apple-M3 compute pass:
++ *     Mode 0: Cross-frame temporal reuse (prev_world_to_ndc reprojection, frame_gen + depth +
++ *             normal validation, hard-cut reset, M <= 20, exact solid-angle Jacobian + PMIS).
++ *     Mode 1: Coarse spatial Pairwise MIS gather (curr -> scratch, preserving clean curr).
++ *     Mode 2/3: Fine spatial Pairwise MIS + exact MetalRT visibility ray + exact Cycles
++ *               Lambertian / Fujii Oren-Nayar BSDF shading -> render_buffer writeback. */
++
++#pragma once
++
++#include "kernel/integrator/albedo_restir_gi.h"
++
++CCL_NAMESPACE_BEGIN
++
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++
++enum : uint32_t {
++  kAlbedoRestirGiFlagRecvValid = (1u << 0u),
++  kAlbedoRestirGiFlagSampleValid = (1u << 1u),
++  kAlbedoRestirGiRecvMotionTri = (1u << 0u),
++  kAlbedoRestirGiRecvHasOrenNayar = (1u << 1u),
++  kAlbedoRestirGiResGenMask = 0xFFFFu,
++  kAlbedoRestirGiResMMask = 0x3FFFu,
++  kAlbedoRestirGiResHasSample = (1u << 14u),
++  kAlbedoRestirGiResShiftable = (1u << 15u),
++};
++
++#  define ALBEDO_RESTIR_GI_PRIMARY_MIN_ROUGHNESS 0.25f
++#  define ALBEDO_RESTIR_GI_NORMAL_DOT_MIN 0.90f
++#  define ALBEDO_RESTIR_GI_DEPTH_REL_MAX 0.05f
++#  define ALBEDO_RESTIR_GI_J_MIN 0.1f
++#  define ALBEDO_RESTIR_GI_J_MAX 10.0f
++#  define ALBEDO_RESTIR_GI_COS_S_MIN 1e-4f
++
++/* Scale-free Euclidean direction and length (avoids d^2 overflow/underflow across arbitrary
++ * scene scales from 1e-12 to 1e+12). */
++ccl_device_forceinline bool albedo_restir_gi_safe_dir_len(const float3 vec,
++                                                          ccl_private float3 *out_dir,
++                                                          ccl_private float *out_len)
++{
++  const float max_abs = fmaxf(fabsf(vec.x), fmaxf(fabsf(vec.y), fabsf(vec.z)));
++  if (!(max_abs > 0.0f) || !isfinite_safe(max_abs)) {
++    *out_dir = zero_float3();
++    *out_len = 0.0f;
++    return false;
++  }
++  const float3 scaled = vec * (1.0f / max_abs);
++  const float scaled_len = sqrtf(dot(scaled, scaled));
++  const float d = max_abs * scaled_len;
++  if (!(d > 0.0f) || !isfinite_safe(d)) {
++    *out_dir = zero_float3();
++    *out_len = 0.0f;
++    return false;
++  }
++  *out_dir = scaled * (1.0f / scaled_len);
++  *out_len = d;
++  return true;
++}
++
++/* --------------------------------------------------------------------
++ * Bounce-0 Primary Receiver Eligibility & Bounce-1 Secondary Capture Hooks.
++ */
++
++ccl_device_inline void albedo_restir_gi_on_bounce0(KernelGlobals kg,
++                                                   IntegratorState state,
++                                                   const ccl_private ShaderData *sd,
++                                                   const ccl_private BsdfEval *bsdf_eval,
++                                                   const float bsdf_pdf,
++                                                   const int label,
++                                                   const Spectrum orig_throughput,
++                                                   const int orig_bounce)
++{
++  if (!kernel_data.integrator.use_albedo_restir_gi ||
++      kernel_data.integrator.albedo_native_primary_only || orig_bounce != 0)
++  {
++    return;
++  }
++
++  /* Require indirect diffuse bounces to be active. */
++  if (kernel_data.integrator.max_bounce <= 0 || kernel_data.integrator.max_diffuse_bounce <= 0) {
++    return;
++  }
++
++  if (INTEGRATOR_STATE(state, path, transparent_bounce) != 0) {
++    return;
++  }
++  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
++  if (path_flag & (PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_SHADOW_CATCHER_HIT |
++                   PATH_RAY_SUBSURFACE | PATH_RAY_TERMINATE))
++  {
++    return;
++  }
++  if (label & (LABEL_TRANSPARENT | LABEL_RAY_PORTAL | LABEL_SUBSURFACE_SCATTER | LABEL_SINGULAR)) {
++    return;
++  }
++  if (!(sd->type & PRIMITIVE_TRIANGLE)) {
++    return;
++  }
++  if (sd->flag & (SD_TRANSPARENT | SD_RAY_PORTAL | SD_BSSRDF | SD_HOLDOUT |
++                  SD_BSDF_HAS_TRANSMISSION | SD_HAS_ONLY_VOLUME))
++  {
++    return;
++  }
++  /* Reject primary receivers with Cycles shadow-terminator shading offset (frequency_multiplier
++   * > 1.0f, see scene/object.cpp & kernel/closure/bsdf.h) so ReSTIR GI never omits shift_cos_in. */
++  if (sd->object != OBJECT_NONE &&
++      kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset > 1.0f)
++  {
++    return;
++  }
++#  ifdef __VOLUME__
++  if (kernel_data.integrator.use_volumes && !integrator_state_volume_stack_is_empty(kg, state)) {
++    return;
++  }
++#  endif
++
++  ccl_global AlbedoRestirGiSample *samples = kernel_integrator_state.albedo_restir_gi_samples;
++  ccl_global AlbedoRestirGiReceiver *receivers =
++      kernel_integrator_state.albedo_restir_gi_receivers;
++  const int width = kernel_data.integrator.albedo_restir_gi_width;
++  const int height = kernel_data.integrator.albedo_restir_gi_height;
++  const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
++  const uint32_t curr_gen = kernel_data.albedo_restir_gi_frame_gen;
++  if (samples == nullptr || receivers == nullptr || curr_gen == 0u || width <= 0 || height <= 0 ||
++      pixel_index >= uint32_t(width * height))
++  {
++    return;
++  }
++
++  /* Verify primary hit is rough & diffuse-containing (min_roughness >= 0.25, no glass/singular).
++   * Extract exact diffuse/Oren-Nayar receiver closure parameters for exact resolve BSDF eval. */
++  bool has_diffuse = false;
++  bool has_oren_nayar = false;
++  float min_roughness = 1.0f;
++  float diffuse_sw = 0.0f;
++  float total_sw = 0.0f;
++  float3 diff_N = zero_float3();
++  float on_roughness = 0.0f;
++  Spectrum diff_weight = zero_spectrum();
++  Spectrum on_ms_accum = zero_spectrum();
++
++  for (int i = 0; i < sd->num_closure; i++) {
++    const ccl_private ShaderClosure *sc = &sd->closure[i];
++    if (!CLOSURE_IS_BSDF(sc->type)) {
++      continue;
++    }
++    if (sc->sample_weight <= 0.0f && is_zero(sc->weight)) {
++      continue;
++    }
++    total_sw += sc->sample_weight;
++
++    if (CLOSURE_IS_BSDF_SINGULAR(sc->type) || CLOSURE_IS_REFRACTION(sc->type) ||
++        CLOSURE_IS_GLASS(sc->type) || sc->type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
++    {
++      return;
++    }
++
++    if (sc->type == CLOSURE_BSDF_DIFFUSE_ID || sc->type == CLOSURE_BSDF_OREN_NAYAR_ID) {
++      /* Reject bumped/perturbed diffuse normals where Cycles applies bump_shadowing_term
++       * (kernel/closure/bsdf.h:99 returns 1.0f identically iff isequal(sc->N, sd->N)). */
++      if (!isequal(sc->N, sd->N)) {
++        return;
++      }
++      const float3 sc_N = safe_normalize(sc->N);
++      float sc_rough = 0.0f;
++      Spectrum sc_ms = zero_spectrum();
++      if (sc->type == CLOSURE_BSDF_OREN_NAYAR_ID) {
++        const ccl_private OrenNayarBsdf *on_bsdf = (const ccl_private OrenNayarBsdf *)sc;
++        sc_rough = saturatef(on_bsdf->param.roughness);
++        sc_ms = sc->weight * on_bsdf->param.multiscatter_term;
++      }
++
++      if (!has_diffuse) {
++        has_diffuse = true;
++        diff_N = sc_N;
++        on_roughness = sc_rough;
++        has_oren_nayar = (sc->type == CLOSURE_BSDF_OREN_NAYAR_ID && sc_rough >= 1e-5f);
++      }
++      else {
++        /* Reject multi-diffuse materials with mismatched bump normals or Oren-Nayar roughness. */
++        if (dot(diff_N, sc_N) < 0.9995f || fabsf(sc_rough - on_roughness) > 1e-3f) {
++          return;
++        }
++      }
++      diff_weight += sc->weight;
++      on_ms_accum += sc_ms;
++      diffuse_sw += sc->sample_weight;
++    }
++    else if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
++      /* Reject sheen, diffuse toon, translucent, rough translucent, Burley, diffuse ramp, or any
++       * other closure that contributes to bsdf_eval->diffuse without exact receiver eval. */
++      return;
++    }
++    else if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
++      const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
++      const float r = sqrtf(fmaxf(fminf(bsdf->alpha_x, bsdf->alpha_y), 0.0f));
++      min_roughness = fminf(min_roughness, r);
++    }
++    else {
++      /* Reject Ashikhmin velvet, hair, glossy toon, and any other unsupported closure. */
++      return;
++    }
++  }
++
++  if (!has_diffuse || min_roughness < ALBEDO_RESTIR_GI_PRIMARY_MIN_ROUGHNESS ||
++      !(total_sw > 0.0f) || (diffuse_sw < 0.25f * total_sw))
++  {
++    return;
++  }
++
++  const Spectrum scaled_diff_weight = orig_throughput * diff_weight;
++  const Spectrum scaled_on_ms = orig_throughput * on_ms_accum;
++  if (!(reduce_max(fabs(scaled_diff_weight)) > 1e-5f)) {
++    return;
++  }
++
++  /* Compute exact bounce-0 throughput T_1 and replace path.throughput with scalar s_1 = max(T_1)
++   * so bounce >= 1 captures full 3-channel RGB L_o(x_s) without zero-channel demodulation loss
++   * while preserving identical Russian Roulette continuation probabilities. */
++  const Spectrum T_1 = INTEGRATOR_STATE(state, path, throughput);
++  const float s_1 = reduce_max(fabs(T_1));
++  if (!(s_1 > 1e-6f) || !isfinite_safe(s_1) || !(bsdf_pdf > 1e-7f) || !isfinite_safe(bsdf_pdf)) {
++    return;
++  }
++
++  const float inv_s1 = 1.0f / s_1;
++  const float3 c_ratio = clamp(spectrum_to_rgb(T_1 * inv_s1), zero_float3(), one_float3());
++  const float3 diff_frac = clamp(
++      spectrum_to_rgb(safe_divide(bsdf_eval->diffuse, bsdf_eval->sum)),
++      zero_float3(),
++      one_float3());
++  const float3 other_ratio = make_float3(c_ratio.x * (1.0f - diff_frac.x),
++                                         c_ratio.y * (1.0f - diff_frac.y),
++                                         c_ratio.z * (1.0f - diff_frac.z));
++
++  INTEGRATOR_STATE_WRITE(state, path, throughput) = make_spectrum(s_1);
++  INTEGRATOR_STATE_WRITE(state, path, flag) = path_flag | PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE;
++
++  const float3 cam_P = make_float3(kernel_data.cam.cameratoworld.x.w,
++                                   kernel_data.cam.cameratoworld.y.w,
++                                   kernel_data.cam.cameratoworld.z.w);
++  float3 cam_dir = zero_float3();
++  float depth_v = 0.0f;
++  albedo_restir_gi_safe_dir_len(sd->P - cam_P, &cam_dir, &depth_v);
++
++  /* Write 64-byte initial GI sample slot (bounce-1 will fill x_s/n_s/Lo if reconnectable). */
++  AlbedoRestirGiSample gi_s;
++  gi_s.x_s_x = 0.0f;
++  gi_s.x_s_y = 0.0f;
++  gi_s.x_s_z = 0.0f;
++  gi_s.n_s_oct = 0u;
++  gi_s.Lo_r = 0.0f;
++  gi_s.Lo_g = 0.0f;
++  gi_s.Lo_b = 0.0f;
++  gi_s.pdf = bsdf_pdf;
++  gi_s.x_v_x = sd->P.x;
++  gi_s.x_v_y = sd->P.y;
++  gi_s.x_v_z = sd->P.z;
++  gi_s.n_v_oct = albedo_restir_gi_pack_oct(diff_N);
++  gi_s.obj_s = OBJECT_NONE;
++  gi_s.prim_s = PRIM_NONE;
++  gi_s.flags = kAlbedoRestirGiFlagRecvValid;
++  gi_s.depth_v = depth_v;
++  samples[pixel_index] = gi_s;
++
++  /* Write 64-byte primary receiver BSDF, ray-offset & demodulation anchor slot. */
++  const float3 dw_rgb = spectrum_to_rgb(scaled_diff_weight);
++  const float3 ms_rgb = spectrum_to_rgb(scaled_on_ms);
++  const uint32_t recv_flags =
++      ((sd->type == PRIMITIVE_MOTION_TRIANGLE) ? kAlbedoRestirGiRecvMotionTri : 0u) |
++      (has_oren_nayar ? kAlbedoRestirGiRecvHasOrenNayar : 0u);
++
++  AlbedoRestirGiReceiver recv;
++  recv.inv_s1 = inv_s1;
++  recv.c_ratio_rg = albedo_restir_gi_pack_half2(c_ratio.x, c_ratio.y);
++  recv.c_ratio_b_other_r = uint32_t(albedo_restir_gi_f32_to_f16(c_ratio.z)) |
++                           (uint32_t(albedo_restir_gi_f32_to_f16(other_ratio.x)) << 16u);
++  recv.other_gb = albedo_restir_gi_pack_half2(other_ratio.y, other_ratio.z);
++  recv.diff_rg = albedo_restir_gi_pack_half2(dw_rgb.x, dw_rgb.y);
++  recv.diff_b_rough = uint32_t(albedo_restir_gi_f32_to_f16(dw_rgb.z)) |
++                      (uint32_t(albedo_restir_gi_f32_to_f16(on_roughness)) << 16u);
++  recv.on_ms_rg = albedo_restir_gi_pack_half2(ms_rgb.x, ms_rgb.y);
++  recv.on_ms_b_flags = uint32_t(albedo_restir_gi_f32_to_f16(ms_rgb.z)) | (recv_flags << 16u);
++  recv.ng_v_oct = albedo_restir_gi_pack_oct(sd->Ng);
++  recv.wi_v_oct = albedo_restir_gi_pack_oct(sd->wi);
++  recv.obj_v = sd->object;
++  recv.prim_v = sd->prim;
++  recv.ray_time = sd->time;
++  recv.rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
++  recv.sample = INTEGRATOR_STATE(state, path, sample);
++  recv.frame_gen = curr_gen;
++  receivers[pixel_index] = recv;
++}
++
++/* Classify bounce-1 secondary surface hit x_s right AFTER bounce-1 direct-MIS emission and
++ * termination, and BEFORE bounce-1 NEE direct light & bounce-2 continuation.
++ * - Reconnectable pure Lambertian diffuse opaque triangle whose shader graph is proven
++ *   direction-independent (not SHADER_ALBEDO_VIEW_DEPENDENT): captures (x_s, n_s, obj_s, prim_s)
++ *   and upgrades CANDIDATE -> CAPTURE.
++ * - View-dependent shader graphs (Layer Weight, Fresnel, Camera, Incoming/Backfacing, Light Path,
++ *   Reflection/Camera/Window texco, OSL, etc.) or glossy/microfacet/Oren-Nayar/sheen/velvet/
++ *   mirror/glass/transparent/volume/hair/BSSRDF closures: upgrades CANDIDATE -> FALLBACK so
++ *   standard Cycles resolves view-dependent scattering untouched while pixel keeps valid empty
++ *   M=1, W=0 for the Lambertian sub-integrand. */
++ccl_device_inline void albedo_restir_gi_on_bounce1(KernelGlobals kg,
++                                                   IntegratorState state,
++                                                   const ccl_private ShaderData *sd)
++{
++  if (!kernel_data.integrator.use_albedo_restir_gi) {
++    return;
++  }
++  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
++  if ((path_flag & PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE) == 0u) {
++    return;
++  }
++
++  bool reconnectable = (INTEGRATOR_STATE(state, path, bounce) == 1) &&
++                       (INTEGRATOR_STATE(state, path, transparent_bounce) == 0) &&
++                       ((sd->type & PRIMITIVE_TRIANGLE) != 0) &&
++                       ((sd->flag & (SD_TRANSPARENT | SD_RAY_PORTAL | SD_BSSRDF | SD_HOLDOUT |
++                                     SD_BSDF_HAS_TRANSMISSION | SD_HAS_ONLY_VOLUME)) == 0) &&
++                       ((kernel_data_fetch(shaders, sd->shader & SHADER_MASK).albedo_flags &
++                         SHADER_ALBEDO_VIEW_DEPENDENT) == 0);
++
++#  ifdef __VOLUME__
++  if (reconnectable && kernel_data.integrator.use_volumes &&
++      !integrator_state_volume_stack_is_empty(kg, state))
++  {
++    reconnectable = false;
++  }
++#  endif
++
++  if (reconnectable) {
++    bool has_lambertian = false;
++    for (int i = 0; i < sd->num_closure; i++) {
++      const ccl_private ShaderClosure *sc = &sd->closure[i];
++      if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
++        continue;
++      }
++      if (sc->sample_weight <= 0.0f && is_zero(sc->weight)) {
++        continue;
++      }
++      /* Only pure Lambertian diffuse closures have strictly direction-independent outgoing
++       * radiance L_o(x_s) across shifted receiver directions. Any glossy, microfacet,
++       * Oren-Nayar (roughness > 0), sheen, velvet, toon, translucent, or singular closure has
++       * view-dependent scattering and must route through the unbiased fallback. */
++      const bool is_lambertian =
++          (sc->type == CLOSURE_BSDF_DIFFUSE_ID) ||
++          (sc->type == CLOSURE_BSDF_OREN_NAYAR_ID &&
++           ((const ccl_private OrenNayarBsdf *)sc)->param.b <= 0.0f);
++      if (!is_lambertian) {
++        reconnectable = false;
++        break;
++      }
++      has_lambertian = true;
++    }
++    if (!has_lambertian) {
++      reconnectable = false;
++    }
++  }
++
++  ccl_global AlbedoRestirGiSample *samples = kernel_integrator_state.albedo_restir_gi_samples;
++  const uint32_t pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
++  const uint32_t num_pixels = uint32_t(max(0, kernel_data.integrator.albedo_restir_gi_width)) *
++                              uint32_t(max(0, kernel_data.integrator.albedo_restir_gi_height));
++
++  if (reconnectable && samples != nullptr && pixel_index < num_pixels) {
++    /* Orient geometric normal toward the incoming bounce-1 ray origin. */
++    const float3 ns = (dot(sd->Ng, sd->wi) >= 0.0f) ? sd->Ng : -sd->Ng;
++    ccl_global AlbedoRestirGiSample *sample = &samples[pixel_index];
++    sample->x_s_x = sd->P.x;
++    sample->x_s_y = sd->P.y;
++    sample->x_s_z = sd->P.z;
++    sample->n_s_oct = albedo_restir_gi_pack_oct(ns);
++    sample->obj_s = sd->object;
++    sample->prim_s = sd->prim;
++    sample->flags |= kAlbedoRestirGiFlagSampleValid;
++
++    INTEGRATOR_STATE_WRITE(state, path, flag) =
++        (path_flag & ~PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE) | PATH_RAY_ALBEDO_RESTIR_GI_CAPTURE;
++
++    if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
++      /* Diffuse indirect pass will be written by the final ReSTIR GI resolve pass;
++       * rescale pass_glossy_weight for any remaining non-diffuse residual. */
++      const Spectrum old_diff = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
++      const Spectrum old_glossy = INTEGRATOR_STATE(state, path, pass_glossy_weight);
++      INTEGRATOR_STATE_WRITE(state, path, pass_diffuse_weight) = zero_spectrum();
++      INTEGRATOR_STATE_WRITE(state, path, pass_glossy_weight) = safe_divide(
++          old_glossy, one_spectrum() - old_diff);
++    }
++  }
++  else {
++    INTEGRATOR_STATE_WRITE(state, path, flag) =
++        (path_flag & ~PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE) | PATH_RAY_ALBEDO_RESTIR_GI_FALLBACK;
++  }
++}
++
++/* --------------------------------------------------------------------
++ * Dedicated Lightweight Metal Compute Pass:
++ * Exact Ray Offset, MetalRT Visibility, Receiver BSDF, and Unbiased Pairwise MIS Resampling.
++ */
++
++ccl_device_inline float3 albedo_restir_gi_ray_offset(KernelGlobals kg,
++                                                     const float3 x_v,
++                                                     const float3 Ng_v,
++                                                     const int obj_v,
++                                                     const int prim_v,
++                                                     const bool is_motion_tri,
++                                                     const float ray_time,
++                                                     const float3 ray_D)
++{
++  if (obj_v == OBJECT_NONE || prim_v == PRIM_NONE) {
++    return ray_offset(x_v, Ng_v);
++  }
++
++  float3 verts[3];
++  if (!is_motion_tri) {
++    triangle_vertices(kg, obj_v, prim_v, verts);
++  }
++  else {
++    motion_triangle_vertices(kg, obj_v, prim_v, ray_time, verts);
++  }
++
++  float3 local_P = x_v;
++  float3 local_D = ray_D;
++  const uint obj_flag = kernel_data_fetch(object_flag, obj_v);
++  if (!(obj_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
++    Transform itfm;
++    object_fetch_transform_motion_test(kg, obj_v, ray_time, &itfm);
++    local_P = transform_point(&itfm, local_P);
++    local_D = transform_direction(&itfm, local_D);
++  }
++
++  if (ray_triangle_intersect_self(local_P, local_D, verts)) {
++    return x_v;
++  }
++  return ray_offset(x_v, Ng_v);
++}
++
++/* Exact MetalRT diffuse-visibility test between primary vertex x_from and secondary vertex x_to,
++ * matching Cycles' integrate_surface_ray_offset and self-primitive exclusion on both endpoints. */
++ccl_device_inline bool albedo_restir_gi_visible(KernelGlobals kg,
++                                                const float3 x_from,
++                                                const float3 Ng_from,
++                                                const int obj_from,
++                                                const int prim_from,
++                                                const bool is_motion_from,
++                                                const float ray_time,
++                                                const float3 x_to,
++                                                const float3 n_to,
++                                                const int obj_to,
++                                                const int prim_to)
++{
++  if (kernel_data.bvh.bvh_layout == BVH_LAYOUT_NONE) {
++    return true;
++  }
++
++  float3 raw_D = zero_float3();
++  float raw_dist = 0.0f;
++  if (!albedo_restir_gi_safe_dir_len(x_to - x_from, &raw_D, &raw_dist)) {
++    return false;
++  }
++
++  const float3 P0 = albedo_restir_gi_ray_offset(
++      kg, x_from, Ng_from, obj_from, prim_from, is_motion_from, ray_time, raw_D);
++  const float3 P1 = ray_offset(x_to, n_to);
++  float3 D = zero_float3();
++  float dist = 0.0f;
++  if (!albedo_restir_gi_safe_dir_len(P1 - P0, &D, &dist) || dot(D, raw_D) <= 0.0f) {
++    return false;
++  }
++
++  Ray ray ccl_optional_struct_init;
++  ray.P = P0;
++  ray.D = D;
++  ray.tmin = 0.0f;
++  ray.tmax = dist;
++  ray.time = ray_time;
++#  ifdef __RAY_DIFFERENTIALS__
++  ray.dP = 0.0f;
++  ray.dD = 0.0f;
++#  endif
++  ray.self.object = obj_from;
++  ray.self.prim = prim_from;
++  ray.self.light_object = obj_to;
++  ray.self.light_prim = prim_to;
++
++  return !scene_intersect_shadow(kg, &ray, PATH_RAY_VISIBILITY_DIFFUSE);
++}
++
++/* Exact Cycles Lambertian / Fujii Oren-Nayar diffuse BSDF * cos(theta_i), with T_0 baked in. */
++ccl_device_inline float3 albedo_restir_gi_eval_receiver_bsdf(
++    const ccl_private AlbedoRestirGiReceiver *recv, const float3 n_v, const float3 wo)
++{
++  const float3 ng_v = albedo_restir_gi_unpack_oct(recv->ng_v_oct);
++  if (dot(ng_v, wo) <= 0.0f) {
++    return zero_float3();
++  }
++  const float nl = dot(n_v, wo);
++  if (!(nl > 0.0f)) {
++    return zero_float3();
++  }
++
++  float dw_r = 0.0f;
++  float dw_g = 0.0f;
++  albedo_restir_gi_unpack_half2(recv->diff_rg, &dw_r, &dw_g);
++  const float dw_b = albedo_restir_gi_f16_to_f32(uint16_t(recv->diff_b_rough & 0xFFFFu));
++  const float3 dw = make_float3(dw_r, dw_g, dw_b);
++
++  const uint32_t recv_flags = recv->on_ms_b_flags >> 16u;
++  if ((recv_flags & kAlbedoRestirGiRecvHasOrenNayar) == 0u) {
++    return dw * (nl * M_1_PI_F);
++  }
++
++  const float sigma = saturatef(
++      albedo_restir_gi_f16_to_f32(uint16_t(recv->diff_b_rough >> 16u)));
++  const float a = 1.0f / (M_PI_F + sigma * (M_PI_2_F - 2.0f / 3.0f));
++  const float b = sigma * a;
++
++  const float3 wi = albedo_restir_gi_unpack_oct(recv->wi_v_oct);
++  const float nv = fmaxf(dot(n_v, wi), 0.0f);
++  float t = dot(wo, wi) - nl * nv;
++  if (t > 0.0f) {
++    t /= fmaxf(nl, nv) + FLT_MIN;
++  }
++  const float single_scatter = a + b * t;
++  const float El = a * M_PI_F + b * bsdf_oren_nayar_G(nl);
++
++  float ms_r = 0.0f;
++  float ms_g = 0.0f;
++  albedo_restir_gi_unpack_half2(recv->on_ms_rg, &ms_r, &ms_g);
++  const float ms_b = albedo_restir_gi_f16_to_f32(uint16_t(recv->on_ms_b_flags & 0xFFFFu));
++  const float3 ms = make_float3(ms_r, ms_g, ms_b) * (1.0f - El);
++
++  return nl * (dw * single_scatter + ms);
++}
++
++ccl_device_forceinline float albedo_restir_gi_lum(const float3 rgb)
++{
++  return 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
++}
++
++/* Reservoir packing (exact 64-byte AlbedoRestirGiReservoir layout, zero FP16 HDR clipping):
++ * - Lo.x, Lo.y, Lo.z are stored in full IEEE-754 FP32 inside (Lo_rg, Lo_b_M, target_pdf).
++ * - frame_gen packs: low 16 bits = generation tag [1..0xFFF0] (0 = invalid/inactive),
++ *                    high 16 bits = M (14 bits) | HasSample (bit 14) | Shiftable (bit 15). */
++ccl_device_forceinline float3 albedo_restir_gi_unpack_res_Lo(
++    const ccl_private AlbedoRestirGiReservoir *r)
++{
++  return make_float3(as_type<float>(r->Lo_rg), as_type<float>(r->Lo_b_M), r->target_pdf);
++}
++
++ccl_device_forceinline uint32_t albedo_restir_gi_unpack_res_gen(
++    const ccl_private AlbedoRestirGiReservoir *r)
++{
++  return r->frame_gen & kAlbedoRestirGiResGenMask;
++}
++
++ccl_device_forceinline uint32_t albedo_restir_gi_unpack_res_M(
++    const ccl_private AlbedoRestirGiReservoir *r)
++{
++  return (r->frame_gen >> 16u) & kAlbedoRestirGiResMMask;
++}
++
++ccl_device_forceinline bool albedo_restir_gi_res_has_sample(
++    const ccl_private AlbedoRestirGiReservoir *r)
++{
++  return ((r->frame_gen >> 16u) & kAlbedoRestirGiResHasSample) != 0u && (r->W > 0.0f) &&
++         isfinite_safe(r->W);
++}
++
++ccl_device_forceinline bool albedo_restir_gi_res_shiftable(
++    const ccl_private AlbedoRestirGiReservoir *r)
++{
++  return ((r->frame_gen >> 16u) & kAlbedoRestirGiResShiftable) != 0u &&
++         albedo_restir_gi_res_has_sample(r);
++}
++
++ccl_device_forceinline void albedo_restir_gi_pack_res_Lo_gen_M(
++    ccl_private AlbedoRestirGiReservoir *r,
++    const float3 Lo,
++    const uint32_t frame_gen,
++    const uint32_t M,
++    const bool has_sample,
++    const bool shiftable)
++{
++  const float lo_r = fmaxf(isfinite_safe(Lo.x) ? Lo.x : 0.0f, 0.0f);
++  const float lo_g = fmaxf(isfinite_safe(Lo.y) ? Lo.y : 0.0f, 0.0f);
++  const float lo_b = fmaxf(isfinite_safe(Lo.z) ? Lo.z : 0.0f, 0.0f);
++  r->Lo_rg = as_type<uint32_t>(lo_r);
++  r->Lo_b_M = as_type<uint32_t>(lo_g);
++  r->target_pdf = lo_b;
++  const uint32_t hi = (min(M, kAlbedoRestirGiResMMask) & kAlbedoRestirGiResMMask) |
++                      (has_sample ? kAlbedoRestirGiResHasSample : 0u) |
++                      ((has_sample && shiftable) ? kAlbedoRestirGiResShiftable : 0u);
++  r->frame_gen = (frame_gen & kAlbedoRestirGiResGenMask) | (hi << 16u);
++}
++
++/* Evaluate demodulated (unit-albedo) irradiance target PDF p_hat(x_v, y) together with scale-free
++ * endpoint distance and secondary cosine cos_s = dot(n_s, -w).
++ * Canonical validity depends ONLY on p_hat > 0 (never on 1/r^2 or cos_s thresholds), so valid
++ * canonical paths are NEVER dropped at large scene scales or grazing secondary hits. */
++ccl_device_inline bool albedo_restir_gi_eval_target(const float3 x_v,
++                                                    const float3 n_v,
++                                                    const float3 ng_v,
++                                                    const bool check_ng,
++                                                    const float3 x_s,
++                                                    const float3 n_s,
++                                                    const float3 Lo,
++                                                    const bool valid,
++                                                    ccl_private float *out_phat,
++                                                    ccl_private float *out_dist,
++                                                    ccl_private float *out_cos_s)
++{
++  *out_phat = 0.0f;
++  *out_dist = 0.0f;
++  *out_cos_s = 0.0f;
++  if (!valid) {
++    return false;
++  }
++  float3 w = zero_float3();
++  float dist = 0.0f;
++  if (!albedo_restir_gi_safe_dir_len(x_s - x_v, &w, &dist)) {
++    return false;
++  }
++  if (check_ng && dot(ng_v, w) <= 0.0f) {
++    return false;
++  }
++  const float cos_v = dot(n_v, w);
++  if (!(cos_v > 0.0f)) {
++    return false;
++  }
++  const float l = albedo_restir_gi_lum(Lo);
++  if (!(l > 0.0f) || !isfinite_safe(l)) {
++    return false;
++  }
++  const float phat = l * (cos_v * M_1_PI_F);
++  if (!(phat > 0.0f) || !isfinite_safe(phat)) {
++    return false;
++  }
++  *out_phat = phat;
++  *out_dist = dist;
++  *out_cos_s = dot(n_s, -w);
++  return true;
++}
++
++/* Dimensionless, strictly scale-invariant solid-angle reconnection Jacobian:
++ *   J_{src -> dst} = (cos_s_dst / cos_s_src) * (dist_src / dist_dst)^2.
++ * Both endpoints enforce symmetric cos_s and Jacobian thresholds (J_MIN * J_MAX == 1) so the
++ * shift mapping T_{src -> dst} is a strict bijection on its shiftable domain. */
++ccl_device_inline bool albedo_restir_gi_shift_jacobian(const float dist_src,
++                                                       const float cos_s_src,
++                                                       const float dist_dst,
++                                                       const float cos_s_dst,
++                                                       ccl_private float *out_J)
++{
++  *out_J = 0.0f;
++  if (!(cos_s_src > ALBEDO_RESTIR_GI_COS_S_MIN) || !(cos_s_dst > ALBEDO_RESTIR_GI_COS_S_MIN) ||
++      !(dist_src > 0.0f) || !(dist_dst > 0.0f) || !isfinite_safe(dist_src) ||
++      !isfinite_safe(dist_dst))
++  {
++    return false;
++  }
++  const float dist_ratio = dist_src / dist_dst;
++  if (!isfinite_safe(dist_ratio)) {
++    return false;
++  }
++  const float J = (cos_s_dst / cos_s_src) * (dist_ratio * dist_ratio);
++  if (!isfinite_safe(J) || J < ALBEDO_RESTIR_GI_J_MIN || J > ALBEDO_RESTIR_GI_J_MAX) {
++    return false;
++  }
++  *out_J = J;
++  return true;
++}
++
++/* Main Apple-M3 dedicated compute kernel entry point:
++ *   pass_mode 0: Temporal reuse (gi_samples + gi_prev -> gi_curr)
++ *   pass_mode 1: Coarse spatial Pairwise MIS gather (gi_curr -> gi_prev scratch; gi_curr intact!)
++ *   pass_mode 2: Spatial Pairwise MIS + final visibility + exact BSDF resolve (gi_curr -> film)
++ *   pass_mode 3: Fine spatial Pairwise MIS + final visibility + exact BSDF resolve
++ *                (gi_prev scratch -> film; gi_curr stays clean for next frame's temporal reuse!) */
++ccl_device void albedo_restir_gi_resample_pass(KernelGlobals kg,
++                                               ccl_global float *ccl_restrict render_buffer,
++                                               const int width,
++                                               const int height,
++                                               const int pass_mode,
++                                               const uint32_t pass_gen,
++                                               const uint32_t prev_expected_gen,
++                                               const int spatial_k,
++                                               const float spatial_radius,
++                                               const int max_m,
++                                               const uint32_t rng_seed,
++                                               const int pixel_index)
++{
++  const int num_pixels = width * height;
++  if (pixel_index < 0 || pixel_index >= num_pixels || width <= 0 || height <= 0) {
++    return;
++  }
++
++  const ccl_global AlbedoRestirGiSample *samples =
++      kernel_integrator_state.albedo_restir_gi_samples;
++  const ccl_global AlbedoRestirGiReceiver *receivers =
++      kernel_integrator_state.albedo_restir_gi_receivers;
++  ccl_global AlbedoRestirGiReservoir *prev_buf =
++      kernel_integrator_state.albedo_restir_gi_prev_reservoirs;
++  ccl_global AlbedoRestirGiReservoir *curr_buf =
++      kernel_integrator_state.albedo_restir_gi_curr_reservoirs;
++  if (samples == nullptr || receivers == nullptr || prev_buf == nullptr || curr_buf == nullptr) {
++    return;
++  }
++
++  const AlbedoRestirGiReceiver recv = receivers[pixel_index];
++  const bool pixel_active = (recv.frame_gen == pass_gen && pass_gen != 0u);
++
++  if (!pixel_active) {
++    /* Stamp frame_gen = 0 on output reservoir so sky/glass/mirror pixels never leak history. */
++    if (pass_mode == 0) {
++      curr_buf[pixel_index].frame_gen = 0u;
++    }
++    else if (pass_mode == 1) {
++      prev_buf[pixel_index].frame_gen = 0u;
++    }
++    return;
++  }
++
++  const int px = pixel_index % width;
++  const int py = pixel_index / width;
++  const float3 ng_v = albedo_restir_gi_unpack_oct(recv.ng_v_oct);
++  const bool is_motion_v = ((recv.on_ms_b_flags >> 16u) & kAlbedoRestirGiRecvMotionTri) != 0u;
++
++  uint32_t rng_state = albedo_restir_gi_hash32(
++      uint32_t(pixel_index) ^ albedo_restir_gi_hash32(rng_seed ^ (uint32_t(pass_mode) * 0x9e3779b9u) ^
++                                                      (pass_gen * 0x85ebca6bu)));
++
++  /* ------------------------------------------------------------------
++   * Pass Mode 0: Build Initial GI Reservoir + Cross-Frame Temporal Reuse (M <= max_m).
++   */
++  if (pass_mode == 0) {
++    const AlbedoRestirGiSample s = samples[pixel_index];
++    const float3 x_v = make_float3(s.x_v_x, s.x_v_y, s.x_v_z);
++    const float3 n_v = albedo_restir_gi_unpack_oct(s.n_v_oct);
++    const float depth_v = s.depth_v;
++
++    const bool has_init_hit = ((s.flags & kAlbedoRestirGiFlagSampleValid) != 0u) &&
++                              (s.pdf > 0.0f) && isfinite_safe(s.pdf);
++    const float3 init_xs = make_float3(s.x_s_x, s.x_s_y, s.x_s_z);
++    const float3 init_ns = albedo_restir_gi_unpack_oct(s.n_s_oct);
++    const float3 init_Lo = make_float3(fmaxf(isfinite_safe(s.Lo_r) ? s.Lo_r : 0.0f, 0.0f),
++                                       fmaxf(isfinite_safe(s.Lo_g) ? s.Lo_g : 0.0f, 0.0f),
++                                       fmaxf(isfinite_safe(s.Lo_b) ? s.Lo_b : 0.0f, 0.0f));
++
++    float p_q_yq = 0.0f;
++    float d_q_yq = 0.0f;
++    float cos_s_q_yq = 0.0f;
++    const bool yq_ok = albedo_restir_gi_eval_target(x_v,
++                                                    n_v,
++                                                    ng_v,
++                                                    true,
++                                                    init_xs,
++                                                    init_ns,
++                                                    init_Lo,
++                                                    has_init_hit,
++                                                    &p_q_yq,
++                                                    &d_q_yq,
++                                                    &cos_s_q_yq);
++    const bool yq_shiftable = yq_ok && (cos_s_q_yq > ALBEDO_RESTIR_GI_COS_S_MIN);
++    const float init_W = yq_ok ? (1.0f / s.pdf) : 0.0f;
++
++    /* Default output: fresh 1-sample reservoir (always M = 1 even when bounce-1 hit sky/mirror!). */
++    AlbedoRestirGiReservoir out_res;
++    out_res.x_s_x = init_xs.x;
++    out_res.x_s_y = init_xs.y;
++    out_res.x_s_z = init_xs.z;
++    out_res.n_s_oct = s.n_s_oct;
++    out_res.x_v_x = x_v.x;
++    out_res.x_v_y = x_v.y;
++    out_res.x_v_z = x_v.z;
++    out_res.n_v_oct = s.n_v_oct;
++    out_res.W = init_W;
++    out_res.depth_v = depth_v;
++    out_res.obj_s = s.obj_s;
++    out_res.prim_s = s.prim_s;
++    albedo_restir_gi_pack_res_Lo_gen_M(
++        &out_res, yq_ok ? init_Lo : zero_float3(), pass_gen, 1u, yq_ok, yq_shiftable);
++
++    /* Attempt temporal reprojection from previous frame if valid & enabled. */
++    if (kernel_data.integrator.albedo_restir_gi_has_prev && prev_expected_gen != 0u && max_m > 1) {
++      const ProjectionTransform prev_w2ndc = kernel_data.albedo_restir_gi_prev_world_to_ndc;
++      const float3 prev_ndc = transform_perspective(&prev_w2ndc, x_v);
++      if (isfinite_safe(prev_ndc.x) && isfinite_safe(prev_ndc.y) && prev_ndc.x >= 0.0f &&
++          prev_ndc.x < 1.0f && prev_ndc.y >= 0.0f && prev_ndc.y < 1.0f)
++      {
++        const int prev_x = clamp(int(prev_ndc.x * float(width)), 0, width - 1);
++        const int prev_y = clamp(int(prev_ndc.y * float(height)), 0, height - 1);
++        const AlbedoRestirGiReservoir prev_r = prev_buf[prev_y * width + prev_x];
++        const uint32_t prev_M_raw = albedo_restir_gi_unpack_res_M(&prev_r);
++
++        if (albedo_restir_gi_unpack_res_gen(&prev_r) ==
++                (prev_expected_gen & kAlbedoRestirGiResGenMask) &&
++            prev_M_raw > 0u && depth_v > 0.0f && prev_r.depth_v > 0.0f &&
++            fabsf(prev_r.depth_v - depth_v) < ALBEDO_RESTIR_GI_DEPTH_REL_MAX * depth_v)
++        {
++          const float3 prev_xv = make_float3(prev_r.x_v_x, prev_r.x_v_y, prev_r.x_v_z);
++          const float3 prev_nv = albedo_restir_gi_unpack_oct(prev_r.n_v_oct);
++          if (dot(prev_nv, n_v) > ALBEDO_RESTIR_GI_NORMAL_DOT_MIN) {
++            /* Valid geometric temporal history! Combine with 1-neighbor Unbiased Pairwise MIS. */
++            const uint32_t c_prev_u = min(prev_M_raw, uint32_t(max(1, max_m - 1)));
++            const float c_prev = float(c_prev_u);
++            const float c_q = 1.0f;
++            const uint32_t m_out = min(c_prev_u + 1u, uint32_t(max_m));
++
++            const bool prev_shiftable = albedo_restir_gi_res_shiftable(&prev_r);
++            const float3 prev_xs = make_float3(prev_r.x_s_x, prev_r.x_s_y, prev_r.x_s_z);
++            const float3 prev_ns = albedo_restir_gi_unpack_oct(prev_r.n_s_oct);
++            const float3 prev_Lo = albedo_restir_gi_unpack_res_Lo(&prev_r);
++
++            float p_prev_yp = 0.0f, d_prev_yp = 0.0f, cos_s_prev_yp = 0.0f;
++            float p_q_yp = 0.0f, d_q_yp = 0.0f, cos_s_q_yp = 0.0f;
++            float w_prev = 0.0f;
++            if (prev_shiftable &&
++                albedo_restir_gi_eval_target(prev_xv,
++                                             prev_nv,
++                                             prev_nv,
++                                             false,
++                                             prev_xs,
++                                             prev_ns,
++                                             prev_Lo,
++                                             true,
++                                             &p_prev_yp,
++                                             &d_prev_yp,
++                                             &cos_s_prev_yp) &&
++                albedo_restir_gi_eval_target(x_v,
++                                             n_v,
++                                             ng_v,
++                                             true,
++                                             prev_xs,
++                                             prev_ns,
++                                             prev_Lo,
++                                             true,
++                                             &p_q_yp,
++                                             &d_q_yp,
++                                             &cos_s_q_yp))
++            {
++              float J = 0.0f;
++              if (albedo_restir_gi_shift_jacobian(
++                      d_prev_yp, cos_s_prev_yp, d_q_yp, cos_s_q_yp, &J))
++              {
++                const float denom = c_q * p_q_yp * J + c_prev * p_prev_yp;
++                const float m_prev = (denom > 0.0f) ? ((c_prev * p_prev_yp) / denom) : 0.0f;
++                const float cand_w = m_prev * p_q_yp * J * prev_r.W;
++                if (cand_w > 0.0f && isfinite_safe(cand_w)) {
++                  w_prev = cand_w;
++                }
++              }
++            }
++
++            /* Canonical Pairwise MIS weight m_0(y_q). If y_q is non-shiftable or rejected by the
++             * symmetric shift test, prev has zero shift probability so m_0 remains strictly 1.0. */
++            float m_0 = 1.0f;
++            if (yq_shiftable) {
++              float p_prev_yq = 0.0f, d_prev_yq = 0.0f, cos_s_prev_yq = 0.0f;
++              if (albedo_restir_gi_eval_target(prev_xv,
++                                               prev_nv,
++                                               prev_nv,
++                                               false,
++                                               init_xs,
++                                               init_ns,
++                                               init_Lo,
++                                               true,
++                                               &p_prev_yq,
++                                               &d_prev_yq,
++                                               &cos_s_prev_yq))
++              {
++                float J_p_to_q = 0.0f;
++                if (albedo_restir_gi_shift_jacobian(
++                        d_prev_yq, cos_s_prev_yq, d_q_yq, cos_s_q_yq, &J_p_to_q))
++                {
++                  const float J_q_to_p = 1.0f / J_p_to_q;
++                  bool vis_prev_yq = true;
++                  const float3 dv_prev = prev_xv - x_v;
++                  const float dv_max = fmaxf(
++                      fabsf(dv_prev.x), fmaxf(fabsf(dv_prev.y), fabsf(dv_prev.z)));
++                  if (dv_max > 1e-6f * fmaxf(depth_v, FLT_MIN)) {
++                    vis_prev_yq = albedo_restir_gi_visible(kg,
++                                                           prev_xv,
++                                                           prev_nv,
++                                                           OBJECT_NONE,
++                                                           PRIM_NONE,
++                                                           false,
++                                                           recv.ray_time,
++                                                           init_xs,
++                                                           init_ns,
++                                                           s.obj_s,
++                                                           s.prim_s);
++                  }
++                  if (vis_prev_yq) {
++                    const float denom = c_q * p_q_yq + c_prev * p_prev_yq * J_q_to_p;
++                    m_0 = (denom > 0.0f) ? ((c_q * p_q_yq) / denom) : 1.0f;
++                  }
++                }
++              }
++            }
++
++            const float w_0 = yq_ok ? (m_0 * p_q_yq * init_W) : 0.0f;
++            const bool w_0_finite = (w_0 > 0.0f) && isfinite_safe(w_0);
++            const bool w_0_overflow = yq_ok && (m_0 > 0.0f) && (w_0 > 0.0f) && !isfinite_safe(w_0);
++            const float w_sum = w_prev + (w_0_finite ? w_0 : 0.0f);
++
++            bool chose_prev = false;
++            if (w_prev > 0.0f && w_0_finite && isfinite_safe(w_sum)) {
++              chose_prev = (albedo_restir_gi_rand_f32(&rng_state) * w_sum < w_prev);
++            }
++            else if (w_prev > 0.0f && !w_0_overflow) {
++              chose_prev = true;
++            }
++
++            if (chose_prev) {
++              /* Verify exact visibility at current x_v whenever temporal candidate wins!
++               * On occlusion, W becomes 0 while m_out is preserved (zero survivorship bias). */
++              const bool vis_q = albedo_restir_gi_visible(kg,
++                                                          x_v,
++                                                          ng_v,
++                                                          recv.obj_v,
++                                                          recv.prim_v,
++                                                          is_motion_v,
++                                                          recv.ray_time,
++                                                          prev_xs,
++                                                          prev_ns,
++                                                          prev_r.obj_s,
++                                                          prev_r.prim_s);
++              if (vis_q && p_q_yp > 0.0f && isfinite_safe(w_sum)) {
++                out_res.x_s_x = prev_xs.x;
++                out_res.x_s_y = prev_xs.y;
++                out_res.x_s_z = prev_xs.z;
++                out_res.n_s_oct = prev_r.n_s_oct;
++                out_res.W = w_sum / p_q_yp;
++                out_res.obj_s = prev_r.obj_s;
++                out_res.prim_s = prev_r.prim_s;
++                albedo_restir_gi_pack_res_Lo_gen_M(
++                    &out_res, prev_Lo, pass_gen, m_out, true, true);
++              }
++              else {
++                out_res.W = 0.0f;
++                albedo_restir_gi_pack_res_Lo_gen_M(
++                    &out_res, zero_float3(), pass_gen, m_out, false, false);
++              }
++            }
++            else if (yq_ok && m_0 > 0.0f &&
++                     (w_prev == 0.0f || w_0_overflow || !isfinite_safe(w_sum)))
++            {
++              out_res.W = m_0 * init_W;
++              albedo_restir_gi_pack_res_Lo_gen_M(
++                  &out_res, init_Lo, pass_gen, m_out, true, yq_shiftable);
++            }
++            else if (yq_ok && w_0_finite && p_q_yq > 0.0f && isfinite_safe(w_sum)) {
++              out_res.W = w_sum / p_q_yq;
++              albedo_restir_gi_pack_res_Lo_gen_M(
++                  &out_res, init_Lo, pass_gen, m_out, true, yq_shiftable);
++            }
++            else {
++              out_res.W = 0.0f;
++              albedo_restir_gi_pack_res_Lo_gen_M(
++                  &out_res, zero_float3(), pass_gen, m_out, false, false);
++            }
++          }
++        }
++      }
++    }
++
++    curr_buf[pixel_index] = out_res;
++    return;
++  }
++
++  /* ------------------------------------------------------------------
++   * Pass Mode 1 (Spatial Gather: curr -> prev scratch)
++   * Pass Mode 2 (Spatial Resolve: curr -> render_buffer)
++   * Pass Mode 3 (Spatial Resolve: prev scratch -> render_buffer)
++   */
++  const ccl_global AlbedoRestirGiReservoir *src_buf = (pass_mode == 3) ? prev_buf : curr_buf;
++  const AlbedoRestirGiReservoir q_res = src_buf[pixel_index];
++  if (albedo_restir_gi_unpack_res_gen(&q_res) != (pass_gen & kAlbedoRestirGiResGenMask)) {
++    if (pass_mode == 1) {
++      prev_buf[pixel_index].frame_gen = 0u;
++    }
++    return;
++  }
++
++  const float3 q_xv = make_float3(q_res.x_v_x, q_res.x_v_y, q_res.x_v_z);
++  const float3 q_nv = albedo_restir_gi_unpack_oct(q_res.n_v_oct);
++  const float q_depth = q_res.depth_v;
++  const uint32_t c_q_u = max(1u, albedo_restir_gi_unpack_res_M(&q_res));
++  const float c_q = float(c_q_u);
++
++  const bool q_has = albedo_restir_gi_res_has_sample(&q_res);
++  const float3 q_xs = make_float3(q_res.x_s_x, q_res.x_s_y, q_res.x_s_z);
++  const float3 q_ns = albedo_restir_gi_unpack_oct(q_res.n_s_oct);
++  const float3 q_Lo = albedo_restir_gi_unpack_res_Lo(&q_res);
++
++  float p_q_yq = 0.0f;
++  float d_q_yq = 0.0f;
++  float cos_s_q_yq = 0.0f;
++  const bool yq_ok = albedo_restir_gi_eval_target(
++      q_xv, q_nv, ng_v, true, q_xs, q_ns, q_Lo, q_has, &p_q_yq, &d_q_yq, &cos_s_q_yq);
++  const bool yq_shiftable = yq_ok && albedo_restir_gi_res_shiftable(&q_res) &&
++                            (cos_s_q_yq > ALBEDO_RESTIR_GI_COS_S_MIN);
++
++  /* Gather up to 8 valid geometric Poisson-disk neighbors (pure G-buffer test only!). */
++  const int K_req = clamp(spatial_k, 0, 8);
++  int nbr_indices[8];
++  float nbr_c[8];
++  int nbr_cnt = 0;
++  float M_s = 0.0f;
++
++  if (K_req > 0 && spatial_radius > 0.5f && q_depth > 0.0f) {
++    const float base_angle = albedo_restir_gi_rand_f32(&rng_state) * M_2PI_F;
++    const float sector = M_2PI_F / float(K_req);
++    for (int k = 0; k < K_req; ++k) {
++      const float u_ang = albedo_restir_gi_rand_f32(&rng_state);
++      const float u_rad = albedo_restir_gi_rand_f32(&rng_state);
++      const float angle = base_angle + (float(k) + u_ang) * sector;
++      const float radius = fmaxf(1.5f, sqrtf(u_rad) * spatial_radius);
++      const int nx = px + int(floorf(cosf(angle) * radius + 0.5f));
++      const int ny = py + int(floorf(sinf(angle) * radius + 0.5f));
++      if (nx < 0 || nx >= width || ny < 0 || ny >= height || (nx == px && ny == py)) {
++        continue;
++      }
++      const int ni = ny * width + nx;
++      /* Avoid duplicate neighbor picks inside the same ring. */
++      bool dup = false;
++      for (int j = 0; j < nbr_cnt; ++j) {
++        if (nbr_indices[j] == ni) {
++          dup = true;
++          break;
++        }
++      }
++      if (dup) {
++        continue;
++      }
++      const AlbedoRestirGiReservoir nr_check = src_buf[ni];
++      if (albedo_restir_gi_unpack_res_gen(&nr_check) != (pass_gen & kAlbedoRestirGiResGenMask)) {
++        continue;
++      }
++      if (nr_check.depth_v <= 0.0f ||
++          fabsf(nr_check.depth_v - q_depth) >= ALBEDO_RESTIR_GI_DEPTH_REL_MAX * q_depth)
++      {
++        continue;
++      }
++      const float3 nr_nv = albedo_restir_gi_unpack_oct(nr_check.n_v_oct);
++      if (dot(nr_nv, q_nv) <= ALBEDO_RESTIR_GI_NORMAL_DOT_MIN) {
++        continue;
++      }
++      const uint32_t ci_u = albedo_restir_gi_unpack_res_M(&nr_check);
++      if (ci_u == 0u) {
++        continue;
++      }
++      nbr_indices[nbr_cnt] = ni;
++      nbr_c[nbr_cnt] = float(ci_u);
++      M_s += float(ci_u);
++      ++nbr_cnt;
++    }
++  }
++
++  /* Unbiased Pairwise MIS resampling over valid geometric neighbors + canonical pixel q. */
++  float m_0_num = 0.0f;
++  float w_sum = 0.0f;
++  bool win_valid = false;
++  bool win_is_canonical = false;
++  bool win_shiftable = false;
++  float3 win_xs = zero_float3();
++  float3 win_ns = make_float3(0.0f, 0.0f, 1.0f);
++  uint32_t win_ns_oct = 0u;
++  float3 win_Lo = zero_float3();
++  float win_phat = 0.0f;
++  int32_t win_obj_s = OBJECT_NONE;
++  int32_t win_prim_s = PRIM_NONE;
++
++  for (int i = 0; i < nbr_cnt; ++i) {
++    const int ni = nbr_indices[i];
++    const AlbedoRestirGiReservoir nr = src_buf[ni];
++    const AlbedoRestirGiReceiver nrecv = receivers[ni];
++    const float3 n_xv = make_float3(nr.x_v_x, nr.x_v_y, nr.x_v_z);
++    const float3 n_nv = albedo_restir_gi_unpack_oct(nr.n_v_oct);
++    const float3 n_ngv = albedo_restir_gi_unpack_oct(nrecv.ng_v_oct);
++    const bool n_motion = ((nrecv.on_ms_b_flags >> 16u) & kAlbedoRestirGiRecvMotionTri) != 0u;
++    const float c_i = nbr_c[i];
++
++    /* (A) Neighbor candidate y_i shifted n_i -> q (skipped with weight 0 if non-shiftable). */
++    const bool n_shiftable = albedo_restir_gi_res_shiftable(&nr);
++    if (n_shiftable) {
++      const float3 n_xs = make_float3(nr.x_s_x, nr.x_s_y, nr.x_s_z);
++      const float3 n_ns = albedo_restir_gi_unpack_oct(nr.n_s_oct);
++      const float3 n_Lo = albedo_restir_gi_unpack_res_Lo(&nr);
++
++      float p_n_yi = 0.0f, d_n_yi = 0.0f, cos_s_n_yi = 0.0f;
++      float p_q_yi = 0.0f, d_q_yi = 0.0f, cos_s_q_yi = 0.0f;
++      if (albedo_restir_gi_eval_target(
++              n_xv, n_nv, n_ngv, true, n_xs, n_ns, n_Lo, true, &p_n_yi, &d_n_yi, &cos_s_n_yi) &&
++          albedo_restir_gi_eval_target(
++              q_xv, q_nv, ng_v, true, n_xs, n_ns, n_Lo, true, &p_q_yi, &d_q_yi, &cos_s_q_yi))
++      {
++        float J = 0.0f;
++        if (albedo_restir_gi_shift_jacobian(d_n_yi, cos_s_n_yi, d_q_yi, cos_s_q_yi, &J)) {
++          const float denom = c_q * p_q_yi * J + M_s * p_n_yi;
++          const float m_i = (denom > 0.0f) ? ((c_i * p_n_yi) / denom) : 0.0f;
++          const float w_i = m_i * p_q_yi * J * nr.W;
++          if (w_i > 0.0f && isfinite_safe(w_i)) {
++            w_sum += w_i;
++            if (albedo_restir_gi_rand_f32(&rng_state) * w_sum < w_i) {
++              win_valid = true;
++              win_is_canonical = false;
++              win_shiftable = true;
++              win_xs = n_xs;
++              win_ns = n_ns;
++              win_ns_oct = nr.n_s_oct;
++              win_Lo = n_Lo;
++              win_phat = p_q_yi;
++              win_obj_s = nr.obj_s;
++              win_prim_s = nr.prim_s;
++            }
++          }
++        }
++      }
++    }
++
++    /* (B) Canonical share m_0(y_q) for pair (q, n_i) with exact symmetric Jacobian & visibility.
++     * Non-shiftable canonical y_q keeps term = 1.0 across every neighbor (exact m_0 = 1.0). */
++    float term = 1.0f;
++    if (yq_shiftable) {
++      float p_n_yq = 0.0f, d_n_yq = 0.0f, cos_s_n_yq = 0.0f;
++      if (albedo_restir_gi_eval_target(
++              n_xv, n_nv, n_ngv, true, q_xs, q_ns, q_Lo, true, &p_n_yq, &d_n_yq, &cos_s_n_yq))
++      {
++        float J_n_to_q = 0.0f;
++        if (albedo_restir_gi_shift_jacobian(d_n_yq, cos_s_n_yq, d_q_yq, cos_s_q_yq, &J_n_to_q)) {
++          const float J_q_to_n = 1.0f / J_n_to_q;
++          if (albedo_restir_gi_visible(kg,
++                                       n_xv,
++                                       n_ngv,
++                                       nrecv.obj_v,
++                                       nrecv.prim_v,
++                                       n_motion,
++                                       nrecv.ray_time,
++                                       q_xs,
++                                       q_ns,
++                                       q_res.obj_s,
++                                       q_res.prim_s))
++          {
++            const float denom = c_q * p_q_yq + M_s * p_n_yq * J_q_to_n;
++            term = (denom > 0.0f) ? ((c_q * p_q_yq) / denom) : 1.0f;
++          }
++        }
++      }
++    }
++    m_0_num += c_i * term;
++  }
++
++  /* (C) Insert canonical candidate y_q. */
++  const float m_0 = (nbr_cnt > 0 && M_s > 0.0f) ? (m_0_num / M_s) : 1.0f;
++  const float w_nbr_sum = w_sum;
++  if (yq_ok) {
++    if (w_nbr_sum == 0.0f) {
++      if (m_0 > 0.0f) {
++        win_valid = true;
++        win_is_canonical = true;
++        win_shiftable = yq_shiftable;
++        win_xs = q_xs;
++        win_ns = q_ns;
++        win_ns_oct = q_res.n_s_oct;
++        win_Lo = q_Lo;
++        win_phat = p_q_yq;
++        win_obj_s = q_res.obj_s;
++        win_prim_s = q_res.prim_s;
++      }
++    }
++    else {
++      const float w_0 = m_0 * p_q_yq * q_res.W;
++      if (w_0 > 0.0f && isfinite_safe(w_0)) {
++        w_sum += w_0;
++        if (albedo_restir_gi_rand_f32(&rng_state) * w_sum < w_0) {
++          win_valid = true;
++          win_is_canonical = true;
++          win_shiftable = yq_shiftable;
++          win_xs = q_xs;
++          win_ns = q_ns;
++          win_ns_oct = q_res.n_s_oct;
++          win_Lo = q_Lo;
++          win_phat = p_q_yq;
++          win_obj_s = q_res.obj_s;
++          win_prim_s = q_res.prim_s;
++        }
++      }
++    }
++  }
++
++  /* (D) Final unbiased MetalRT visibility ray V(x_v, x_s) (skipped when canonical won!). */
++  float out_W = 0.0f;
++  if (win_valid) {
++    if (win_is_canonical) {
++      if (w_nbr_sum == 0.0f) {
++        out_W = m_0 * q_res.W;
++      }
++      else if (win_phat > 0.0f && w_sum > 0.0f && isfinite_safe(w_sum)) {
++        out_W = w_sum / win_phat;
++      }
++      else {
++        win_valid = false;
++      }
++    }
++    else if (win_phat > 0.0f && w_sum > 0.0f && isfinite_safe(w_sum)) {
++      const bool is_vis = albedo_restir_gi_visible(kg,
++                                                   q_xv,
++                                                   ng_v,
++                                                   recv.obj_v,
++                                                   recv.prim_v,
++                                                   is_motion_v,
++                                                   recv.ray_time,
++                                                   win_xs,
++                                                   win_ns,
++                                                   win_obj_s,
++                                                   win_prim_s);
++      if (is_vis) {
++        out_W = w_sum / win_phat;
++      }
++      else {
++        win_valid = false;
++      }
++    }
++    else {
++      win_valid = false;
++    }
++  }
++
++  if (pass_mode == 1) {
++    /* Write visibility-verified intermediate spatial reservoir into scratch prev_buf. */
++    const uint32_t m_out = min(c_q_u + uint32_t(M_s + 0.5f), kAlbedoRestirGiResMMask);
++    AlbedoRestirGiReservoir sp_out;
++    sp_out.x_s_x = win_xs.x;
++    sp_out.x_s_y = win_xs.y;
++    sp_out.x_s_z = win_xs.z;
++    sp_out.n_s_oct = win_ns_oct;
++    sp_out.x_v_x = q_xv.x;
++    sp_out.x_v_y = q_xv.y;
++    sp_out.x_v_z = q_xv.z;
++    sp_out.n_v_oct = q_res.n_v_oct;
++    sp_out.W = out_W;
++    sp_out.depth_v = q_depth;
++    sp_out.obj_s = win_obj_s;
++    sp_out.prim_s = win_prim_s;
++    albedo_restir_gi_pack_res_Lo_gen_M(
++        &sp_out, win_valid ? win_Lo : zero_float3(), pass_gen, m_out, win_valid, win_shiftable);
++    prev_buf[pixel_index] = sp_out;
++    return;
++  }
++
++  /* Pass Mode 2 / 3: Evaluate exact receiver diffuse/Oren-Nayar BSDF and accumulate into film. */
++  if (!win_valid || !(out_W > 0.0f) || render_buffer == nullptr) {
++    return;
++  }
++
++  float3 wo = zero_float3();
++  float wo_dist = 0.0f;
++  if (!albedo_restir_gi_safe_dir_len(win_xs - q_xv, &wo, &wo_dist)) {
++    return;
++  }
++  const float3 bsdf_cos = albedo_restir_gi_eval_receiver_bsdf(&recv, q_nv, wo);
++  const float3 contrib_rgb = make_float3(bsdf_cos.x * win_Lo.x * out_W,
++                                         bsdf_cos.y * win_Lo.y * out_W,
++                                         bsdf_cos.z * win_Lo.z * out_W);
++  Spectrum contrib = rgb_to_spectrum(contrib_rgb);
++  film_clamp_light(kg, &contrib, 1);
++  if (is_zero(contrib)) {
++    return;
++  }
++
++  ccl_global float *buffer = render_buffer +
++                             uint64_t(pixel_index) * kernel_data.film.pass_stride;
++  film_write_combined_pass(
++      kg, PATH_RAY_VISIBILITY_CAMERA, PATH_RAY_SURFACE_PASS, int(recv.sample), contrib, buffer);
++
++#  ifdef __PASSES__
++  if ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) &&
++      kernel_data.film.pass_diffuse_indirect != PASS_UNUSED)
++  {
++    film_write_pass_spectrum(buffer + kernel_data.film.pass_diffuse_indirect, contrib);
++  }
++#  endif
++}
++
++#endif /* __KERNEL_METAL__ && WITH_ALBEDO_RESTIR_GI */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/kernel/integrator/shade_surface.h b/intern/cycles/kernel/integrator/shade_surface.h
+index f74c0da7..aa2e13b1 100644
+--- a/intern/cycles/kernel/integrator/shade_surface.h
++++ b/intern/cycles/kernel/integrator/shade_surface.h
+@@ -110,6 +110,9 @@ CCL_NAMESPACE_END
+     defined(WITH_ALBEDO_RESTIR_TEMPORAL)
+ #  include "kernel/light/albedo_restir_di.h"
+ #endif
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++#  include "kernel/integrator/albedo_restir_gi_pass.h"
++#endif
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+@@ -765,6 +768,10 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+   }
+ 
+   /* Update throughput. */
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  const Spectrum gi_orig_throughput = INTEGRATOR_STATE(state, path, throughput);
++  const int gi_orig_bounce = INTEGRATOR_STATE(state, path, bounce);
++#endif
+   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
+ #if defined(WITH_ALBEDO_PRB) && defined(__KERNEL_METAL__)
+   if (kernel_data.integrator.albedo_prb_active == 2) {
+@@ -798,6 +805,11 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
+ 
+   path_state_next(kg, state, label, sd->flag);
+ 
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++  albedo_restir_gi_on_bounce0(
++      kg, state, sd, &bsdf_eval, bsdf_pdf, label, gi_orig_throughput, gi_orig_bounce);
++#endif
++
+   guiding_record_surface_bounce(kg,
+                                 state,
+                                 bsdf_weight,
+@@ -1426,6 +1438,12 @@ ccl_device int integrate_surface(KernelGlobals kg,
+     }
+ #endif
+ 
++#if defined(__KERNEL_METAL__) && defined(WITH_ALBEDO_RESTIR_GI)
++    if (native_primary_mode == 0) {
++      albedo_restir_gi_on_bounce1(kg, state, &sd);
++    }
++#endif
++
+     /* Direct light (skipped for mode 1 transparent pass-through; executed for mode 0 & mode 2). */
+     if (native_primary_mode != 1) {
+       PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
+diff --git a/intern/cycles/kernel/integrator/state.h b/intern/cycles/kernel/integrator/state.h
+index d05d5e5a..17812384 100644
+--- a/intern/cycles/kernel/integrator/state.h
++++ b/intern/cycles/kernel/integrator/state.h
+@@ -205,6 +205,12 @@ struct IntegratorStateGPU {
+   ccl_global AlbedoTemporalReservoir *albedo_restir_prev_reservoirs;
+   ccl_global AlbedoTemporalReservoir *albedo_restir_curr_reservoirs;
+ 
++  /* Opt-in spatiotemporal ReSTIR GI buffers (null when CYCLES_ALBEDO_RESTIR_GI is off). */
++  ccl_global AlbedoRestirGiSample *albedo_restir_gi_samples;
++  ccl_global AlbedoRestirGiReceiver *albedo_restir_gi_receivers;
++  ccl_global AlbedoRestirGiReservoir *albedo_restir_gi_prev_reservoirs;
++  ccl_global AlbedoRestirGiReservoir *albedo_restir_gi_curr_reservoirs;
++
+   /* Count number of kernels queued for specific shaders. */
+   ccl_global int *sort_key_counter[DEVICE_GPU_KERNEL_INTEGRATOR_NUM];
+ 
+diff --git a/intern/cycles/kernel/types.h b/intern/cycles/kernel/types.h
+index e67a6b8f..e802a6a3 100644
+--- a/intern/cycles/kernel/types.h
++++ b/intern/cycles/kernel/types.h
+@@ -280,6 +280,11 @@ enum PathRayFlag : uint32_t {
+ 
+   /* Path is actively recording a training suffix for the online hash-grid radiance cache. */
+   PATH_RAY_ALBEDO_NRC_TRAIN = (1U << 26U),
++
++  /* Path is participating in spatiotemporal ReSTIR GI bounce-1 capture or fallback. */
++  PATH_RAY_ALBEDO_RESTIR_GI_CANDIDATE = (1U << 27U),
++  PATH_RAY_ALBEDO_RESTIR_GI_CAPTURE = (1U << 28U),
++  PATH_RAY_ALBEDO_RESTIR_GI_FALLBACK = (1U << 29U),
+ };
+ 
+ // 8bit enum, just in case we need to move more variables in it
+@@ -1427,6 +1432,12 @@ struct ccl_align(16) KernelData {
+   uint32_t albedo_restir_frame_gen;
+   /* Dynamic previous-frame world-to-NDC transform for temporal ReSTIR-DI (0034). */
+   ProjectionTransform albedo_restir_prev_world_to_ndc;
++  /* Monotonic pass generation and previous-frame transform for spatiotemporal ReSTIR GI (0047). */
++  uint32_t albedo_restir_gi_frame_gen;
++  uint32_t albedo_restir_gi_pad0;
++  uint32_t albedo_restir_gi_pad1;
++  uint32_t albedo_restir_gi_pad2;
++  ProjectionTransform albedo_restir_gi_prev_world_to_ndc;
+ };
+ static_assert_align(KernelData, 16);
+ 
+@@ -1503,6 +1514,65 @@ static_assert_align(AlbedoTemporalReservoir, 16);
+ 
+ #endif /* CYCLES_ALBEDO_RESTIR_TEMPORAL_TYPES_DEFINED */
+ 
++/* Unbiased spatiotemporal ReSTIR GI structures (64 B aligned; allocated only when enabled). */
++#ifndef CYCLES_ALBEDO_RESTIR_GI_TYPES_DEFINED
++#  define CYCLES_ALBEDO_RESTIR_GI_TYPES_DEFINED
++
++struct ccl_align(16) AlbedoRestirGiSample {
++  float x_s_x, x_s_y, x_s_z;
++  uint32_t n_s_oct;
++  float Lo_r, Lo_g, Lo_b;
++  float pdf;
++  float x_v_x, x_v_y, x_v_z;
++  uint32_t n_v_oct;
++  int32_t obj_s;
++  int32_t prim_s;
++  uint32_t flags;
++  float depth_v;
++};
++static_assert(sizeof(AlbedoRestirGiSample) == 64, "AlbedoRestirGiSample must be 64 bytes");
++static_assert_align(AlbedoRestirGiSample, 16);
++
++struct ccl_align(16) AlbedoRestirGiReceiver {
++  float inv_s1;
++  uint32_t c_ratio_rg;
++  uint32_t c_ratio_b_other_r;
++  uint32_t other_gb;
++  uint32_t diff_rg;
++  uint32_t diff_b_rough;
++  uint32_t on_ms_rg;
++  uint32_t on_ms_b_flags;
++  uint32_t ng_v_oct;
++  uint32_t wi_v_oct;
++  int32_t obj_v;
++  int32_t prim_v;
++  float ray_time;
++  uint32_t rng_pixel;
++  uint32_t sample;
++  uint32_t frame_gen;
++};
++static_assert(sizeof(AlbedoRestirGiReceiver) == 64, "AlbedoRestirGiReceiver must be 64 bytes");
++static_assert_align(AlbedoRestirGiReceiver, 16);
++
++struct ccl_align(16) AlbedoRestirGiReservoir {
++  float x_s_x, x_s_y, x_s_z;
++  uint32_t n_s_oct;
++  float x_v_x, x_v_y, x_v_z;
++  uint32_t n_v_oct;
++  uint32_t Lo_rg;
++  uint32_t Lo_b_M;
++  float W;
++  float target_pdf;
++  float depth_v;
++  uint32_t frame_gen;
++  int32_t obj_s;
++  int32_t prim_s;
++};
++static_assert(sizeof(AlbedoRestirGiReservoir) == 64, "AlbedoRestirGiReservoir must be 64 bytes");
++static_assert_align(AlbedoRestirGiReservoir, 16);
++
++#endif /* CYCLES_ALBEDO_RESTIR_GI_TYPES_DEFINED */
++
+ /* Kernel data structures. */
+ 
+ struct KernelObject {
+@@ -1764,6 +1834,7 @@ static_assert_align(KernelParticle, 16);
+ 
+ enum KernelShaderAlbedoFlag : int {
+   SHADER_COMPACT_OPAQUE = (1 << 0),
++  SHADER_ALBEDO_VIEW_DEPENDENT = (1 << 1),
+ };
+ 
+ struct ccl_align(16) KernelCompactOpaqueShader {
+@@ -1941,6 +2012,8 @@ enum DeviceKernel : int {
+ 
+   DEVICE_KERNEL_PREFIX_SUM,
+ 
++  DEVICE_KERNEL_ALBEDO_RESTIR_GI_RESAMPLE,
++
+   DEVICE_KERNEL_NUM,
+ };
+ 
+diff --git a/intern/cycles/scene/integrator.cpp b/intern/cycles/scene/integrator.cpp
+index f0ae250b..88f640a7 100644
+--- a/intern/cycles/scene/integrator.cpp
++++ b/intern/cycles/scene/integrator.cpp
+@@ -560,6 +560,39 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
+                                   restir_temporal_env[0] != '\0' &&
+                                   restir_temporal_env[0] != '0' && !has_shadow_catcher);
+     kintegrator->use_albedo_restir_temporal = enable_temporal ? 1 : 0;
++
++    const char *restir_gi_env = std::getenv("CYCLES_ALBEDO_RESTIR_GI");
++    const bool request_restir_gi = (restir_gi_env != nullptr && restir_gi_env[0] == '1' &&
++                                    restir_gi_env[1] == '\0');
++    bool enable_restir_gi = false;
++#if defined(WITH_METAL) && defined(__APPLE__)
++    const char *prb_target = std::getenv("CYCLES_ALBEDO_PRB_TARGET");
++    const char *prb_grad = std::getenv("CYCLES_ALBEDO_PRB_GRAD_OUT");
++    const bool prb_active = (prb_target != nullptr && prb_target[0] != '\0' &&
++                             prb_grad != nullptr && prb_grad[0] != '\0');
++    enable_restir_gi = request_restir_gi && (device->info.type == DEVICE_METAL) && !prb_active &&
++                       scene->lightgroups.empty() && !has_shadow_catcher &&
++                       !use_adaptive_sampling && use_indirect_light && use_diffuse &&
++                       max_bounce >= 1 && max_diffuse_bounce >= 1 &&
++                       (sample_clamp_indirect == 0.0f);
++#endif
++    if (request_restir_gi) {
++      if (enable_restir_gi) {
++        LOG_INFO << "Enabling unbiased spatiotemporal ReSTIR GI on Metal";
++      }
++      else if (sample_clamp_indirect != 0.0f) {
++        LOG_INFO << "Disabling ReSTIR GI: requires unclamped indirect transport "
++                    "(sample_clamp_indirect == 0), falling back to ordinary Cycles tracing";
++      }
++      else {
++        LOG_INFO << "Unsupported ReSTIR GI configuration, using ordinary tracing";
++      }
++    }
++    kintegrator->use_albedo_restir_gi = enable_restir_gi ? 1 : 0;
++    if (enable_restir_gi) {
++      /* Keep NRC and legacy 0042 guiding disabled when ReSTIR GI owns indirect bounce-1+. */
++      kintegrator->use_albedo_nrc = 0;
++    }
+   }
+ 
+ #if defined(WITH_METAL) && defined(__APPLE__)
+diff --git a/intern/cycles/scene/shader.cpp b/intern/cycles/scene/shader.cpp
+index 8d47a5cf..8b32d7cc 100644
+--- a/intern/cycles/scene/shader.cpp
++++ b/intern/cycles/scene/shader.cpp
+@@ -725,6 +725,84 @@ static bool shader_extract_compact_opaque_principled(const Shader *shader,
+   return true;
+ }
+ 
++static bool shader_is_albedo_view_dependent(const Shader *shader, const bool use_osl)
++{
++  if (use_osl || !shader || !shader->graph) {
++    return true;
++  }
++  if (shader->has_light_path_node || shader->has_surface_raytrace || shader->has_time_dependency ||
++      shader->has_surface_bssrdf || shader->has_bssrdf_bump || shader->has_bump_from_surface ||
++      shader->has_bump_from_displacement)
++  {
++    return true;
++  }
++
++  for (ShaderNode *node : shader->graph->nodes) {
++    if (!node) {
++      continue;
++    }
++    if (node->special_type == SHADER_SPECIAL_TYPE_OSL ||
++        node->special_type == SHADER_SPECIAL_TYPE_LIGHT_PATH ||
++        node->special_type == SHADER_SPECIAL_TYPE_SCENE_TIME)
++    {
++      return true;
++    }
++
++    const NodeType *type = node->type;
++    if (type == LayerWeightNode::get_node_type() || type == FresnelNode::get_node_type() ||
++        type == CameraNode::get_node_type() || type == LightPathNode::get_node_type() ||
++        type == LightFalloffNode::get_node_type() ||
++        type == AmbientOcclusionNode::get_node_type() || type == BevelNode::get_node_type() ||
++        type == RaycastNode::get_node_type() || type == WireframeNode::get_node_type() ||
++        type == RayPortalBsdfNode::get_node_type() || type == HairInfoNode::get_node_type() ||
++        type == SubsurfaceScatteringNode::get_node_type())
++    {
++      return true;
++    }
++
++    if (type == GeometryNode::get_node_type()) {
++      const ShaderOutput *incoming_out = node->output("Incoming");
++      const ShaderOutput *backfacing_out = node->output("Backfacing");
++      if ((incoming_out && !incoming_out->links.empty()) ||
++          (backfacing_out && !backfacing_out->links.empty()))
++      {
++        return true;
++      }
++    }
++    else if (type == TextureCoordinateNode::get_node_type()) {
++      const ShaderOutput *refl_out = node->output("Reflection");
++      const ShaderOutput *cam_out = node->output("Camera");
++      const ShaderOutput *win_out = node->output("Window");
++      if ((refl_out && !refl_out->links.empty()) || (cam_out && !cam_out->links.empty()) ||
++          (win_out && !win_out->links.empty()))
++      {
++        return true;
++      }
++    }
++    else if (type == VectorTransformNode::get_node_type()) {
++      const VectorTransformNode *vt = static_cast<const VectorTransformNode *>(node);
++      if (vt->get_convert_from() == NODE_VECTOR_TRANSFORM_CONVERT_SPACE_CAMERA ||
++          vt->get_convert_to() == NODE_VECTOR_TRANSFORM_CONVERT_SPACE_CAMERA)
++      {
++        return true;
++      }
++    }
++    else if (type == PrincipledBsdfNode::get_node_type()) {
++      const PrincipledBsdfNode *p = static_cast<const PrincipledBsdfNode *>(node);
++      const ShaderInput *coat_in = node->input("Coat Weight");
++      const ShaderInput *subsurf_in = node->input("Subsurface Weight");
++      if ((coat_in && coat_in->link != nullptr) || p->get_coat_weight() > CLOSURE_WEIGHT_CUTOFF ||
++          (subsurf_in && subsurf_in->link != nullptr) ||
++          p->get_subsurface_weight() > CLOSURE_WEIGHT_CUTOFF)
++      {
++        return true;
++      }
++    }
++  }
++
++  return false;
++}
++
+ void ShaderManager::device_update_post(Device *device,
+                                        DeviceScene *dscene,
+                                        Scene *scene,
+@@ -751,6 +829,7 @@ void ShaderManager::device_update_common(Device * /*device*/,
+   }
+ 
+   const bool build_compact_opaque = albedo_compact_opaque_enabled_from_env();
++  const bool osl_enabled = use_osl();
+   vector<KernelCompactOpaqueShader> compact_opaque_list;
+   if (build_compact_opaque) {
+     compact_opaque_list.reserve(scene->shaders.size());
+@@ -847,11 +926,14 @@ void ShaderManager::device_update_common(Device * /*device*/,
+     if (build_compact_opaque) {
+       KernelCompactOpaqueShader compact_entry;
+       if (shader_extract_compact_opaque_principled(shader, compact_entry)) {
+-        kshader->albedo_flags = SHADER_COMPACT_OPAQUE;
++        kshader->albedo_flags |= SHADER_COMPACT_OPAQUE;
+         kshader->compact_opaque_index = int(compact_opaque_list.size());
+         compact_opaque_list.push_back(compact_entry);
+       }
+     }
++    if (shader_is_albedo_view_dependent(shader, osl_enabled)) {
++      kshader->albedo_flags |= SHADER_ALBEDO_VIEW_DEPENDENT;
++    }
+     kshader++;
+ 
+     has_transparent_shadow |= (flag & SD_HAS_TRANSPARENT_SHADOW) != 0;

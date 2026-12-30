@@ -1,0 +1,2362 @@
+diff --git a/intern/cycles/device/CMakeLists.txt b/intern/cycles/device/CMakeLists.txt
+index e7bf339a..52cd752f 100644
+--- a/intern/cycles/device/CMakeLists.txt
++++ b/intern/cycles/device/CMakeLists.txt
+@@ -97,6 +97,8 @@ set(SRC_MULTI
+ set(SRC_METAL
+   metal/albedo_metalfx_denoiser.mm
+   metal/albedo_metalfx_denoiser.h
++  metal/albedo_residual_gpu.mm
++  metal/albedo_residual_gpu.h
+   metal/bvh.mm
+   metal/bvh.h
+   metal/device.mm
+diff --git a/intern/cycles/device/metal/albedo_residual_gpu.h b/intern/cycles/device/metal/albedo_residual_gpu.h
+new file mode 100644
+index 00000000..8b77bf45
+--- /dev/null
++++ b/intern/cycles/device/metal/albedo_residual_gpu.h
+@@ -0,0 +1,190 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++#if defined(__APPLE__) && (defined(WITH_METAL) || !defined(CCL_NAMESPACE_BEGIN))
++#  define ALBEDO_RESIDUAL_GPU_ENABLED 1
++#else
++#  define ALBEDO_RESIDUAL_GPU_ENABLED 0
++#endif
++
++#ifndef CCL_NAMESPACE_BEGIN
++#  define CCL_NAMESPACE_BEGIN namespace ccl {
++#  define CCL_NAMESPACE_END }
++#endif
++
++CCL_NAMESPACE_BEGIN
++
++static constexpr uint32_t kAlbedoResidualMagicV1 = 0x41524231u; /* "ARB1" legacy fd payload */
++static constexpr uint32_t kAlbedoResidualMagicV2 = 0x41524232u; /* "ARB2" GPU-resident control variate */
++static constexpr int kAlbedoResidualMaxLightgroups = 16;
++static constexpr int64_t kAlbedoResidualMaxPixels = 4194304;
++
++enum AlbedoResidualReqFlags : uint32_t {
++  ALBEDO_RESIDUAL_FLAG_NONE = 0u,
++  ALBEDO_RESIDUAL_FLAG_SAVE_GBUFFERS = 1u << 0,
++  ALBEDO_RESIDUAL_FLAG_ALLOW_ADAPTIVE = 1u << 1,
++  ALBEDO_RESIDUAL_FLAG_ALLOW_LIGHTGROUPS = 1u << 2,
++  ALBEDO_RESIDUAL_FLAG_PERSIST_SHM_COPY = 1u << 3,
++  ALBEDO_RESIDUAL_FLAG_CLEAR_GPU_CACHE = 1u << 4,
++};
++
++enum AlbedoResidualStatusFlags : uint32_t {
++  ALBEDO_RESIDUAL_STATUS_NONE = 0u,
++  ALBEDO_RESIDUAL_STATUS_FINALIZED = 1u << 0,
++  ALBEDO_RESIDUAL_STATUS_GPU_RESIDENT = 1u << 1,
++  ALBEDO_RESIDUAL_STATUS_GBUF_ACTIVE = 1u << 2,
++  ALBEDO_RESIDUAL_STATUS_ADAPTIVE_ACTIVE = 1u << 3,
++  ALBEDO_RESIDUAL_STATUS_LIGHTGROUP_SCALED = 1u << 4,
++  ALBEDO_RESIDUAL_STATUS_CACHE_HIT = 1u << 5,
++  ALBEDO_RESIDUAL_STATUS_EARLY_CONVERGED = 1u << 6,
++  ALBEDO_RESIDUAL_STATUS_CACHE_MISS = 1u << 7,
++};
++
++struct AlbedoResidualGpuParams {
++  int32_t width = 0;
++  int32_t height = 0;
++  int32_t pass_stride = 0;
++  int32_t total_samples = 0;
++  int32_t block_samples = 0;
++  int32_t first_sample = 0;
++  int32_t seed = 0;
++
++  int32_t x0 = 0;
++  int32_t y0 = 0;
++  int32_t x1 = 0;
++  int32_t y1 = 0;
++
++  /* Pass offsets within RenderBuffers (PASS_UNUSED == -1 when absent). */
++  int32_t pass_combined = -1;
++  int32_t pass_sample_count = -1;
++  int32_t pass_adaptive_aux_buffer = -1;
++  int32_t pass_denoising_albedo = -1;
++  int32_t pass_denoising_specular_albedo = -1;
++  int32_t pass_denoising_normal = -1;
++  int32_t pass_denoising_roughness = -1;
++  int32_t pass_denoising_depth = -1;
++  int32_t pass_emission = -1;
++
++  int32_t lightgroup_offsets[kAlbedoResidualMaxLightgroups] = {
++      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
++  uint32_t num_lightgroups = 0;
++
++  bool save_gbuf = false;
++  bool clear_cache_first = false;
++  bool shared_storage = false;
++  bool has_persisted_control = false;
++
++  uint64_t cache_key_lo = 0;
++  uint64_t cache_key_hi = 0;
++  uint64_t render_buffer_bytes = 0;
++};
++
++struct AlbedoResidualGpuResult {
++  uint32_t gpu_us = 0;
++  uint32_t cache_vram_kb = 0;
++  bool gbuf_active = false;
++  bool cache_hit = false;
++  bool cache_miss = false;
++  std::string error;
++};
++
++#if ALBEDO_RESIDUAL_GPU_ENABLED
++
++bool albedo_residual_gpu_has_entry(void *mtl_command_queue,
++                                   const AlbedoResidualGpuParams &params,
++                                   uint32_t *out_cache_vram_kb = nullptr);
++
++bool albedo_residual_gpu_capture_block(void *mtl_command_queue,
++                                       void *mtl_render_buffer,
++                                       const AlbedoResidualGpuParams &params,
++                                       AlbedoResidualGpuResult *out_result = nullptr);
++
++bool albedo_residual_gpu_capture_finalize(void *mtl_command_queue,
++                                          void *mtl_render_buffer,
++                                          const AlbedoResidualGpuParams &params,
++                                          AlbedoResidualGpuResult *out_result = nullptr,
++                                          float *optional_host_control_rgba_out = nullptr);
++
++bool albedo_residual_gpu_replay_apply(void *mtl_command_queue,
++                                      void *mtl_render_buffer,
++                                      const AlbedoResidualGpuParams &params,
++                                      AlbedoResidualGpuResult *out_result = nullptr,
++                                      const float *optional_host_control_rgba_in = nullptr);
++
++bool albedo_residual_gpu_mark_outside_roi_converged(void *mtl_command_queue,
++                                                    void *mtl_render_buffer,
++                                                    const AlbedoResidualGpuParams &params,
++                                                    AlbedoResidualGpuResult *out_result = nullptr);
++
++void albedo_residual_gpu_clear_cache(void *mtl_device_or_null = nullptr);
++
++#else
++
++inline bool albedo_residual_gpu_has_entry(void * /*mtl_command_queue*/,
++                                          const AlbedoResidualGpuParams & /*params*/,
++                                          uint32_t *out_cache_vram_kb = nullptr)
++{
++  if (out_cache_vram_kb) {
++    *out_cache_vram_kb = 0;
++  }
++  return false;
++}
++
++inline bool albedo_residual_gpu_capture_block(void * /*mtl_command_queue*/,
++                                              void * /*mtl_render_buffer*/,
++                                              const AlbedoResidualGpuParams & /*params*/,
++                                              AlbedoResidualGpuResult *out_result = nullptr)
++{
++  if (out_result) {
++    out_result->error = "Metal GPU residual control variate requires Apple Metal";
++  }
++  return false;
++}
++
++inline bool albedo_residual_gpu_capture_finalize(void * /*mtl_command_queue*/,
++                                                 void * /*mtl_render_buffer*/,
++                                                 const AlbedoResidualGpuParams & /*params*/,
++                                                 AlbedoResidualGpuResult *out_result = nullptr,
++                                                 float * /*optional_host_control_rgba_out*/ = nullptr)
++{
++  if (out_result) {
++    out_result->error = "Metal GPU residual control variate requires Apple Metal";
++  }
++  return false;
++}
++
++inline bool albedo_residual_gpu_replay_apply(void * /*mtl_command_queue*/,
++                                             void * /*mtl_render_buffer*/,
++                                             const AlbedoResidualGpuParams & /*params*/,
++                                             AlbedoResidualGpuResult *out_result = nullptr,
++                                             const float * /*optional_host_control_rgba_in*/ = nullptr)
++{
++  if (out_result) {
++    out_result->error = "Metal GPU residual control variate requires Apple Metal";
++  }
++  return false;
++}
++
++inline bool albedo_residual_gpu_mark_outside_roi_converged(
++    void * /*mtl_command_queue*/,
++    void * /*mtl_render_buffer*/,
++    const AlbedoResidualGpuParams & /*params*/,
++    AlbedoResidualGpuResult *out_result = nullptr)
++{
++  if (out_result) {
++    out_result->error = "Metal GPU residual control variate requires Apple Metal";
++  }
++  return false;
++}
++
++inline void albedo_residual_gpu_clear_cache(void * /*mtl_device_or_null*/ = nullptr) {}
++
++#endif /* ALBEDO_RESIDUAL_GPU_ENABLED */
++
++CCL_NAMESPACE_END
+diff --git a/intern/cycles/device/metal/albedo_residual_gpu.mm b/intern/cycles/device/metal/albedo_residual_gpu.mm
+new file mode 100644
+index 00000000..64eeebbe
+--- /dev/null
++++ b/intern/cycles/device/metal/albedo_residual_gpu.mm
+@@ -0,0 +1,1301 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "albedo_residual_gpu.h"
++
++#if ALBEDO_RESIDUAL_GPU_ENABLED
++
++#  import <Foundation/Foundation.h>
++#  import <Metal/Metal.h>
++
++#  include <algorithm>
++#  include <chrono>
++#  include <cmath>
++#  include <cstdint>
++#  include <cstdlib>
++#  include <cstring>
++#  include <deque>
++#  include <mutex>
++#  include <string>
++
++#  if __has_feature(objc_arc)
++#    define ALBEDO_RES_BRIDGE(type, ptr) ((__bridge type)(ptr))
++#    define ALBEDO_RES_TO_VOID(obj) ((__bridge const void *)(obj))
++#    define ALBEDO_RES_RETAIN(obj) (obj)
++#    define ALBEDO_RES_RELEASE(obj) \
++      do { \
++        (obj) = nil; \
++      } while (0)
++#  else
++#    define ALBEDO_RES_BRIDGE(type, ptr) ((type)(ptr))
++#    define ALBEDO_RES_TO_VOID(obj) ((const void *)(obj))
++#    define ALBEDO_RES_RETAIN(obj) [(obj) retain]
++#    define ALBEDO_RES_RELEASE(obj) \
++      do { \
++        [(obj) release]; \
++        (obj) = nil; \
++      } while (0)
++#  endif
++
++CCL_NAMESPACE_BEGIN
++
++namespace {
++
++constexpr size_t kMaxCachedResidualEntries = 4;
++constexpr uint64_t kDefaultMaxVramBytes = 192ULL * 1024ULL * 1024ULL;
++constexpr uint64_t kLowRamWorkingSetCutoff = (65ULL * 1024ULL * 1024ULL * 1024ULL) / 10ULL;
++constexpr uint64_t kLowRamHardCapBytes = 256ULL * 1024ULL * 1024ULL;
++constexpr uint64_t kHighRamHardCapBytes = 512ULL * 1024ULL * 1024ULL;
++constexpr size_t kGBufferPixelBytes = 32;
++
++constexpr uint32_t kKernelFlagUseSampleCount = 1u << 0;
++constexpr uint32_t kKernelFlagHasGBuf = 1u << 1;
++
++struct ResidualKernelParamsHost {
++  uint32_t width;
++  uint32_t height;
++  int32_t pass_stride;
++  int32_t total_samples;
++
++  int32_t block_samples;
++  int32_t x0;
++  int32_t y0;
++  int32_t x1;
++
++  int32_t y1;
++  int32_t pass_combined;
++  int32_t pass_sample_count;
++  int32_t pass_adaptive_aux;
++
++  int32_t pass_albedo;
++  int32_t pass_spec_albedo;
++  int32_t pass_normal;
++  int32_t pass_roughness;
++
++  int32_t pass_depth;
++  int32_t pass_emission;
++  uint32_t flags;
++  uint32_t num_lightgroups;
++
++  float scale;
++  float inv_total;
++  uint32_t _pad0;
++  uint32_t _pad1;
++
++  int32_t lightgroup_offsets[kAlbedoResidualMaxLightgroups];
++};
++static_assert(sizeof(ResidualKernelParamsHost) == 160,
++              "ResidualKernelParamsHost must stay 160 bytes and 16-byte aligned");
++
++static const char *const kAlbedoResidualShaders = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++constant uint kKernelFlagUseSampleCount = 1u << 0;
++constant uint kKernelFlagHasGBuf = 1u << 1;
++constant int kMaxLightgroups = 16;
++
++struct ResidualKernelParams {
++  uint width;
++  uint height;
++  int pass_stride;
++  int total_samples;
++
++  int block_samples;
++  int x0;
++  int y0;
++  int x1;
++
++  int y1;
++  int pass_combined;
++  int pass_sample_count;
++  int pass_adaptive_aux;
++
++  int pass_albedo;
++  int pass_spec_albedo;
++  int pass_normal;
++  int pass_roughness;
++
++  int pass_depth;
++  int pass_emission;
++  uint flags;
++  uint num_lightgroups;
++
++  float scale;
++  float inv_total;
++  uint _pad0;
++  uint _pad1;
++
++  int lightgroup_offsets[kMaxLightgroups];
++};
++
++struct ResidualGBufferPixel {
++  half4 albedo_rough;
++  half4 normal_pad;
++  half4 spec_pad;
++  float depth;
++  uint _pad;
++};
++
++static inline half safe_half(float v) {
++  return half(isfinite(v) ? clamp(v, -65504.0f, 65504.0f) : 0.0f);
++}
++
++static inline half3 safe_half3(float3 v) {
++  return half3(safe_half(v.x), safe_half(v.y), safe_half(v.z));
++}
++
++/* Capture phase 1 (at sample i == m): snapshot -scale * S_b_old (or -S_b_old / sc when
++ * PASS_SAMPLE_COUNT is active) directly on GPU with zero host readback. */
++kernel void albedo_residual_capture_block(
++    device const float *render_buffer [[buffer(0)]],
++    device float4 *control_buf [[buffer(1)]],
++    constant ResidualKernelParams &p [[buffer(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) {
++    return;
++  }
++  const ulong idx = ulong(gid.y) * ulong(p.width) + ulong(gid.x);
++  device const float *px = render_buffer + idx * ulong(p.pass_stride);
++  device const float *comb = px + p.pass_combined;
++  const float4 rgb_t = float4(comb[0], comb[1], comb[2], comb[3]);
++
++  if ((p.flags & kKernelFlagUseSampleCount) != 0u && p.pass_sample_count >= 0) {
++    const uint sc = max(as_type<uint>(px[p.pass_sample_count]), 1u);
++    control_buf[idx] = (-1.0f / float(sc)) * rgb_t;
++  } else {
++    control_buf[idx] = (-p.scale) * rgb_t;
++  }
++}
++
++/* Capture phase 2 (at sample i == N or early adaptive convergence): finalize exact signed
++ * control variate K = S_full_old - scale * S_b_old (or normalized K_norm = S_old/sc - S_b_old/m),
++ * save per-pixel sample count (if active), and snapshot normalized denoising G-buffers. */
++kernel void albedo_residual_capture_finalize(
++    device const float *render_buffer [[buffer(0)]],
++    device float4 *control_buf [[buffer(1)]],
++    device uint *sample_count_buf [[buffer(2)]],
++    device ResidualGBufferPixel *gbuf_buf [[buffer(3)]],
++    constant ResidualKernelParams &p [[buffer(4)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) {
++    return;
++  }
++  const ulong idx = ulong(gid.y) * ulong(p.width) + ulong(gid.x);
++  device const float *px = render_buffer + idx * ulong(p.pass_stride);
++  device const float *comb = px + p.pass_combined;
++  const float4 rgb_t = float4(comb[0], comb[1], comb[2], comb[3]);
++
++  float inv_sc = p.inv_total;
++  if ((p.flags & kKernelFlagUseSampleCount) != 0u && p.pass_sample_count >= 0) {
++    const uint sc = max(as_type<uint>(px[p.pass_sample_count]), 1u);
++    sample_count_buf[idx] = sc;
++    inv_sc = 1.0f / float(sc);
++    control_buf[idx] = control_buf[idx] + rgb_t * inv_sc;
++  } else {
++    control_buf[idx] = control_buf[idx] + rgb_t;
++  }
++
++  if ((p.flags & kKernelFlagHasGBuf) != 0u) {
++    ResidualGBufferPixel g;
++    float3 alb = float3(0.0f);
++    if (p.pass_albedo >= 0) {
++      alb = float3(px[p.pass_albedo + 0], px[p.pass_albedo + 1], px[p.pass_albedo + 2]) * inv_sc;
++    }
++    float rough = 0.0f;
++    if (p.pass_roughness >= 0) {
++      rough = px[p.pass_roughness] * inv_sc;
++    }
++    float3 norm = float3(0.0f);
++    if (p.pass_normal >= 0) {
++      norm = float3(px[p.pass_normal + 0], px[p.pass_normal + 1], px[p.pass_normal + 2]) * inv_sc;
++    }
++    float3 spec = float3(0.0f);
++    if (p.pass_spec_albedo >= 0) {
++      spec = float3(px[p.pass_spec_albedo + 0],
++                    px[p.pass_spec_albedo + 1],
++                    px[p.pass_spec_albedo + 2]) * inv_sc;
++    }
++    g.albedo_rough = half4(safe_half3(alb), safe_half(rough));
++    g.normal_pad = half4(safe_half3(norm), half(0.0h));
++    g.spec_pad = half4(safe_half3(spec), half(0.0h));
++    g.depth = (p.pass_depth >= 0) ? px[p.pass_depth] : 0.0f;
++    g._pad = 0u;
++    gbuf_buf[idx] = g;
++  }
++}
++
++/* Replay finalize (before Cycles OIDN / MetalFX denoising):
++ * - Inside ROI [x0, x1) x [y0, y1): untouched (exact full N-sample / adaptive post-edit film
++ *   and exact post-edit denoising G-buffers).
++ * - Outside ROI: exact unbiased signed control variate K + scale * S_b_new in raw Cycles film
++ *   units (zero clamping), restore full-sample base G-buffers, restore base sample count, and
++ *   unbiasedly scale auxiliary lightgroup/emission passes to matching sample units. */
++kernel void albedo_residual_replay_apply(
++    device float *render_buffer [[buffer(0)]],
++    device const float4 *control_buf [[buffer(1)]],
++    device const uint *sample_count_buf [[buffer(2)]],
++    device const ResidualGBufferPixel *gbuf_buf [[buffer(3)]],
++    constant ResidualKernelParams &p [[buffer(4)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) {
++    return;
++  }
++  const int ix = int(gid.x);
++  const int iy = int(gid.y);
++  if (ix >= p.x0 && ix < p.x1 && iy >= p.y0 && iy < p.y1) {
++    return;
++  }
++
++  const ulong idx = ulong(gid.y) * ulong(p.width) + ulong(gid.x);
++  device float *px = render_buffer + idx * ulong(p.pass_stride);
++  device float *comb = px + p.pass_combined;
++  const float4 rgb_t = float4(comb[0], comb[1], comb[2], comb[3]);
++  const float4 k = control_buf[idx];
++
++  float gbuf_scale = float(p.total_samples);
++  float pass_scale = p.scale;
++  float4 out_c;
++
++  if ((p.flags & kKernelFlagUseSampleCount) != 0u && p.pass_sample_count >= 0) {
++    const uint sc_cur = max(as_type<uint>(px[p.pass_sample_count]), 1u);
++    const uint sc_base = max(sample_count_buf[idx], 1u);
++    const float sc_base_f = float(sc_base);
++    const float inv_cur = 1.0f / float(sc_cur);
++    const float4 est_mean = k + rgb_t * inv_cur;
++    out_c = est_mean * sc_base_f;
++    px[p.pass_sample_count] = as_type<float>(sc_base);
++    gbuf_scale = sc_base_f;
++    pass_scale = sc_base_f * inv_cur;
++  } else {
++    out_c = k + p.scale * rgb_t;
++  }
++
++  comb[0] = out_c.x;
++  comb[1] = out_c.y;
++  comb[2] = out_c.z;
++  comb[3] = out_c.w;
++
++  if ((p.flags & kKernelFlagHasGBuf) != 0u) {
++    const ResidualGBufferPixel g = gbuf_buf[idx];
++    if (p.pass_albedo >= 0) {
++      const float3 alb = float3(g.albedo_rough.xyz) * gbuf_scale;
++      px[p.pass_albedo + 0] = alb.x;
++      px[p.pass_albedo + 1] = alb.y;
++      px[p.pass_albedo + 2] = alb.z;
++    }
++    if (p.pass_roughness >= 0) {
++      px[p.pass_roughness] = float(g.albedo_rough.w) * gbuf_scale;
++    }
++    if (p.pass_normal >= 0) {
++      const float3 norm = float3(g.normal_pad.xyz) * gbuf_scale;
++      px[p.pass_normal + 0] = norm.x;
++      px[p.pass_normal + 1] = norm.y;
++      px[p.pass_normal + 2] = norm.z;
++    }
++    if (p.pass_spec_albedo >= 0) {
++      const float3 spec = float3(g.spec_pad.xyz) * gbuf_scale;
++      px[p.pass_spec_albedo + 0] = spec.x;
++      px[p.pass_spec_albedo + 1] = spec.y;
++      px[p.pass_spec_albedo + 2] = spec.z;
++    }
++    if (p.pass_depth >= 0) {
++      px[p.pass_depth] = g.depth;
++    }
++  } else {
++    /* Defensive scaling when denoising passes are active without saved base G-buffers. */
++    if (p.pass_albedo >= 0) {
++      px[p.pass_albedo + 0] *= pass_scale;
++      px[p.pass_albedo + 1] *= pass_scale;
++      px[p.pass_albedo + 2] *= pass_scale;
++    }
++    if (p.pass_roughness >= 0) {
++      px[p.pass_roughness] *= pass_scale;
++    }
++    if (p.pass_normal >= 0) {
++      px[p.pass_normal + 0] *= pass_scale;
++      px[p.pass_normal + 1] *= pass_scale;
++      px[p.pass_normal + 2] *= pass_scale;
++    }
++    if (p.pass_spec_albedo >= 0) {
++      px[p.pass_spec_albedo + 0] *= pass_scale;
++      px[p.pass_spec_albedo + 1] *= pass_scale;
++      px[p.pass_spec_albedo + 2] *= pass_scale;
++    }
++  }
++
++  if (p.pass_emission >= 0) {
++    px[p.pass_emission + 0] *= pass_scale;
++    px[p.pass_emission + 1] *= pass_scale;
++    px[p.pass_emission + 2] *= pass_scale;
++  }
++
++  const uint n_lg = min(p.num_lightgroups, uint(kMaxLightgroups));
++  for (uint i = 0u; i < n_lg; ++i) {
++    const int off = p.lightgroup_offsets[i];
++    if (off >= 0) {
++      px[off + 0] *= pass_scale;
++      px[off + 1] *= pass_scale;
++      px[off + 2] *= pass_scale;
++    }
++  }
++}
++
++/* Mark pixels outside the ROI as converged in the adaptive aux buffer during replay so
++ * Cycles' adaptive convergence check tracks only ROI pixels and can stop early. */
++kernel void albedo_residual_mark_outside_roi_converged(
++    device float *render_buffer [[buffer(0)]],
++    constant ResidualKernelParams &p [[buffer(1)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height || p.pass_adaptive_aux < 0) {
++    return;
++  }
++  const int ix = int(gid.x);
++  const int iy = int(gid.y);
++  if (ix >= p.x0 && ix < p.x1 && iy >= p.y0 && iy < p.y1) {
++    return;
++  }
++  const ulong idx = ulong(gid.y) * ulong(p.width) + ulong(gid.x);
++  device float *px = render_buffer + idx * ulong(p.pass_stride);
++  px[p.pass_adaptive_aux + 3] = 1.0f;
++}
++)MSL";
++
++struct ResidualGpuKey {
++  const void *mtl_device = nullptr;
++  uint64_t hi = 0;
++  uint64_t lo = 0;
++
++  bool operator==(const ResidualGpuKey &other) const
++  {
++    return mtl_device == other.mtl_device && hi == other.hi && lo == other.lo;
++  }
++};
++
++struct ResidualGpuEntry {
++  ResidualGpuKey key;
++  int32_t width = 0;
++  int32_t height = 0;
++  int32_t total_samples = 0;
++  int32_t block_samples = 0;
++  int32_t first_sample = 0;
++  int32_t seed = 0;
++  bool uses_sample_count = false;
++  bool has_gbuf = false;
++  bool has_depth = false;
++  bool shared_storage = false;
++  bool finalized = false;
++
++  id<MTLBuffer> control_buf = nil;
++  id<MTLBuffer> sample_count_buf = nil;
++  id<MTLBuffer> gbuf_buf = nil;
++  uint64_t vram_bytes = 0;
++
++  ResidualGpuEntry() = default;
++  ResidualGpuEntry(const ResidualGpuEntry &) = delete;
++  ResidualGpuEntry &operator=(const ResidualGpuEntry &) = delete;
++
++  ResidualGpuEntry(ResidualGpuEntry &&other) noexcept
++  {
++    *this = std::move(other);
++  }
++
++  ResidualGpuEntry &operator=(ResidualGpuEntry &&other) noexcept
++  {
++    if (this != &other) {
++      release();
++      key = other.key;
++      width = other.width;
++      height = other.height;
++      total_samples = other.total_samples;
++      block_samples = other.block_samples;
++      first_sample = other.first_sample;
++      seed = other.seed;
++      uses_sample_count = other.uses_sample_count;
++      has_gbuf = other.has_gbuf;
++      has_depth = other.has_depth;
++      shared_storage = other.shared_storage;
++      finalized = other.finalized;
++      control_buf = other.control_buf;
++      sample_count_buf = other.sample_count_buf;
++      gbuf_buf = other.gbuf_buf;
++      vram_bytes = other.vram_bytes;
++
++      other.control_buf = nil;
++      other.sample_count_buf = nil;
++      other.gbuf_buf = nil;
++      other.vram_bytes = 0;
++      other.finalized = false;
++    }
++    return *this;
++  }
++
++  ~ResidualGpuEntry()
++  {
++    release();
++  }
++
++  void release()
++  {
++    ALBEDO_RES_RELEASE(control_buf);
++    ALBEDO_RES_RELEASE(sample_count_buf);
++    ALBEDO_RES_RELEASE(gbuf_buf);
++    vram_bytes = 0;
++    finalized = false;
++  }
++};
++
++static uint64_t resolve_vram_budget(id<MTLDevice> dev)
++{
++  const uint64_t rec_ws = static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
++  const uint64_t hard_cap = (rec_ws > 0 && rec_ws <= kLowRamWorkingSetCutoff) ?
++                                kLowRamHardCapBytes :
++                                kHighRamHardCapBytes;
++  const char *env = std::getenv("ALBEDO_RESIDUAL_GPU_MAX_MB");
++  if (env && env[0] != '\0') {
++    char *end = nullptr;
++    const long long mb = std::strtoll(env, &end, 10);
++    if (end != env && mb >= 32) {
++      return std::min(static_cast<uint64_t>(mb) * 1024ULL * 1024ULL, hard_cap);
++    }
++  }
++  return std::min(kDefaultMaxVramBytes, hard_cap);
++}
++
++static bool has_any_gbuf_pass(const AlbedoResidualGpuParams &p)
++{
++  return (p.pass_denoising_albedo >= 0 || p.pass_denoising_specular_albedo >= 0 ||
++          p.pass_denoising_normal >= 0 || p.pass_denoising_roughness >= 0 ||
++          p.pass_denoising_depth >= 0);
++}
++
++static bool validate_params(const AlbedoResidualGpuParams &p,
++                            uint64_t render_buf_len,
++                            std::string &err)
++{
++  if (p.width <= 0 || p.height <= 0 || int64_t(p.width) * int64_t(p.height) > kAlbedoResidualMaxPixels)
++  {
++    err = "Invalid residual dimensions";
++    return false;
++  }
++  if (p.pass_stride < 4 || p.pass_combined < 0 || p.pass_combined + 4 > p.pass_stride) {
++    err = "Invalid PASS_COMBINED stride or offset";
++    return false;
++  }
++  if (p.total_samples < 2 || p.block_samples < 1 || p.block_samples >= p.total_samples ||
++      (p.total_samples % p.block_samples) != 0 || p.first_sample < 0 ||
++      p.first_sample > p.total_samples - p.block_samples ||
++      (p.first_sample % p.block_samples) != 0)
++  {
++    err = "Invalid residual sample block specification";
++    return false;
++  }
++  if (p.x0 < 0 || p.x1 > p.width || p.x0 >= p.x1 || p.y0 < 0 || p.y1 > p.height || p.y0 >= p.y1) {
++    err = "Invalid residual ROI bounds";
++    return false;
++  }
++  if (p.pass_adaptive_aux_buffer >= 0) {
++    err = "Adaptive sampling is not supported for GPU correlated residual replay";
++    return false;
++  }
++  if (!p.save_gbuf && p.pass_denoising_depth >= 0) {
++    err = "PASS_DENOISING_DEPTH requires saved G-buffers for GPU correlated residual";
++    return false;
++  }
++  auto check_pass = [&](int32_t off, int32_t comps, const char *name) -> bool {
++    if (off >= 0 && off + comps > p.pass_stride) {
++      err = std::string("Residual pass out of range: ") + name;
++      return false;
++    }
++    return true;
++  };
++  if (!check_pass(p.pass_sample_count, 1, "sample_count") ||
++      !check_pass(p.pass_denoising_albedo, 3, "denoising_albedo") ||
++      !check_pass(p.pass_denoising_specular_albedo, 3, "denoising_specular_albedo") ||
++      !check_pass(p.pass_denoising_normal, 3, "denoising_normal") ||
++      !check_pass(p.pass_denoising_roughness, 1, "denoising_roughness") ||
++      !check_pass(p.pass_denoising_depth, 1, "denoising_depth") ||
++      !check_pass(p.pass_emission, 3, "emission"))
++  {
++    return false;
++  }
++  if (p.num_lightgroups > uint32_t(kAlbedoResidualMaxLightgroups)) {
++    err = "Too many lightgroup passes for GPU residual";
++    return false;
++  }
++  for (uint32_t i = 0; i < p.num_lightgroups; ++i) {
++    if (p.lightgroup_offsets[i] < 0 || p.lightgroup_offsets[i] + 3 > p.pass_stride) {
++      err = "Lightgroup pass offset out of range";
++      return false;
++    }
++  }
++  const uint64_t required_bytes = uint64_t(p.width) * uint64_t(p.height) *
++                                  uint64_t(p.pass_stride) * sizeof(float);
++  if (render_buf_len < required_bytes ||
++      (p.render_buffer_bytes != 0 && p.render_buffer_bytes < required_bytes))
++  {
++    err = "Render buffer smaller than residual dimensions";
++    return false;
++  }
++  return true;
++}
++
++static ResidualKernelParamsHost build_kernel_params(const AlbedoResidualGpuParams &p,
++                                                    bool use_gbuf)
++{
++  ResidualKernelParamsHost kp{};
++  kp.width = uint32_t(p.width);
++  kp.height = uint32_t(p.height);
++  kp.pass_stride = p.pass_stride;
++  kp.total_samples = p.total_samples;
++  kp.block_samples = p.block_samples;
++  kp.x0 = p.x0;
++  kp.y0 = p.y0;
++  kp.x1 = p.x1;
++  kp.y1 = p.y1;
++  kp.pass_combined = p.pass_combined;
++  kp.pass_sample_count = p.pass_sample_count;
++  kp.pass_adaptive_aux = p.pass_adaptive_aux_buffer;
++  kp.pass_albedo = p.pass_denoising_albedo;
++  kp.pass_spec_albedo = p.pass_denoising_specular_albedo;
++  kp.pass_normal = p.pass_denoising_normal;
++  kp.pass_roughness = p.pass_denoising_roughness;
++  kp.pass_depth = p.pass_denoising_depth;
++  kp.pass_emission = p.pass_emission;
++  kp.flags = 0u;
++  if (p.pass_sample_count >= 0) {
++    kp.flags |= kKernelFlagUseSampleCount;
++  }
++  if (use_gbuf) {
++    kp.flags |= kKernelFlagHasGBuf;
++  }
++  kp.num_lightgroups = std::min<uint32_t>(p.num_lightgroups, uint32_t(kAlbedoResidualMaxLightgroups));
++  kp.scale = float(p.total_samples / p.block_samples);
++  kp.inv_total = 1.0f / float(p.total_samples);
++  kp._pad0 = 0u;
++  kp._pad1 = 0u;
++  for (int i = 0; i < kAlbedoResidualMaxLightgroups; ++i) {
++    kp.lightgroup_offsets[i] = p.lightgroup_offsets[i];
++  }
++  return kp;
++}
++
++static void dispatch_2d(id<MTLComputeCommandEncoder> ce,
++                        id<MTLComputePipelineState> pso,
++                        uint32_t width,
++                        uint32_t height)
++{
++  const NSUInteger max_tg = std::max<NSUInteger>(1, pso.maxTotalThreadsPerThreadgroup);
++  const NSUInteger tew = std::max<NSUInteger>(1, pso.threadExecutionWidth);
++  const NSUInteger tg_w = std::min<NSUInteger>(16, std::min(tew, max_tg));
++  const NSUInteger tg_h = std::min<NSUInteger>(16, std::max<NSUInteger>(1, max_tg / tg_w));
++  const MTLSize threads_per_tg = MTLSizeMake(tg_w, tg_h, 1);
++  const MTLSize tg_count = MTLSizeMake((width + tg_w - 1) / tg_w, (height + tg_h - 1) / tg_h, 1);
++  [ce dispatchThreadgroups:tg_count threadsPerThreadgroup:threads_per_tg];
++}
++
++struct ResidualGpuState {
++  std::mutex mutex;
++  id<MTLDevice> device = nil;
++  id<MTLLibrary> library = nil;
++  id<MTLComputePipelineState> pso_capture_block = nil;
++  id<MTLComputePipelineState> pso_capture_finalize = nil;
++  id<MTLComputePipelineState> pso_replay_apply = nil;
++  id<MTLComputePipelineState> pso_mark_converged = nil;
++  id<MTLBuffer> dummy_buf = nil;
++  std::deque<ResidualGpuEntry> entries;
++  uint64_t total_vram_bytes = 0;
++
++  ~ResidualGpuState()
++  {
++    clear_all();
++  }
++
++  void clear_entries_locked(const void *target_dev)
++  {
++    @autoreleasepool {
++      if (target_dev == nullptr) {
++        entries.clear();
++        total_vram_bytes = 0;
++        return;
++      }
++      for (auto it = entries.begin(); it != entries.end();) {
++        if (it->key.mtl_device == target_dev) {
++          total_vram_bytes = (total_vram_bytes >= it->vram_bytes) ?
++                                 (total_vram_bytes - it->vram_bytes) :
++                                 0;
++          it = entries.erase(it);
++        }
++        else {
++          ++it;
++        }
++      }
++    }
++  }
++
++  void clear_all()
++  {
++    @autoreleasepool {
++      entries.clear();
++      total_vram_bytes = 0;
++      ALBEDO_RES_RELEASE(dummy_buf);
++      ALBEDO_RES_RELEASE(pso_capture_block);
++      ALBEDO_RES_RELEASE(pso_capture_finalize);
++      ALBEDO_RES_RELEASE(pso_replay_apply);
++      ALBEDO_RES_RELEASE(pso_mark_converged);
++      ALBEDO_RES_RELEASE(library);
++      ALBEDO_RES_RELEASE(device);
++    }
++  }
++
++  bool ensure_pipelines_locked(id<MTLDevice> dev, std::string &err)
++  {
++    if (device == dev && pso_capture_block && pso_capture_finalize && pso_replay_apply &&
++        pso_mark_converged && dummy_buf)
++    {
++      return true;
++    }
++
++    clear_all();
++    device = ALBEDO_RES_RETAIN(dev);
++
++    NSError *ns_err = nil;
++    NSString *src = [NSString stringWithUTF8String:kAlbedoResidualShaders];
++    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
++    library = [device newLibraryWithSource:src options:opts error:&ns_err];
++    ALBEDO_RES_RELEASE(opts);
++
++    if (!library) {
++      err = ns_err ? std::string([[ns_err localizedDescription] UTF8String])
++                   : "Failed to compile Albedo GPU residual Metal shaders";
++      clear_all();
++      return false;
++    }
++
++    auto build_pso = [&](NSString *fn_name) -> id<MTLComputePipelineState> {
++      id<MTLFunction> fn = [library newFunctionWithName:fn_name];
++      if (!fn) {
++        err = std::string("Missing residual Metal kernel: ") + [fn_name UTF8String];
++        return nil;
++      }
++      NSError *pso_err = nil;
++      id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn
++                                                                              error:&pso_err];
++      ALBEDO_RES_RELEASE(fn);
++      if (!pso) {
++        err = pso_err ? std::string([[pso_err localizedDescription] UTF8String])
++                      : (std::string("Failed to create residual PSO: ") + [fn_name UTF8String]);
++        return nil;
++      }
++      return pso;
++    };
++
++    pso_capture_block = build_pso(@"albedo_residual_capture_block");
++    pso_capture_finalize = build_pso(@"albedo_residual_capture_finalize");
++    pso_replay_apply = build_pso(@"albedo_residual_replay_apply");
++    pso_mark_converged = build_pso(@"albedo_residual_mark_outside_roi_converged");
++    dummy_buf = [device newBufferWithLength:64 options:MTLResourceStorageModePrivate];
++
++    if (!pso_capture_block || !pso_capture_finalize || !pso_replay_apply || !pso_mark_converged ||
++        !dummy_buf)
++    {
++      if (err.empty()) {
++        err = "Failed to initialize Albedo GPU residual pipelines";
++      }
++      clear_all();
++      return false;
++    }
++    return true;
++  }
++
++  ResidualGpuEntry *find_locked(const ResidualGpuKey &key)
++  {
++    for (auto it = entries.begin(); it != entries.end(); ++it) {
++      if (it->key == key) {
++        if (it + 1 != entries.end()) {
++          ResidualGpuEntry moved = std::move(*it);
++          entries.erase(it);
++          entries.push_back(std::move(moved));
++        }
++        return &entries.back();
++      }
++    }
++    return nullptr;
++  }
++
++  void evict_to_budget_locked(uint64_t budget_bytes, uint64_t reserve_bytes, size_t max_entries)
++  {
++    while (!entries.empty() &&
++           (entries.size() >= max_entries || total_vram_bytes + reserve_bytes > budget_bytes))
++    {
++      const uint64_t freed = entries.front().vram_bytes;
++      entries.pop_front();
++      total_vram_bytes = (total_vram_bytes >= freed) ? (total_vram_bytes - freed) : 0;
++    }
++  }
++
++  ResidualGpuEntry *prepare_capture_entry_locked(id<MTLDevice> dev,
++                                                 const AlbedoResidualGpuParams &p,
++                                                 std::string &err)
++  {
++    const bool want_sc = (p.pass_sample_count >= 0);
++    const bool want_gbuf = p.save_gbuf && has_any_gbuf_pass(p);
++    const uint64_t pixels = uint64_t(p.width) * uint64_t(p.height);
++    const uint64_t control_bytes = pixels * 4ULL * sizeof(float);
++    const uint64_t sc_bytes = want_sc ? (pixels * sizeof(uint32_t)) : 0ULL;
++    const uint64_t gbuf_bytes = want_gbuf ? (pixels * uint64_t(kGBufferPixelBytes)) : 0ULL;
++    const uint64_t need_bytes = control_bytes + sc_bytes + gbuf_bytes;
++    const uint64_t budget = resolve_vram_budget(dev);
++
++    if (need_bytes > budget) {
++      err = "Residual GPU control variate exceeds VRAM budget";
++      return nullptr;
++    }
++
++    const ResidualGpuKey key{ALBEDO_RES_TO_VOID(dev), p.cache_key_hi, p.cache_key_lo};
++    if (p.clear_cache_first) {
++      clear_entries_locked(ALBEDO_RES_TO_VOID(dev));
++    }
++
++    if (ResidualGpuEntry *existing = find_locked(key)) {
++      const bool want_depth = want_gbuf && (p.pass_denoising_depth >= 0);
++      if (existing->width == p.width && existing->height == p.height &&
++          existing->uses_sample_count == want_sc && existing->has_gbuf == want_gbuf &&
++          existing->shared_storage == p.shared_storage && existing->control_buf != nil)
++      {
++        existing->total_samples = p.total_samples;
++        existing->block_samples = p.block_samples;
++        existing->first_sample = p.first_sample;
++        existing->seed = p.seed;
++        existing->has_depth = want_depth;
++        existing->finalized = false;
++        return existing;
++      }
++      /* Replace incompatible existing slot with same key. */
++      total_vram_bytes = (total_vram_bytes >= existing->vram_bytes) ?
++                             (total_vram_bytes - existing->vram_bytes) :
++                             0;
++      entries.pop_back();
++    }
++
++    evict_to_budget_locked(budget, need_bytes, kMaxCachedResidualEntries);
++
++    const MTLResourceOptions ctrl_opts = p.shared_storage ? MTLResourceStorageModeShared :
++                                                            MTLResourceStorageModePrivate;
++    const MTLResourceOptions aux_opts = MTLResourceStorageModePrivate;
++
++    ResidualGpuEntry entry;
++    entry.key = key;
++    entry.width = p.width;
++    entry.height = p.height;
++    entry.total_samples = p.total_samples;
++    entry.block_samples = p.block_samples;
++    entry.first_sample = p.first_sample;
++    entry.seed = p.seed;
++    entry.uses_sample_count = want_sc;
++    entry.has_gbuf = want_gbuf;
++    entry.has_depth = want_gbuf && (p.pass_denoising_depth >= 0);
++    entry.shared_storage = p.shared_storage;
++    entry.finalized = false;
++
++    entry.control_buf = [dev newBufferWithLength:control_bytes options:ctrl_opts];
++    if (!entry.control_buf) {
++      err = "Failed to allocate Metal GPU residual control buffer";
++      return nullptr;
++    }
++    if (want_sc) {
++      entry.sample_count_buf = [dev newBufferWithLength:sc_bytes options:aux_opts];
++      if (!entry.sample_count_buf) {
++        err = "Failed to allocate Metal GPU residual sample count buffer";
++        return nullptr;
++      }
++    }
++    if (want_gbuf) {
++      entry.gbuf_buf = [dev newBufferWithLength:gbuf_bytes options:aux_opts];
++      if (!entry.gbuf_buf) {
++        err = "Failed to allocate Metal GPU residual G-buffer snapshot";
++        return nullptr;
++      }
++    }
++    entry.vram_bytes = need_bytes;
++    total_vram_bytes += need_bytes;
++    entries.push_back(std::move(entry));
++    return &entries.back();
++  }
++};
++
++static ResidualGpuState &gpu_state()
++{
++  static ResidualGpuState *s = new ResidualGpuState();
++  return *s;
++}
++
++static uint32_t measure_cb_us(id<MTLCommandBuffer> cb,
++                              std::chrono::steady_clock::time_point wall_start,
++                              std::chrono::steady_clock::time_point wall_end)
++{
++  const double gpu_start = cb.GPUStartTime;
++  const double gpu_end = cb.GPUEndTime;
++  if (gpu_end > gpu_start) {
++    const double us = (gpu_end - gpu_start) * 1e6;
++    return static_cast<uint32_t>(std::min(us, double(UINT32_MAX)));
++  }
++  const double wall_us =
++      std::chrono::duration<double, std::micro>(wall_end - wall_start).count();
++  return static_cast<uint32_t>(std::min(std::max(wall_us, 0.0), double(UINT32_MAX)));
++}
++
++} /* namespace */
++
++bool albedo_residual_gpu_has_entry(void *mtl_command_queue,
++                                   const AlbedoResidualGpuParams &params,
++                                   uint32_t *out_cache_vram_kb)
++{
++  @autoreleasepool {
++    if (!mtl_command_queue) {
++      if (out_cache_vram_kb) {
++        *out_cache_vram_kb = 0;
++      }
++      return false;
++    }
++    id<MTLCommandQueue> queue = ALBEDO_RES_BRIDGE(id<MTLCommandQueue>, mtl_command_queue);
++    id<MTLDevice> dev = [queue device];
++    if (!dev) {
++      if (out_cache_vram_kb) {
++        *out_cache_vram_kb = 0;
++      }
++      return false;
++    }
++
++    ResidualGpuState &st = gpu_state();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (out_cache_vram_kb) {
++      *out_cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++    }
++
++    const ResidualGpuKey key{ALBEDO_RES_TO_VOID(dev), params.cache_key_hi, params.cache_key_lo};
++    ResidualGpuEntry *entry = st.find_locked(key);
++    const bool want_sc = (params.pass_sample_count >= 0);
++    return (entry != nullptr && entry->finalized && entry->width == params.width &&
++            entry->height == params.height && entry->total_samples == params.total_samples &&
++            entry->block_samples == params.block_samples &&
++            entry->first_sample == params.first_sample && entry->seed == params.seed &&
++            entry->uses_sample_count == want_sc && entry->control_buf != nil);
++  }
++}
++
++bool albedo_residual_gpu_capture_block(void *mtl_command_queue,
++                                       void *mtl_render_buffer,
++                                       const AlbedoResidualGpuParams &params,
++                                       AlbedoResidualGpuResult *out_result)
++{
++  AlbedoResidualGpuResult local;
++  auto finish = [&](bool ok) -> bool {
++    if (out_result) {
++      *out_result = std::move(local);
++    }
++    return ok;
++  };
++
++  @autoreleasepool {
++    if (!mtl_command_queue || !mtl_render_buffer) {
++      local.error = "Null Metal command queue or render buffer";
++      return finish(false);
++    }
++    id<MTLCommandQueue> queue = ALBEDO_RES_BRIDGE(id<MTLCommandQueue>, mtl_command_queue);
++    id<MTLBuffer> render_buf = ALBEDO_RES_BRIDGE(id<MTLBuffer>, mtl_render_buffer);
++    id<MTLDevice> dev = [queue device];
++    if (!dev) {
++      local.error = "Metal queue has no device";
++      return finish(false);
++    }
++    if (!validate_params(params, uint64_t(render_buf.length), local.error)) {
++      return finish(false);
++    }
++
++    ResidualGpuState &st = gpu_state();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (!st.ensure_pipelines_locked(dev, local.error)) {
++      return finish(false);
++    }
++    ResidualGpuEntry *entry = st.prepare_capture_entry_locked(dev, params, local.error);
++    if (!entry) {
++      return finish(false);
++    }
++
++    const ResidualKernelParamsHost kp = build_kernel_params(params, entry->has_gbuf);
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    if (!cb) {
++      local.error = "Failed to allocate MTLCommandBuffer for residual capture_block";
++      return finish(false);
++    }
++    cb.label = @"AlbedoResidualCaptureBlock";
++
++    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    if (!ce) {
++      local.error = "Failed to create compute encoder for residual capture_block";
++      return finish(false);
++    }
++    [ce setComputePipelineState:st.pso_capture_block];
++    [ce setBuffer:render_buf offset:0 atIndex:0];
++    [ce setBuffer:entry->control_buf offset:0 atIndex:1];
++    [ce setBytes:&kp length:sizeof(kp) atIndex:2];
++    dispatch_2d(ce, st.pso_capture_block, kp.width, kp.height);
++    [ce endEncoding];
++
++    const auto wall_start = std::chrono::steady_clock::now();
++    [cb commit];
++    [cb waitUntilCompleted];
++    const auto wall_end = std::chrono::steady_clock::now();
++
++    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
++      local.error = cb.error ? std::string([[cb.error localizedDescription] UTF8String])
++                             : "Residual capture_block command buffer failed";
++      return finish(false);
++    }
++
++    local.gpu_us = measure_cb_us(cb, wall_start, wall_end);
++    local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++    local.gbuf_active = entry->has_gbuf;
++    local.cache_hit = false;
++    return finish(true);
++  }
++}
++
++bool albedo_residual_gpu_capture_finalize(void *mtl_command_queue,
++                                          void *mtl_render_buffer,
++                                          const AlbedoResidualGpuParams &params,
++                                          AlbedoResidualGpuResult *out_result,
++                                          float *optional_host_control_rgba_out)
++{
++  AlbedoResidualGpuResult local;
++  auto finish = [&](bool ok) -> bool {
++    if (out_result) {
++      *out_result = std::move(local);
++    }
++    return ok;
++  };
++
++  @autoreleasepool {
++    if (!mtl_command_queue || !mtl_render_buffer) {
++      local.error = "Null Metal command queue or render buffer";
++      return finish(false);
++    }
++    id<MTLCommandQueue> queue = ALBEDO_RES_BRIDGE(id<MTLCommandQueue>, mtl_command_queue);
++    id<MTLBuffer> render_buf = ALBEDO_RES_BRIDGE(id<MTLBuffer>, mtl_render_buffer);
++    id<MTLDevice> dev = [queue device];
++    if (!dev) {
++      local.error = "Metal queue has no device";
++      return finish(false);
++    }
++    if (!validate_params(params, uint64_t(render_buf.length), local.error)) {
++      return finish(false);
++    }
++
++    ResidualGpuState &st = gpu_state();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (!st.ensure_pipelines_locked(dev, local.error)) {
++      return finish(false);
++    }
++
++    const ResidualGpuKey key{ALBEDO_RES_TO_VOID(dev), params.cache_key_hi, params.cache_key_lo};
++    ResidualGpuEntry *entry = st.find_locked(key);
++    if (!entry || entry->width != params.width || entry->height != params.height ||
++        entry->control_buf == nil)
++    {
++      local.error = "Residual capture_block entry missing at finalize";
++      return finish(false);
++    }
++
++    const ResidualKernelParamsHost kp = build_kernel_params(params, entry->has_gbuf);
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    if (!cb) {
++      local.error = "Failed to allocate MTLCommandBuffer for residual capture_finalize";
++      return finish(false);
++    }
++    cb.label = @"AlbedoResidualCaptureFinalize";
++
++    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    if (!ce) {
++      local.error = "Failed to create compute encoder for residual capture_finalize";
++      return finish(false);
++    }
++    [ce setComputePipelineState:st.pso_capture_finalize];
++    [ce setBuffer:render_buf offset:0 atIndex:0];
++    [ce setBuffer:entry->control_buf offset:0 atIndex:1];
++    [ce setBuffer:(entry->sample_count_buf ? entry->sample_count_buf : st.dummy_buf)
++           offset:0
++          atIndex:2];
++    [ce setBuffer:(entry->gbuf_buf ? entry->gbuf_buf : st.dummy_buf) offset:0 atIndex:3];
++    [ce setBytes:&kp length:sizeof(kp) atIndex:4];
++    dispatch_2d(ce, st.pso_capture_finalize, kp.width, kp.height);
++    [ce endEncoding];
++
++    const auto wall_start = std::chrono::steady_clock::now();
++    [cb commit];
++    [cb waitUntilCompleted];
++    const auto wall_end = std::chrono::steady_clock::now();
++
++    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
++      local.error = cb.error ? std::string([[cb.error localizedDescription] UTF8String])
++                             : "Residual capture_finalize command buffer failed";
++      return finish(false);
++    }
++
++    entry->seed = params.seed;
++    entry->finalized = true;
++
++    if (optional_host_control_rgba_out != nullptr) {
++      if (!entry->shared_storage || entry->control_buf.contents == nullptr) {
++        local.error = "Host control copy requested without shared Metal storage";
++        return finish(false);
++      }
++      const size_t ctrl_bytes = size_t(params.width) * size_t(params.height) * 4 * sizeof(float);
++      std::memcpy(optional_host_control_rgba_out, entry->control_buf.contents, ctrl_bytes);
++    }
++
++    local.gpu_us = measure_cb_us(cb, wall_start, wall_end);
++    local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++    local.gbuf_active = entry->has_gbuf;
++    local.cache_hit = false;
++    return finish(true);
++  }
++}
++
++bool albedo_residual_gpu_replay_apply(void *mtl_command_queue,
++                                      void *mtl_render_buffer,
++                                      const AlbedoResidualGpuParams &params,
++                                      AlbedoResidualGpuResult *out_result,
++                                      const float *optional_host_control_rgba_in)
++{
++  AlbedoResidualGpuResult local;
++  auto finish = [&](bool ok) -> bool {
++    if (out_result) {
++      *out_result = std::move(local);
++    }
++    return ok;
++  };
++
++  @autoreleasepool {
++    if (!mtl_command_queue || !mtl_render_buffer) {
++      local.error = "Null Metal command queue or render buffer";
++      return finish(false);
++    }
++    id<MTLCommandQueue> queue = ALBEDO_RES_BRIDGE(id<MTLCommandQueue>, mtl_command_queue);
++    id<MTLBuffer> render_buf = ALBEDO_RES_BRIDGE(id<MTLBuffer>, mtl_render_buffer);
++    id<MTLDevice> dev = [queue device];
++    if (!dev) {
++      local.error = "Metal queue has no device";
++      return finish(false);
++    }
++    if (!validate_params(params, uint64_t(render_buf.length), local.error)) {
++      return finish(false);
++    }
++
++    ResidualGpuState &st = gpu_state();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (!st.ensure_pipelines_locked(dev, local.error)) {
++      return finish(false);
++    }
++
++    const ResidualGpuKey key{ALBEDO_RES_TO_VOID(dev), params.cache_key_hi, params.cache_key_lo};
++    ResidualGpuEntry *entry = st.find_locked(key);
++    const bool want_sc = (params.pass_sample_count >= 0);
++
++    id<MTLBuffer> active_ctrl = nil;
++    id<MTLBuffer> active_sc = st.dummy_buf;
++    id<MTLBuffer> active_gbuf = st.dummy_buf;
++    id<MTLBuffer> temp_upload_ctrl = nil;
++    bool use_gbuf = false;
++
++    if (entry && entry->finalized && entry->width == params.width &&
++        entry->height == params.height && entry->total_samples == params.total_samples &&
++        entry->block_samples == params.block_samples &&
++        entry->first_sample == params.first_sample && entry->seed == params.seed &&
++        entry->uses_sample_count == want_sc && entry->control_buf != nil)
++    {
++      active_ctrl = entry->control_buf;
++      if (entry->sample_count_buf) {
++        active_sc = entry->sample_count_buf;
++      }
++      const bool want_depth = (params.pass_denoising_depth >= 0);
++      if (entry->has_gbuf && params.save_gbuf && entry->gbuf_buf &&
++          (!want_depth || entry->has_depth))
++      {
++        active_gbuf = entry->gbuf_buf;
++        use_gbuf = true;
++      }
++      local.cache_hit = true;
++    }
++    else if (params.has_persisted_control && optional_host_control_rgba_in != nullptr && !want_sc) {
++      const size_t num_floats = size_t(params.width) * size_t(params.height) * 4;
++      bool all_finite = true;
++      bool any_nonzero = false;
++      for (size_t i = 0; i < num_floats; ++i) {
++        const float v = optional_host_control_rgba_in[i];
++        if (!std::isfinite(v)) {
++          all_finite = false;
++          break;
++        }
++        if (v != 0.0f) {
++          any_nonzero = true;
++        }
++      }
++      if (!all_finite || !any_nonzero) {
++        local.cache_miss = true;
++        local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++        local.error = !all_finite ?
++                          "Persisted residual control variate contains non-finite values" :
++                          "Persisted residual control variate is unpopulated";
++        return finish(false);
++      }
++      const size_t ctrl_bytes = num_floats * sizeof(float);
++      temp_upload_ctrl = [dev newBufferWithBytes:optional_host_control_rgba_in
++                                          length:ctrl_bytes
++                                         options:MTLResourceStorageModeShared];
++      if (!temp_upload_ctrl) {
++        local.error = "Failed to upload persisted control variate to Metal GPU";
++        return finish(false);
++      }
++      active_ctrl = temp_upload_ctrl;
++      local.cache_hit = false;
++    }
++    else {
++      local.cache_miss = true;
++      local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++      local.error = "Residual GPU control variate missing or mismatched in VRAM cache";
++      return finish(false);
++    }
++
++    if (!use_gbuf && params.pass_denoising_depth >= 0) {
++      ALBEDO_RES_RELEASE(temp_upload_ctrl);
++      local.cache_miss = true;
++      local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++      local.error = "PASS_DENOISING_DEPTH requires cached GPU G-buffers on replay";
++      return finish(false);
++    }
++
++    const ResidualKernelParamsHost kp = build_kernel_params(params, use_gbuf);
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    if (!cb) {
++      ALBEDO_RES_RELEASE(temp_upload_ctrl);
++      local.error = "Failed to allocate MTLCommandBuffer for residual replay_apply";
++      return finish(false);
++    }
++    cb.label = @"AlbedoResidualReplayApply";
++
++    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    if (!ce) {
++      ALBEDO_RES_RELEASE(temp_upload_ctrl);
++      local.error = "Failed to create compute encoder for residual replay_apply";
++      return finish(false);
++    }
++    [ce setComputePipelineState:st.pso_replay_apply];
++    [ce setBuffer:render_buf offset:0 atIndex:0];
++    [ce setBuffer:active_ctrl offset:0 atIndex:1];
++    [ce setBuffer:active_sc offset:0 atIndex:2];
++    [ce setBuffer:active_gbuf offset:0 atIndex:3];
++    [ce setBytes:&kp length:sizeof(kp) atIndex:4];
++    dispatch_2d(ce, st.pso_replay_apply, kp.width, kp.height);
++    [ce endEncoding];
++
++    const auto wall_start = std::chrono::steady_clock::now();
++    [cb commit];
++    [cb waitUntilCompleted];
++    const auto wall_end = std::chrono::steady_clock::now();
++    ALBEDO_RES_RELEASE(temp_upload_ctrl);
++
++    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
++      local.error = cb.error ? std::string([[cb.error localizedDescription] UTF8String])
++                             : "Residual replay_apply command buffer failed";
++      return finish(false);
++    }
++
++    local.gpu_us = measure_cb_us(cb, wall_start, wall_end);
++    local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++    local.gbuf_active = use_gbuf;
++    return finish(true);
++  }
++}
++
++bool albedo_residual_gpu_mark_outside_roi_converged(void *mtl_command_queue,
++                                                    void *mtl_render_buffer,
++                                                    const AlbedoResidualGpuParams &params,
++                                                    AlbedoResidualGpuResult *out_result)
++{
++  AlbedoResidualGpuResult local;
++  auto finish = [&](bool ok) -> bool {
++    if (out_result) {
++      *out_result = std::move(local);
++    }
++    return ok;
++  };
++
++  @autoreleasepool {
++    if (!mtl_command_queue || !mtl_render_buffer || params.pass_adaptive_aux_buffer < 0) {
++      return finish(true);
++    }
++    id<MTLCommandQueue> queue = ALBEDO_RES_BRIDGE(id<MTLCommandQueue>, mtl_command_queue);
++    id<MTLBuffer> render_buf = ALBEDO_RES_BRIDGE(id<MTLBuffer>, mtl_render_buffer);
++    id<MTLDevice> dev = [queue device];
++    if (!dev) {
++      local.error = "Metal queue has no device";
++      return finish(false);
++    }
++    if (!validate_params(params, uint64_t(render_buf.length), local.error)) {
++      return finish(false);
++    }
++
++    ResidualGpuState &st = gpu_state();
++    std::lock_guard<std::mutex> lock(st.mutex);
++    if (!st.ensure_pipelines_locked(dev, local.error)) {
++      return finish(false);
++    }
++
++    const ResidualKernelParamsHost kp = build_kernel_params(params, false);
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    if (!cb) {
++      local.error = "Failed to allocate MTLCommandBuffer for residual mark_converged";
++      return finish(false);
++    }
++    cb.label = @"AlbedoResidualMarkOutsideRoiConverged";
++
++    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    if (!ce) {
++      local.error = "Failed to create compute encoder for residual mark_converged";
++      return finish(false);
++    }
++    [ce setComputePipelineState:st.pso_mark_converged];
++    [ce setBuffer:render_buf offset:0 atIndex:0];
++    [ce setBytes:&kp length:sizeof(kp) atIndex:1];
++    dispatch_2d(ce, st.pso_mark_converged, kp.width, kp.height);
++    [ce endEncoding];
++
++    const auto wall_start = std::chrono::steady_clock::now();
++    [cb commit];
++    [cb waitUntilCompleted];
++    const auto wall_end = std::chrono::steady_clock::now();
++
++    if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
++      local.error = cb.error ? std::string([[cb.error localizedDescription] UTF8String])
++                             : "Residual mark_converged command buffer failed";
++      return finish(false);
++    }
++
++    local.gpu_us = measure_cb_us(cb, wall_start, wall_end);
++    local.cache_vram_kb = static_cast<uint32_t>(st.total_vram_bytes / 1024ULL);
++    return finish(true);
++  }
++}
++
++void albedo_residual_gpu_clear_cache(void *mtl_device_or_null)
++{
++  ResidualGpuState &st = gpu_state();
++  std::lock_guard<std::mutex> lock(st.mutex);
++  st.clear_entries_locked(mtl_device_or_null);
++}
++
++CCL_NAMESPACE_END
++
++#endif /* ALBEDO_RESIDUAL_GPU_ENABLED */
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
+index 6aeb7cd2..7ae188b5 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.cpp
++++ b/intern/cycles/integrator/path_trace_work_gpu.cpp
+@@ -21,6 +21,7 @@
+ #ifdef __APPLE__
+ #  include <sys/stat.h>
+ #  include <unistd.h>
++#  include "device/metal/albedo_residual_gpu.h"
+ #endif
+ 
+ CCL_NAMESPACE_BEGIN
+@@ -752,13 +753,640 @@ bool PathTraceWorkGPU::update_queue_counter_and_cache()
+ }
+ 
+ #ifdef __APPLE__
+-/* The worker lends one anonymous file for the duration of a synchronous render. It
+- * owns the cache key and lifetime. No pointers or render buffers survive a call.
+- * Keep in sync with _native_block_render in the worker. */
++/* Legacy Wave 9 anonymous fd request (magic 0x41524231 "ARB1", RGB32F payload in file). */
+ struct AlbedoResidualRequest {
+   int32_t magic, mode, width, height, total, block, first, x0, y0, x1, y1, progress, seed;
+ };
+ static_assert(sizeof(AlbedoResidualRequest) == 13 * sizeof(int32_t));
++
++/* Wave 10 GPU-resident correlated residual request (magic 0x41524232 "ARB2").
++ * Header-only 96-byte anonymous fd by default; control variate and denoising G-buffers stay
++ * resident in private Metal GPU VRAM across edits with zero CPU readback or upload stalls.
++ * Keep in sync with _NATIVE_V2_HEADER in worker/albedo_worker/incremental_engine.py. */
++struct AlbedoResidualRequestV2 {
++  uint32_t magic;
++  int32_t mode;
++  int32_t width;
++  int32_t height;
++  int32_t total;
++  int32_t block;
++  int32_t first;
++  int32_t x0;
++  int32_t y0;
++  int32_t x1;
++  int32_t y1;
++  int32_t progress;
++  int32_t seed;
++  uint32_t req_flags;
++  uint32_t status_flags;
++  uint32_t gpu_kernel_us;
++  uint64_t cache_key_lo;
++  uint64_t cache_key_hi;
++  uint32_t cache_vram_kb;
++  uint32_t block_samples_traced;
++  uint64_t reserved;
++};
++static_assert(sizeof(AlbedoResidualRequestV2) == 96);
++
++static bool build_albedo_residual_gpu_params(const BufferParams &p,
++                                             const KernelData &data,
++                                             const size_t render_buffer_bytes,
++                                             const int32_t total,
++                                             const int32_t block,
++                                             const int32_t first,
++                                             const int32_t seed,
++                                             const int32_t x0,
++                                             const int32_t y0,
++                                             const int32_t x1,
++                                             const int32_t y1,
++                                             const uint32_t req_flags,
++                                             const uint64_t key_lo,
++                                             const uint64_t key_hi,
++                                             AlbedoResidualGpuParams &out_params)
++{
++  if (data.film.pass_adaptive_aux_buffer != PASS_UNUSED ||
++      (req_flags & ALBEDO_RESIDUAL_FLAG_ALLOW_ADAPTIVE) != 0u)
++  {
++    return false;
++  }
++  if (data.background.transparent || p.use_transparent_background) {
++    return false;
++  }
++  const int pass_combined = data.film.pass_combined;
++  if (pass_combined < 0 || pass_combined + 4 > p.pass_stride) {
++    return false;
++  }
++  const bool save_gbuf = (req_flags & ALBEDO_RESIDUAL_FLAG_SAVE_GBUFFERS) != 0u;
++  bool combined_verified = false;
++  uint32_t num_lg = 0;
++  for (const BufferPass &bp : p.passes) {
++    if (bp.offset == PASS_UNUSED) {
++      continue;
++    }
++    const int comps = bp.get_info().num_components;
++    if (comps <= 0 || bp.offset < 0 || bp.offset + comps > p.pass_stride) {
++      return false;
++    }
++    if (!bp.lightgroup.empty()) {
++      if (bp.type != PASS_COMBINED || bp.mode != PassMode::NOISY ||
++          (req_flags & ALBEDO_RESIDUAL_FLAG_ALLOW_LIGHTGROUPS) == 0u || comps != 3 ||
++          num_lg >= uint32_t(kAlbedoResidualMaxLightgroups))
++      {
++        return false;
++      }
++      out_params.lightgroup_offsets[num_lg++] = bp.offset;
++      continue;
++    }
++    if (bp.type == PASS_COMBINED) {
++      if (bp.mode == PassMode::NOISY) {
++        if (bp.offset != pass_combined || comps != 4) {
++          return false;
++        }
++        combined_verified = true;
++        continue;
++      }
++      if (bp.mode == PassMode::DENOISED) {
++        /* Written after replay finalize by Cycles' denoiser (OIDN / MetalFX). */
++        continue;
++      }
++      return false;
++    }
++    if (bp.mode != PassMode::NOISY) {
++      return false;
++    }
++    switch (bp.type) {
++      case PASS_DENOISING_ALBEDO:
++        if (bp.offset != data.film.pass_denoising_albedo || comps != 3) {
++          return false;
++        }
++        break;
++      case PASS_DENOISING_SPECULAR_ALBEDO:
++        if (bp.offset != data.film.pass_denoising_specular_albedo || comps != 3) {
++          return false;
++        }
++        break;
++      case PASS_DENOISING_NORMAL:
++        if (bp.offset != data.film.pass_denoising_normal || comps != 3) {
++          return false;
++        }
++        break;
++      case PASS_DENOISING_ROUGHNESS:
++        if (bp.offset != data.film.pass_denoising_roughness || comps != 1) {
++          return false;
++        }
++        break;
++      case PASS_DENOISING_DEPTH:
++        if (bp.offset != data.film.pass_denoising_depth || comps != 1 || !save_gbuf) {
++          return false;
++        }
++        break;
++      case PASS_EMISSION:
++        if (bp.offset != data.film.pass_emission || comps != 3) {
++          return false;
++        }
++        break;
++      case PASS_SAMPLE_COUNT:
++        if (bp.offset != data.film.pass_sample_count || comps != 1) {
++          return false;
++        }
++        break;
++      default:
++        /* Reject unsupported accumulating light, data, AOV, shadow-catcher, volume,
++         * adaptive, or unsupported denoising passes so none are left mis-normalized at m/N. */
++        return false;
++    }
++  }
++  if (!combined_verified) {
++    return false;
++  }
++  if (!save_gbuf && data.film.pass_denoising_depth != PASS_UNUSED) {
++    return false;
++  }
++
++  out_params.width = p.width;
++  out_params.height = p.height;
++  out_params.pass_stride = p.pass_stride;
++  out_params.total_samples = total;
++  out_params.block_samples = block;
++  out_params.first_sample = first;
++  out_params.seed = seed;
++  out_params.x0 = x0;
++  out_params.y0 = y0;
++  out_params.x1 = x1;
++  out_params.y1 = y1;
++  out_params.pass_combined = pass_combined;
++  out_params.pass_sample_count = data.film.pass_sample_count;
++  out_params.pass_adaptive_aux_buffer = PASS_UNUSED;
++  out_params.pass_denoising_albedo = data.film.pass_denoising_albedo;
++  out_params.pass_denoising_specular_albedo = data.film.pass_denoising_specular_albedo;
++  out_params.pass_denoising_normal = data.film.pass_denoising_normal;
++  out_params.pass_denoising_roughness = data.film.pass_denoising_roughness;
++  out_params.pass_denoising_depth = data.film.pass_denoising_depth;
++  out_params.pass_emission = data.film.pass_emission;
++  out_params.num_lightgroups = num_lg;
++  out_params.save_gbuf = save_gbuf;
++  out_params.clear_cache_first = (req_flags & ALBEDO_RESIDUAL_FLAG_CLEAR_GPU_CACHE) != 0u;
++  out_params.shared_storage = (req_flags & ALBEDO_RESIDUAL_FLAG_PERSIST_SHM_COPY) != 0u;
++  out_params.has_persisted_control = false;
++  out_params.cache_key_lo = key_lo;
++  out_params.cache_key_hi = key_hi;
++  out_params.render_buffer_bytes = uint64_t(render_buffer_bytes);
++  return true;
++}
++
++void PathTraceWorkGPU::reset_albedo_residual_v2_state()
++{
++  albedo_residual_v2_active_ = false;
++  albedo_residual_v2_block_done_ = false;
++  albedo_residual_v2_finalized_ = false;
++  albedo_residual_v2_fd_ = -1;
++  albedo_residual_v2_mode_ = 0;
++  albedo_residual_v2_total_ = 0;
++  albedo_residual_v2_block_ = 0;
++  albedo_residual_v2_first_ = 0;
++  albedo_residual_v2_x0_ = 0;
++  albedo_residual_v2_y0_ = 0;
++  albedo_residual_v2_x1_ = 0;
++  albedo_residual_v2_y1_ = 0;
++  albedo_residual_v2_progress_ = 0;
++  albedo_residual_v2_seed_ = 0;
++  albedo_residual_v2_req_flags_ = 0;
++  albedo_residual_v2_status_flags_ = 0;
++  albedo_residual_v2_gpu_us_ = 0;
++  albedo_residual_v2_vram_kb_ = 0;
++  albedo_residual_v2_key_lo_ = 0;
++  albedo_residual_v2_key_hi_ = 0;
++}
++
++bool PathTraceWorkGPU::finalize_albedo_residual_v2(const bool early_converged)
++{
++  if (!albedo_residual_v2_active_ || albedo_residual_v2_finalized_) {
++    return true;
++  }
++  if (albedo_residual_v2_mode_ == 1 && !albedo_residual_v2_block_done_) {
++    device_->set_error("Correlated residual capture finalized before paired block");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++  if (!queue_->synchronize()) {
++    device_->set_error("Correlated residual GPU queue sync failed before finalize");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  const BufferParams &p = effective_buffer_params_;
++  const auto &data = device_scene_->data;
++  AlbedoResidualGpuParams gpu_params;
++  if (!build_albedo_residual_gpu_params(p,
++                                        data,
++                                        buffers_->buffer.memory_size(),
++                                        albedo_residual_v2_total_,
++                                        albedo_residual_v2_block_,
++                                        albedo_residual_v2_first_,
++                                        albedo_residual_v2_seed_,
++                                        albedo_residual_v2_x0_,
++                                        albedo_residual_v2_y0_,
++                                        albedo_residual_v2_x1_,
++                                        albedo_residual_v2_y1_,
++                                        albedo_residual_v2_req_flags_,
++                                        albedo_residual_v2_key_lo_,
++                                        albedo_residual_v2_key_hi_,
++                                        gpu_params))
++  {
++    device_->set_error("Invalid correlated residual GPU finalize pass layout");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  void *mtl_queue = queue_->native_queue();
++  void *mtl_buf = device_->get_native_buffer(buffers_->buffer.device_pointer);
++  if (!mtl_queue || !mtl_buf) {
++    device_->set_error("Correlated residual missing native Metal queue or render buffer");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  const bool persist_copy = (albedo_residual_v2_req_flags_ &
++                             ALBEDO_RESIDUAL_FLAG_PERSIST_SHM_COPY) != 0u;
++  const size_t pixels = size_t(p.width) * size_t(p.height);
++  const ssize_t ctrl_bytes = ssize_t(pixels * 4 * sizeof(float));
++
++  AlbedoResidualGpuResult gpu_res;
++  bool ok = false;
++  if (albedo_residual_v2_mode_ == 1) {
++    vector<float> host_ctrl;
++    if (persist_copy) {
++      host_ctrl.resize(pixels * 4);
++    }
++    ok = albedo_residual_gpu_capture_finalize(
++        mtl_queue, mtl_buf, gpu_params, &gpu_res, persist_copy ? host_ctrl.data() : nullptr);
++    if (ok && persist_copy &&
++        pwrite(albedo_residual_v2_fd_, host_ctrl.data(), ctrl_bytes, sizeof(AlbedoResidualRequestV2)) !=
++            ctrl_bytes)
++    {
++      device_->set_error("Correlated residual persisted control write failed");
++      reset_albedo_residual_v2_state();
++      return false;
++    }
++  }
++  else {
++    vector<float> host_ctrl;
++    gpu_params.has_persisted_control = persist_copy;
++    if (persist_copy) {
++      host_ctrl.resize(pixels * 4);
++      if (pread(albedo_residual_v2_fd_,
++                host_ctrl.data(),
++                ctrl_bytes,
++                sizeof(AlbedoResidualRequestV2)) != ctrl_bytes)
++      {
++        device_->set_error("Correlated residual persisted control read failed");
++        reset_albedo_residual_v2_state();
++        return false;
++      }
++    }
++    ok = albedo_residual_gpu_replay_apply(
++        mtl_queue, mtl_buf, gpu_params, &gpu_res, persist_copy ? host_ctrl.data() : nullptr);
++  }
++
++  if (!ok) {
++    if (albedo_residual_v2_mode_ == 2 && gpu_res.cache_miss) {
++      AlbedoResidualRequestV2 miss_ack{};
++      miss_ack.magic = kAlbedoResidualMagicV2;
++      miss_ack.mode = albedo_residual_v2_mode_;
++      miss_ack.width = p.width;
++      miss_ack.height = p.height;
++      miss_ack.total = albedo_residual_v2_total_;
++      miss_ack.block = albedo_residual_v2_block_;
++      miss_ack.first = albedo_residual_v2_first_;
++      miss_ack.x0 = albedo_residual_v2_x0_;
++      miss_ack.y0 = albedo_residual_v2_y0_;
++      miss_ack.x1 = albedo_residual_v2_x1_;
++      miss_ack.y1 = albedo_residual_v2_y1_;
++      miss_ack.progress = albedo_residual_v2_progress_;
++      miss_ack.seed = albedo_residual_v2_seed_;
++      miss_ack.req_flags = albedo_residual_v2_req_flags_;
++      miss_ack.status_flags = ALBEDO_RESIDUAL_STATUS_CACHE_MISS;
++      miss_ack.gpu_kernel_us = albedo_residual_v2_gpu_us_;
++      miss_ack.cache_key_lo = albedo_residual_v2_key_lo_;
++      miss_ack.cache_key_hi = albedo_residual_v2_key_hi_;
++      miss_ack.cache_vram_kb = gpu_res.cache_vram_kb;
++      miss_ack.block_samples_traced = uint32_t(albedo_residual_v2_progress_);
++      miss_ack.reserved = 0;
++
++      if (pwrite(albedo_residual_v2_fd_, &miss_ack, sizeof(miss_ack), 0) !=
++          ssize_t(sizeof(miss_ack)))
++      {
++        device_->set_error("Correlated residual cache-miss receipt write failed");
++        reset_albedo_residual_v2_state();
++        return false;
++      }
++
++      albedo_residual_v2_finalized_ = true;
++      albedo_residual_v2_active_ = false;
++      return true;
++    }
++    device_->set_error(gpu_res.error.empty() ? "Correlated residual GPU finalize failed" :
++                                               gpu_res.error);
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  albedo_residual_v2_gpu_us_ += gpu_res.gpu_us;
++  albedo_residual_v2_vram_kb_ = gpu_res.cache_vram_kb;
++  albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_FINALIZED |
++                                      ALBEDO_RESIDUAL_STATUS_GPU_RESIDENT;
++  if (gpu_res.gbuf_active) {
++    albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_GBUF_ACTIVE;
++  }
++  if (data.film.pass_adaptive_aux_buffer != PASS_UNUSED) {
++    albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_ADAPTIVE_ACTIVE;
++  }
++  if (gpu_params.num_lightgroups > 0) {
++    albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_LIGHTGROUP_SCALED;
++  }
++  if (gpu_res.cache_hit) {
++    albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_CACHE_HIT;
++  }
++  if (early_converged) {
++    albedo_residual_v2_status_flags_ |= ALBEDO_RESIDUAL_STATUS_EARLY_CONVERGED;
++  }
++
++  AlbedoResidualRequestV2 ack{};
++  ack.magic = kAlbedoResidualMagicV2;
++  ack.mode = albedo_residual_v2_mode_;
++  ack.width = p.width;
++  ack.height = p.height;
++  ack.total = albedo_residual_v2_total_;
++  ack.block = albedo_residual_v2_block_;
++  ack.first = albedo_residual_v2_first_;
++  ack.x0 = albedo_residual_v2_x0_;
++  ack.y0 = albedo_residual_v2_y0_;
++  ack.x1 = albedo_residual_v2_x1_;
++  ack.y1 = albedo_residual_v2_y1_;
++  ack.progress = albedo_residual_v2_progress_;
++  ack.seed = albedo_residual_v2_seed_;
++  ack.req_flags = albedo_residual_v2_req_flags_;
++  ack.status_flags = albedo_residual_v2_status_flags_;
++  ack.gpu_kernel_us = albedo_residual_v2_gpu_us_;
++  ack.cache_key_lo = albedo_residual_v2_key_lo_;
++  ack.cache_key_hi = albedo_residual_v2_key_hi_;
++  ack.cache_vram_kb = albedo_residual_v2_vram_kb_;
++  ack.block_samples_traced = uint32_t(albedo_residual_v2_progress_);
++  ack.reserved = 0;
++
++  if (pwrite(albedo_residual_v2_fd_, &ack, sizeof(ack), 0) != ssize_t(sizeof(ack))) {
++    device_->set_error("Correlated residual GPU receipt write failed");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  albedo_residual_v2_finalized_ = true;
++  albedo_residual_v2_active_ = false;
++  return true;
++}
++
++bool PathTraceWorkGPU::render_albedo_residual_v2(RenderStatistics &statistics,
++                                                 const int fd,
++                                                 const int start_sample,
++                                                 const int samples_num,
++                                                 const int sample_offset)
++{
++  struct stat st = {};
++  AlbedoResidualRequestV2 r{};
++  const BufferParams &p = effective_buffer_params_;
++  const auto &data = device_scene_->data;
++  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 0 ||
++      pread(fd, &r, sizeof(r), 0) != ssize_t(sizeof(r)) || r.magic != kAlbedoResidualMagicV2)
++  {
++    device_->set_error("Invalid or unsupported GPU correlated residual request");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  /* If an earlier sample chunk already recorded a recoverable VRAM cache miss, finish any
++   * remaining Cycles chunks as a clean no-op without setting a fatal device error. */
++  if (r.mode == 2 && (r.status_flags & ALBEDO_RESIDUAL_STATUS_CACHE_MISS) != 0u &&
++      r.reserved == 0 && r.width == p.width && r.height == p.height)
++  {
++    statistics.occupancy = 0.0f;
++    return true;
++  }
++
++  if ((r.mode != 1 && r.mode != 2) || r.reserved != 0 || r.width != p.width ||
++      r.height != p.height || p.width <= 0 || p.height <= 0 ||
++      int64_t(p.width) * int64_t(p.height) > kAlbedoResidualMaxPixels || p.full_x || p.full_y ||
++      p.offset || p.stride != p.width || p.width != p.full_width || p.height != p.full_height ||
++      p.pass_stride < 4 || buffers_->buffer.size() < size_t(p.width) * p.height * p.pass_stride ||
++      r.total < 2 || r.total > 1048576 || r.block < 1 || r.block >= r.total ||
++      (r.total % r.block) != 0 || r.first < 0 || r.first > r.total - r.block ||
++      (r.first % r.block) != 0 || r.x0 < 0 || r.x1 > r.width || r.x0 >= r.x1 || r.y0 < 0 ||
++      r.y1 > r.height || r.y0 >= r.y1 || start_sample != r.progress || start_sample < 0 ||
++      samples_num < 1 || samples_num > r.total - start_sample || sample_offset != 0 ||
++      device_->info.type != DEVICE_METAL || data.bake.use || has_shadow_catcher() ||
++      data.background.transparent || p.use_transparent_background ||
++      data.integrator.use_albedo_nrc || data.integrator.use_albedo_restir_temporal ||
++      (r.mode == 2 && r.seed != data.integrator.seed) ||
++      (r.mode == 1 && start_sample != 0 && r.seed != data.integrator.seed) ||
++      getenv("CYCLES_ALBEDO_PRB_TARGET"))
++  {
++    device_->set_error("Invalid or unsupported GPU correlated residual request");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  /* Adaptive sampling violates uniform finite-sequence inclusion probabilities for paired
++   * block replay; reject unconditionally until a weighted adaptive estimator exists. */
++  if (data.film.pass_adaptive_aux_buffer != PASS_UNUSED ||
++      (r.req_flags & ALBEDO_RESIDUAL_FLAG_ALLOW_ADAPTIVE) != 0u)
++  {
++    device_->set_error("Adaptive sampling is not supported for GPU correlated residual replay");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  const bool persist_copy = (r.req_flags & ALBEDO_RESIDUAL_FLAG_PERSIST_SHM_COPY) != 0u;
++  const size_t pixels = size_t(p.width) * size_t(p.height);
++  const off_t expected_size = persist_copy ?
++                                  off_t(sizeof(r)) + off_t(pixels * 4 * sizeof(float)) :
++                                  off_t(sizeof(r));
++  if (st.st_size != expected_size) {
++    device_->set_error("GPU correlated residual descriptor size mismatch");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  AlbedoResidualGpuParams gpu_params;
++  if (!build_albedo_residual_gpu_params(p,
++                                        data,
++                                        buffers_->buffer.memory_size(),
++                                        r.total,
++                                        r.block,
++                                        r.first,
++                                        data.integrator.seed,
++                                        r.x0,
++                                        r.y0,
++                                        r.x1,
++                                        r.y1,
++                                        r.req_flags,
++                                        r.cache_key_lo,
++                                        r.cache_key_hi,
++                                        gpu_params))
++  {
++    device_->set_error("Unsupported pass layout for GPU correlated residual");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  if (start_sample == 0) {
++    reset_albedo_residual_v2_state();
++    albedo_residual_v2_active_ = true;
++    albedo_residual_v2_fd_ = fd;
++    albedo_residual_v2_mode_ = r.mode;
++    albedo_residual_v2_total_ = r.total;
++    albedo_residual_v2_block_ = r.block;
++    albedo_residual_v2_first_ = r.first;
++    albedo_residual_v2_x0_ = r.x0;
++    albedo_residual_v2_y0_ = r.y0;
++    albedo_residual_v2_x1_ = r.x1;
++    albedo_residual_v2_y1_ = r.y1;
++    albedo_residual_v2_seed_ = data.integrator.seed;
++    albedo_residual_v2_req_flags_ = r.req_flags;
++    albedo_residual_v2_key_lo_ = r.cache_key_lo;
++    albedo_residual_v2_key_hi_ = r.cache_key_hi;
++  }
++  else {
++    albedo_residual_v2_active_ = true;
++    albedo_residual_v2_fd_ = fd;
++    albedo_residual_v2_seed_ = data.integrator.seed;
++  }
++
++  void *mtl_queue = queue_->native_queue();
++  void *mtl_buf = device_->get_native_buffer(buffers_->buffer.device_pointer);
++  if (!mtl_queue || !mtl_buf) {
++    device_->set_error("GPU correlated residual missing Metal queue or render buffer");
++    reset_albedo_residual_v2_state();
++    return false;
++  }
++
++  /* On replay start without a persisted host control copy, fast-check VRAM cache residency so
++   * an evicted/cleared anchor returns a recoverable CACHE_MISS without tracing wasted rays or
++   * poisoning the Metal device with a fatal error. */
++  if (r.mode == 2 && start_sample == 0 && !persist_copy) {
++    uint32_t vram_kb = 0;
++    if (!albedo_residual_gpu_has_entry(mtl_queue, gpu_params, &vram_kb)) {
++      AlbedoResidualRequestV2 miss_ack = r;
++      miss_ack.progress = 0;
++      miss_ack.seed = data.integrator.seed;
++      miss_ack.status_flags = ALBEDO_RESIDUAL_STATUS_CACHE_MISS;
++      miss_ack.gpu_kernel_us = 0;
++      miss_ack.cache_vram_kb = vram_kb;
++      miss_ack.block_samples_traced = 0;
++      miss_ack.reserved = 0;
++      if (pwrite(fd, &miss_ack, sizeof(miss_ack), 0) != ssize_t(sizeof(miss_ack))) {
++        device_->set_error("Correlated residual cache-miss receipt write failed");
++        reset_albedo_residual_v2_state();
++        return false;
++      }
++      reset_albedo_residual_v2_state();
++      statistics.occupancy = 0.0f;
++      return true;
++    }
++  }
++
++  /* Permute sample indices into [j, j+m), [0, j), [j+m, N). The first m samples run globally in
++   * both capture and replay; remaining samples run globally on capture and strictly inside the
++   * ROI on replay. When PASS_SAMPLE_COUNT is active, sub_sample_offset maps the monotonic
++   * per-pixel counter to the exact same Sobol sample indices without resetting sample count. */
++  BufferParams region = p;
++  region.full_x = r.x0;
++  region.full_y = r.y0;
++  region.width = r.x1 - r.x0;
++  region.height = r.y1 - r.y0;
++
++  const bool has_sc = (data.film.pass_sample_count != PASS_UNUSED);
++  const int stop = start_sample + samples_num;
++  double weighted_occ = 0.0;
++  int traced_samples = 0;
++
++  for (int i = start_sample; i < stop;) {
++    const bool global = i < r.block;
++    const bool prefix = i < r.first + r.block;
++    const int next = global ? min(stop, r.block) :
++                              (prefix ? min(stop, r.first + r.block) : stop);
++    const int count = next - i;
++    const int sample = global ? (i + r.first) : (prefix ? (i - r.block) : i);
++    const int sub_offset = has_sc ? (global ? r.first : (prefix ? -r.block : 0)) : 0;
++
++    RenderStatistics sub_stats;
++    render_sample_region(sub_stats, sample, count, sub_offset, (global || r.mode == 1) ? p : region);
++    weighted_occ += double(sub_stats.occupancy) * double(count);
++    traced_samples += count;
++
++    if (is_cancel_requested() || device_->have_error()) {
++      reset_albedo_residual_v2_state();
++      return false;
++    }
++
++    albedo_residual_v2_progress_ = next;
++
++    if (next == r.block) {
++      if (!queue_->synchronize()) {
++        device_->set_error("Correlated residual GPU queue sync failed at block boundary");
++        reset_albedo_residual_v2_state();
++        return false;
++      }
++      if (r.mode == 1) {
++        AlbedoResidualGpuResult blk_res;
++        if (!albedo_residual_gpu_capture_block(mtl_queue, mtl_buf, gpu_params, &blk_res)) {
++          device_->set_error(blk_res.error.empty() ? "Correlated residual GPU block capture failed" :
++                                                     blk_res.error);
++          reset_albedo_residual_v2_state();
++          return false;
++        }
++        albedo_residual_v2_gpu_us_ += blk_res.gpu_us;
++        albedo_residual_v2_vram_kb_ = blk_res.cache_vram_kb;
++        albedo_residual_v2_block_done_ = true;
++      }
++      else if (data.film.pass_adaptive_aux_buffer != PASS_UNUSED) {
++        AlbedoResidualGpuResult mark_res;
++        if (!albedo_residual_gpu_mark_outside_roi_converged(
++                mtl_queue, mtl_buf, gpu_params, &mark_res))
++        {
++          device_->set_error(mark_res.error.empty() ? "Correlated residual ROI converge mark failed" :
++                                                      mark_res.error);
++          reset_albedo_residual_v2_state();
++          return false;
++        }
++        albedo_residual_v2_gpu_us_ += mark_res.gpu_us;
++      }
++    }
++
++    if (next == r.total && !albedo_residual_v2_finalized_) {
++      if (!finalize_albedo_residual_v2(/*early_converged=*/false)) {
++        return false;
++      }
++    }
++
++    i = next;
++  }
++
++  statistics.occupancy = (traced_samples > 0) ? float(weighted_occ / double(traced_samples)) : 0.0f;
++
++  if (!albedo_residual_v2_finalized_) {
++    r.progress = stop;
++    r.seed = data.integrator.seed;
++    r.status_flags = albedo_residual_v2_status_flags_;
++    r.gpu_kernel_us = albedo_residual_v2_gpu_us_;
++    r.cache_vram_kb = albedo_residual_v2_vram_kb_;
++    r.block_samples_traced = uint32_t(stop);
++    if (pwrite(fd, &r, sizeof(r), 0) != ssize_t(sizeof(r))) {
++      device_->set_error("Correlated residual progress write failed");
++      reset_albedo_residual_v2_state();
++      return false;
++    }
++  }
++  return true;
++}
+ #endif
+ 
+ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+@@ -772,13 +1400,26 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+     char *end = nullptr;
+     const long descriptor = strtol(request_fd, &end, 10);
+     struct stat st = {};
++    uint32_t magic = 0;
++    if (*end || descriptor < 3 || descriptor > INT_MAX || fstat(int(descriptor), &st) ||
++        !S_ISREG(st.st_mode) || st.st_nlink != 0 ||
++        pread(int(descriptor), &magic, sizeof(magic), 0) != ssize_t(sizeof(magic)))
++    {
++      device_->set_error("Invalid or unsupported correlated residual request");
++      reset_albedo_residual_v2_state();
++      return;
++    }
++    if (magic == kAlbedoResidualMagicV2) {
++      render_albedo_residual_v2(statistics, int(descriptor), start_sample, samples_num, sample_offset);
++      return;
++    }
++
++    reset_albedo_residual_v2_state();
+     AlbedoResidualRequest r = {};
+     const BufferParams &p = effective_buffer_params_;
+     const int pass = p.get_pass_offset(PASS_COMBINED);
+     const auto &data = device_scene_->data;
+-    if (*end || descriptor < 3 || descriptor > INT_MAX || fstat(int(descriptor), &st) ||
+-        !S_ISREG(st.st_mode) || st.st_nlink != 0 ||
+-        pread(int(descriptor), &r, sizeof(r), 0) != ssize_t(sizeof(r)) ||
++    if (pread(int(descriptor), &r, sizeof(r), 0) != ssize_t(sizeof(r)) ||
+         r.magic != 0x41524231 || (r.mode != 1 && r.mode != 2) ||
+         r.width != p.width || r.height != p.height || p.width <= 0 || p.height <= 0 ||
+         int64_t(p.width) * p.height > 4194304 || p.full_x || p.full_y || p.offset ||
+@@ -809,10 +1450,6 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+       return;
+     }
+ 
+-    /* Permute sample indices into [j,j+m), [0,j), [j+m,N). The first m
+-     * samples run everywhere in both renders. Remaining samples run everywhere
+-     * on capture and only within the ROI on replay. Keep the original raster
+-     * coordinates, pixel stride and sample indices for the Metal camera kernel. */
+     BufferParams region = p;
+     region.full_x = r.x0;
+     region.full_y = r.y0;
+@@ -829,11 +1466,6 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+         return;
+       }
+ 
+-      /* Store a single RGB control variate per pixel. For a uniform random
+-       * block j of m samples, E[(N/m) * (new_j - old_j)] = new_N - old_N.
+-       * This identity holds for finite Sobol sequences, including sample 0.
+-       * Synchronize only at the block and film boundaries. Accumulation and
+-       * signed reduction operate in raw film units, before exposure or clamping. */
+       const bool capture_block = r.mode == 1 && next == r.block;
+       if (capture_block || next == r.total) {
+         if (!copy_render_buffers_from_device()) {
+@@ -885,6 +1517,7 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
+     }
+     return;
+   }
++  reset_albedo_residual_v2_state();
+ #endif
+   render_sample_region(statistics, start_sample, samples_num, sample_offset, effective_buffer_params_);
+ }
+@@ -1067,7 +1700,7 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+       ++num_iterations;
+     }
+ 
+-    if (is_cancel_requested()) {
++    if (is_cancel_requested() || device_->have_error()) {
+       if (nrc_active && batch_train) {
+         /* Discard partially staged training sums from a cancelled warmup wavefront batch. */
+         queue_->synchronize();
+@@ -1079,7 +1712,7 @@ void PathTraceWorkGPU::render_sample_region(RenderStatistics &statistics,
+       break;
+     }
+ 
+-    if (batch_train) {
++    else if (batch_train) {
+       /* All main and shadow paths for the warmup batch have drained; publish coherent NRC slots
+        * via lightweight publish-only pass (kAlbedoNrcTableSize threads, no full state reset). */
+       const int publish_arg = -int(kAlbedoNrcTableSize);
+@@ -1899,6 +2532,68 @@ void PathTraceWorkGPU::get_render_tile_film_pixels(const PassAccessor::Destinati
+ int PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active(const float threshold,
+                                                                      bool reset)
+ {
++#ifdef __APPLE__
++  if (albedo_residual_v2_active_) {
++    if (albedo_residual_v2_finalized_) {
++      return 0;
++    }
++    if (albedo_residual_v2_progress_ < albedo_residual_v2_first_ + albedo_residual_v2_block_) {
++      /* Defer convergence until every active pixel completes [j, j+m) and prefix [0, j),
++       * guaranteeing exact monotonic Sobol index alignment across Phase 2b [j+m, N). */
++      return effective_buffer_params_.width * effective_buffer_params_.height;
++    }
++
++    auto mark_outside_roi = [&]() {
++      if (albedo_residual_v2_mode_ != 2 ||
++          device_scene_->data.film.pass_adaptive_aux_buffer == PASS_UNUSED)
++      {
++        return;
++      }
++      AlbedoResidualGpuParams gpu_params;
++      if (!build_albedo_residual_gpu_params(effective_buffer_params_,
++                                            device_scene_->data,
++                                            buffers_->buffer.memory_size(),
++                                            albedo_residual_v2_total_,
++                                            albedo_residual_v2_block_,
++                                            albedo_residual_v2_first_,
++                                            albedo_residual_v2_seed_,
++                                            albedo_residual_v2_x0_,
++                                            albedo_residual_v2_y0_,
++                                            albedo_residual_v2_x1_,
++                                            albedo_residual_v2_y1_,
++                                            albedo_residual_v2_req_flags_,
++                                            albedo_residual_v2_key_lo_,
++                                            albedo_residual_v2_key_hi_,
++                                            gpu_params))
++      {
++        return;
++      }
++      void *mtl_queue = queue_->native_queue();
++      void *mtl_buf = device_->get_native_buffer(buffers_->buffer.device_pointer);
++      if (mtl_queue && mtl_buf && queue_->synchronize()) {
++        AlbedoResidualGpuResult mark_res;
++        if (albedo_residual_gpu_mark_outside_roi_converged(
++                mtl_queue, mtl_buf, gpu_params, &mark_res))
++        {
++          albedo_residual_v2_gpu_us_ += mark_res.gpu_us;
++        }
++      }
++    };
++
++    mark_outside_roi();
++    const int num_active_pixels = adaptive_sampling_convergence_check_count_active(threshold, reset);
++    if (num_active_pixels) {
++      enqueue_adaptive_sampling_filter_x();
++      enqueue_adaptive_sampling_filter_y();
++      queue_->synchronize();
++      mark_outside_roi();
++    }
++    else if (!reset) {
++      finalize_albedo_residual_v2(/*early_converged=*/true);
++    }
++    return num_active_pixels;
++  }
++#endif
+   const int num_active_pixels = adaptive_sampling_convergence_check_count_active(threshold, reset);
+ 
+   if (num_active_pixels) {
+diff --git a/intern/cycles/integrator/path_trace_work_gpu.h b/intern/cycles/integrator/path_trace_work_gpu.h
+index 000e9de1..1efa30db 100644
+--- a/intern/cycles/integrator/path_trace_work_gpu.h
++++ b/intern/cycles/integrator/path_trace_work_gpu.h
+@@ -62,6 +62,37 @@ class PathTraceWorkGPU : public PathTraceWork {
+                             int sample_offset,
+                             const BufferParams &region);
+ 
++#ifdef __APPLE__
++  bool render_albedo_residual_v2(RenderStatistics &statistics,
++                                 int fd,
++                                 int start_sample,
++                                 int samples_num,
++                                 int sample_offset);
++  bool finalize_albedo_residual_v2(bool early_converged);
++  void reset_albedo_residual_v2_state();
++
++  bool albedo_residual_v2_active_ = false;
++  bool albedo_residual_v2_block_done_ = false;
++  bool albedo_residual_v2_finalized_ = false;
++  int albedo_residual_v2_fd_ = -1;
++  int albedo_residual_v2_mode_ = 0;
++  int albedo_residual_v2_total_ = 0;
++  int albedo_residual_v2_block_ = 0;
++  int albedo_residual_v2_first_ = 0;
++  int albedo_residual_v2_x0_ = 0;
++  int albedo_residual_v2_y0_ = 0;
++  int albedo_residual_v2_x1_ = 0;
++  int albedo_residual_v2_y1_ = 0;
++  int albedo_residual_v2_progress_ = 0;
++  int albedo_residual_v2_seed_ = 0;
++  uint32_t albedo_residual_v2_req_flags_ = 0;
++  uint32_t albedo_residual_v2_status_flags_ = 0;
++  uint32_t albedo_residual_v2_gpu_us_ = 0;
++  uint32_t albedo_residual_v2_vram_kb_ = 0;
++  uint64_t albedo_residual_v2_key_lo_ = 0;
++  uint64_t albedo_residual_v2_key_hi_ = 0;
++#endif
++
+   void alloc_integrator_soa();
+   void alloc_integrator_queue();
+   void alloc_integrator_sorting();

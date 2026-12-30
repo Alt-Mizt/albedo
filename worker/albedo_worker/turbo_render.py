@@ -1084,6 +1084,7 @@ class _DenoisedGBufferPipeline:
         self._wired: dict[str, str | None] = {}
         self.capture_motion = False
         self.motion: np.ndarray | None = None
+        self.valid_mask: np.ndarray | None = None
         self._original_vector: bool | None = None
         self._orig_vl_use: list[tuple[bpy.types.ViewLayer, bool]] = []
 
@@ -1184,6 +1185,7 @@ class _DenoisedGBufferPipeline:
 
     def cleanup(self) -> None:
         self.motion = None
+        self.valid_mask = None
         if self._original_vector is not None:
             self.vl.use_pass_vector = self._original_vector
             self._original_vector = None
@@ -1326,6 +1328,7 @@ class _DenoisedGBufferPipeline:
             shutil.rmtree(frame_dir, ignore_errors=True)
 
         ndc_z, valid_mask = _cycles_depth_to_ndc(z_raw, clip_start, clip_end, is_ortho)
+        self.valid_mask = valid_mask
 
         diff_rgba = self._diff_rgba
         if diff_src is not None:
@@ -1608,6 +1611,8 @@ def _invoke_metalfx_denoised(
             resp = _METALFX_SERVER.call(metalfx_bin, req)
             if history_out is not None:
                 history_out["history_preserved"] = resp.get("history_preserved")
+                if "disocclusion_ratio" in resp:
+                    history_out["disocclusion_ratio"] = resp.get("disocclusion_ratio")
             return resp, (time.perf_counter() - t0) * 1000.0
         except RuntimeError as exc:
             err_l = str(exc).lower()
@@ -1623,6 +1628,8 @@ def _invoke_metalfx_denoised(
                 resp = _METALFX_SERVER.call(metalfx_bin, req)
                 if history_out is not None:
                     history_out["history_preserved"] = resp.get("history_preserved")
+                    if "disocclusion_ratio" in resp:
+                        history_out["disocclusion_ratio"] = resp.get("disocclusion_ratio")
                 return resp, (time.perf_counter() - t1) * 1000.0
             raise
 
@@ -2475,7 +2482,8 @@ def render_turbo(
         if gbuf_pipe is not None:
             gbuf_pipe.cleanup()
 
-        scene.render.engine = orig_engine
+        if scene.render.engine != orig_engine:
+            scene.render.engine = orig_engine
         scene.camera = orig_cam
         scene.render.resolution_x = orig_rx
         scene.render.resolution_y = orig_ry
